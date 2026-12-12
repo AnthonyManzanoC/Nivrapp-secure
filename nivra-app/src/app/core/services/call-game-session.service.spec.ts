@@ -89,6 +89,37 @@ describe('shared call game session', () => {
     expect(carol.state()?.id).toBe(id); expect(carol.error()).toContain('Ya hay');
   });
 
+  it('requires compatibility from connected peers before opening a new board, then shares the game', () => {
+    bob.create('light-islands');
+    expect(bob.state()).toBeNull();
+    expect(bob.error()).toContain('versión actual');
+    for (const [id, peer] of peers) {
+      for (const senderUserId of call.participantUserIds.filter(sender => sender !== id)) {
+        peer.transport.packets$.next({ senderUserId, body: { type: 'extended-boards', reply: true } });
+      }
+    }
+    bob.create('light-islands');
+    act(carol, 'join'); act(bob, 'start'); act(bob, 'move', 4);
+    expect(alice.state()?.board[4]).toBe('bob');
+    expect(carol.state()).toEqual(bob.state());
+  });
+
+  it('pauses actions while the coordinator is disconnected even if another peer is still online', () => {
+    peers.get('bob')!.transport.connectedPeers.set(['carol']);
+    expect(bob.ready()).toBeFalse();
+    bob.create('trivia');
+    expect(alice.state()).toBeNull();
+    peers.get('bob')!.transport.connectedPeers.set(['alice', 'carol']);
+    expect(bob.ready()).toBeTrue();
+  });
+
+  it('shows a rejected turn after applying the coordinator snapshot', () => {
+    bob.create('tic-tac-toe'); act(carol, 'join'); act(bob, 'start');
+    act(carol, 'move', 0);
+    expect(carol.error()).toContain('turno de otra persona');
+    expect(carol.state()).toEqual(alice.state());
+  });
+
   it('ignores forged state snapshots from a non-coordinator', () => {
     bob.create('trivia');
     const current = bob.state();

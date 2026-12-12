@@ -43,6 +43,39 @@ describe('history ingestion stays bound to the requesting session', () => {
     expect(await pending).toEqual([]); expect(service.ingestMessageBatch).not.toHaveBeenCalled(); expect(service.refreshConversationPageState).not.toHaveBeenCalled();
   });
 
+  it('keeps older history available when an empty cache and the remote page fail', async () => {
+    const { service } = harness();
+    const initial = { id: 'current', at: '2026-09-01T00:00:00Z' };
+    service.messagesByConversation = signal({ conversation: [initial] });
+    service.loadCachedMessages = jasmine.createSpy().and.resolveTo([]);
+    service.loadRemoteMessagesPage = jasmine.createSpy().and.rejectWith(Error('Network unavailable'));
+    await expectAsync(service.loadOlderMessages('conversation')).toBeRejectedWithError('Network unavailable');
+    expect(service.hasOlderMessages('conversation')).toBeTrue();
+    service.loadRemoteMessagesPage.and.resolveTo([message()]);
+    expect(await service.loadOlderMessages('conversation')).toBeTrue();
+    expect(service.loadRemoteMessagesPage.calls.mostRecent().args[1]).toEqual({ before: initial.at, beforeId: initial.id });
+    expect(service.hasOlderMessages('conversation')).toBeFalse();
+  });
+
+  it('retries the original remote boundary after showing older cached messages offline', async () => {
+    const { service } = harness();
+    const initial = { id: 'current', at: '2026-09-01T00:00:00Z' };
+    const cached = { id: 'cached', at: '2026-02-01T00:00:00Z' };
+    service.messagesByConversation = signal({ conversation: [initial] });
+    service.loadCachedMessages = jasmine.createSpy().and.callFake(async () => {
+      service.messagesByConversation.set({ conversation: [cached, initial] });
+      return [cached];
+    });
+    service.loadRemoteMessagesPage = jasmine.createSpy().and.rejectWith(Error('Offline'));
+    expect(await service.loadOlderMessages('conversation')).toBeTrue();
+    expect(service.hasOlderMessages('conversation')).toBeTrue();
+    service.loadCachedMessages.and.resolveTo([]);
+    service.loadRemoteMessagesPage.and.resolveTo([message()]);
+    await service.loadOlderMessages('conversation');
+    expect(service.loadCachedMessages.calls.mostRecent().args[1]).toEqual(jasmine.objectContaining({ beforeId: cached.id }));
+    expect(service.loadRemoteMessagesPage.calls.mostRecent().args[1]).toEqual({ before: initial.at, beforeId: initial.id });
+  });
+
   it('never adds metadata from an envelope belonging exclusively to a different account', async () => {
     const { service } = harness(); const foreign = { ...message(), recipients: [{ userId: 'bob', deviceId: 'other', ciphertext: 'foreign' }] };
     expect(await service.ingestMessage(foreign, false)).toBeFalse();

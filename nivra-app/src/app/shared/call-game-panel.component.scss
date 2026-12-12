@@ -7,6 +7,7 @@
   --game-border: var(--nivra-line-strong, rgba(223, 239, 234, .22));
   --game-accent: var(--nivra-brand-2, #72f0ca);
   --game-accent-strong: var(--nivra-brand, #18d6a2);
+  --game-on-accent: #031c14;
   --game-danger: #ff9b9b;
   display: block;
   min-width: 0;
@@ -24,6 +25,7 @@
   --game-border: #cbd5e1;
   --game-accent: #087f62;
   --game-accent-strong: #087f62;
+  --game-on-accent: #fff;
   --game-danger: #b42318;
 }
 
@@ -38,7 +40,6 @@
 }
 
 header { position: sticky; top: 0; z-index: 2; background: var(--game-surface); padding-bottom: 10px; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 20px; }
-header small { color: var(--game-accent); font-size: 10px; font-weight: 900; letter-spacing: .11em; }
 h2, h3, strong { color: var(--game-text); }
 h2 { margin: 5px 0 0; font-size: 25px; line-height: 1.15; }
 button { font: inherit; cursor: pointer; color: var(--game-text); }
@@ -88,6 +89,7 @@ button:focus-visible { outline: 3px solid var(--game-accent-strong); outline-off
 .player-chip small { color: var(--game-muted); font-size: 9px; }
 .player-chip b { margin-left: auto; color: var(--game-text); }
 .player-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--game-muted-quiet); }
+.player-marker { width: 16px; flex: 0 0 16px; text-align: center; font-size: 18px; color: var(--game-text); line-height: 1; }
 .player-one { --player-color: #119b74; }
 .player-two { --player-color: #7655c7; }
 .player-one .player-dot, .player-two .player-dot { background: var(--player-color); }
@@ -95,16 +97,19 @@ button:focus-visible { outline: 3px solid var(--game-accent-strong); outline-off
 .game-status { min-height: 22px; margin: 18px 0; color: var(--game-text); text-align: center; font-size: 14px; font-weight: 800; }
 .game-status.my-turn { color: var(--game-accent); }
 
-.primary-game-action { display: block; width: 100%; margin-top: 20px; border: 0; border-radius: 12px; padding: 13px; background: var(--game-accent-strong); color: #031c14; font-weight: 900; }
-.lobby-art { margin: 25px 0; color: var(--game-accent); text-align: center; font-size: 55px; letter-spacing: .1em; opacity: .9; }
-.leave-game { display: block; margin: 20px auto 0; border: 0; padding: 10px; color: var(--game-muted); background: transparent; font-size: 12px; }
+.primary-game-action { display: block; width: 100%; min-height: 44px; margin-top: 20px; border: 0; border-radius: 12px; padding: 13px; background: var(--game-accent-strong); color: var(--game-on-accent); font-weight: 900; }
+.leave-game { display: block; min-height: 44px; margin: 20px auto 0; border: 0; padding: 10px; color: var(--game-muted); background: transparent; font-size: 12px; text-decoration: underline; text-underline-offset: 3px; }
 
 .tic-board { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; width: min(100%, 330px); margin: 0 auto; }
 .tic-board button { aspect-ratio: 1; padding: 0; border: 1px solid var(--game-border); border-radius: 14px; background: var(--game-surface-subtle); color: var(--player-color, var(--game-text)); font-size: clamp(36px, 10vw, 65px); font-weight: 700; line-height: 1; }
 .tic-board button:not(:disabled):hover { border-color: var(--game-accent); background: color-mix(in srgb, var(--game-accent-strong) 12%, var(--game-surface)); }
+.tic-board button:is(.player-one, .player-two), .dots-edge:is(.player-one, .player-two) { opacity: 1; }
+.extended-board { grid-template-columns: repeat(4, minmax(0, 1fr)); width: min(100%, 302px); gap: 5px; }
+.extended-board button { border-radius: 10px; font-size: clamp(24px, 6vw, 38px); touch-action: manipulation; }
+.extended-board button:is(.player-one, .player-two) { background: color-mix(in srgb, var(--player-color) 18%, var(--game-surface)); border-color: var(--player-color); color: var(--game-text); }
 .drop-columns, .four-board { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; }
 .drop-columns { margin: 0 10px 7px; }
-.drop-columns button { border: 0; border-radius: 7px; padding: 6px 0; background: color-mix(in srgb, var(--game-accent-strong) 15%, var(--game-surface)); color: var(--game-accent); font-size: 19px; }
+.drop-columns button { border: 0; min-height: 44px; border-radius: 7px; padding: 6px 0; background: color-mix(in srgb, var(--game-accent-strong) 15%, var(--game-surface)); color: var(--game-accent); font-size: 19px; }
 .four-board { padding: 10px; border: 1px solid var(--game-border); border-radius: 16px; background: var(--game-surface-subtle); }
 .four-cell { aspect-ratio: 1; display: grid; place-items: center; min-width: 0; border-radius: 50%; box-shadow: inset 0 2px 5px rgba(0, 0, 0, .14); background: var(--game-surface); }
 .four-cell.player-one, .four-cell.player-two { background: var(--player-color); box-shadow: inset 0 1px 2px rgba(255, 255, 255, .45); }

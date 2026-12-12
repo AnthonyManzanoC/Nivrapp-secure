@@ -254,8 +254,9 @@
                 (resume)="calls.games.browsing.set(false)"
                 [state]="calls.games.browsing() ? null : calls.games.state()" [currentUserId]="gameUserId()"
                 [participants]="gameParticipants()" [transportReady]="calls.games.ready()"
+                [extendedBoardsReady]="calls.games.extendedBoardsReady()"
                 [error]="calls.games.error()" (create)="calls.games.create($event)"
-                (action)="calls.games.act($event)" (closed)="calls.games.leaveGame(true)" (catalogue)="calls.games.leaveGame()"
+                (action)="calls.games.act($event)" (closed)="toggleGames()" (catalogue)="calls.games.leaveGame()"
                 (pointerdown)="$event.stopPropagation()" (click)="$event.stopPropagation()">
               </app-call-game-panel> }
             }

@@ -813,8 +813,7 @@ export class CallsPage {
   }
 
   toggleGames(): void {
-    if (this.calls.games.panelOpen()) this.calls.games.leaveGame(true);
-    else this.calls.games.panelOpen.set(true);
+    this.calls.games.panelOpen.update(open => !open);
     this.revealCallChrome();
   }
 

@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Security.Cryptography;
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
@@ -131,4 +132,18 @@ var dismissal=Message("call_answered_elsewhere");
 var dismissAndroid=(Dictionary<string,object?>)dismissal["android"]!;
 Check(!dismissal.ContainsKey("notification")&&(string)dismissAndroid["ttl"]! == "300s"&&(string)dismissAndroid["priority"]! == "HIGH",
     "a losing device receives a bounded high-priority cancellation without a new visible alert");
+var sendResult = typeof(PushNotificationService).GetNestedType("FcmSendResult", BindingFlags.NonPublic)!;
+var parseNotFound = sendResult.GetMethod("FromNotFound")!;
+bool RetiresToken(string body) => (bool)sendResult.GetProperty("InvalidToken")!.GetValue(parseNotFound.Invoke(null, [body]))!;
+string RejectedPush(string type, string code) => JsonSerializer.Serialize(new {
+    error = new { status = "NOT_FOUND", details = new[] { new Dictionary<string,string> { ["@type"] = type, ["errorCode"] = code } } }
+});
+const string fcmDetail = "type.googleapis.com/google.firebase.fcm.v1.FcmError";
+Check(RetiresToken(RejectedPush(fcmDetail, "UNREGISTERED")), "an FCM-confirmed retired device token is deactivated");
+Check(!RetiresToken("""{"error":{"status":"NOT_FOUND","message":"Requested entity was not found"}}""") &&
+    !RetiresToken(RejectedPush("type.googleapis.com/google.rpc.ErrorInfo", "UNREGISTERED")) &&
+    !RetiresToken(RejectedPush(fcmDetail, "UNAVAILABLE")),
+    "a missing project, unrelated detail or provider outage preserves valid device registrations for retry");
+Check(!RetiresToken("<html>NOT_FOUND</html>") && !RetiresToken("""{"error":{"details":[null,{"@type":12}]}}"""),
+    "nonstandard gateway responses cannot retire a registered phone");
 Console.WriteLine($"{checks} push checks passed.");

@@ -5,6 +5,10 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 
 const ICON_IDS = Object.freeze(['original', 'emerald', 'ivory']);
+const WINDOWS_NOTIFICATION_ID = Object.freeze({
+  appUserModelId: 'Nivra.PrivateMessenger',
+  toastActivatorClsid: '{73CF0631-54EF-456F-A0A4-0C8770148D17}',
+});
 const ICON_FILES = Object.freeze(Object.fromEntries(ICON_IDS.map(id => [id, `launcher-${id}.ico`])));
 
 function isLauncherIcon(value) {
@@ -84,9 +88,10 @@ function createLauncherAppearanceManager(options) {
         if (typeof details.target !== 'string' || details.target.includes('\0')
           || path.resolve(details.target).toLowerCase() !== executablePath.toLowerCase()
           || (details.args && details.args.trim())) continue;
-        // Update only existing links that still target this executable; never create a
-        // missing shortcut or change its target, arguments, working directory or identity.
-        options.shell.writeShortcutLink(shortcut, 'update', { icon: selectedPath, iconIndex: 0 });
+        // Windows associates background toasts with the identity on the Start shortcut.
+        options.shell.writeShortcutLink(shortcut, 'update', {
+          icon: selectedPath, iconIndex: 0, ...WINDOWS_NOTIFICATION_ID,
+        });
       } catch {
         // A deleted, customized, inaccessible or cached shortcut must not prevent opening Nivra.
       }
@@ -146,4 +151,4 @@ function installLauncherAppearanceHandlers({ ipcMain, assertTrustedRenderer, man
   });
 }
 
-module.exports = { ICON_IDS, isLauncherIcon, createLauncherAppearanceManager, installLauncherAppearanceHandlers };
+module.exports = { ICON_IDS, WINDOWS_NOTIFICATION_ID, isLauncherIcon, createLauncherAppearanceManager, installLauncherAppearanceHandlers };

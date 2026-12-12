@@ -48,10 +48,13 @@ test('preload exposes narrow update actions and strips IPC events or extra state
 async function mainFixture() {
   const handlers = new Map(), timers = [], calls = [], spawnCalls = [];
   let window, updateOptions;
+  const loaded = [], notificationIds = {};
   const app = new EventEmitter();
   Object.assign(app, {
     isPackaged: true, requestSingleInstanceLock: () => true, whenReady: () => Promise.resolve(),
     getVersion: () => '4.0.1', getPath: () => 'C:\\Nivra-Test-Profile', quit: () => calls.push('quit'),
+    setAppUserModelId: id => { notificationIds.appUserModelId = id; },
+    setToastActivatorCLSID: id => { notificationIds.toastActivatorClsid = id; },
   });
   class FakeWindow extends EventEmitter {
     constructor(options) {
@@ -67,7 +70,7 @@ async function mainFixture() {
     isFocused() { return true; }
     setContentProtection(enabled) { this.contentProtected = enabled; }
     isDestroyed() { return false; }
-    loadFile(file) { this.webContents.mainFrame.url = pathToFileURL(file).href; }
+    loadFile(file, options) { loaded.push([file, options]); this.webContents.mainFrame.url = pathToFileURL(file).href; }
     static getAllWindows() { return [window]; }
   }
   const manager = Object.fromEntries(['checkForUpdate', 'downloadUpdate', 'installUpdate', 'getUpdateState'].map(method => [method, async () => {
@@ -95,8 +98,25 @@ async function mainFixture() {
     },
   });
   await Promise.resolve();
-  return { handlers, calls, timers, window, manager, updateOptions, spawnCalls };
+  return { handlers, calls, timers, window, manager, updateOptions, spawnCalls, loaded, notificationIds, app };
 }
+
+test('packaged Windows uses the shortcut identity and recovers a failed background renderer once per attempt', async () => {
+  const { window, loaded, timers, notificationIds, app } = await mainFixture();
+  assert.deepEqual(notificationIds, require('./launcher-appearance').WINDOWS_NOTIFICATION_ID);
+  const gone = reason => window.webContents.emit('render-process-gone', {}, { reason });
+  gone('clean-exit');
+  assert.equal(timers.length, 0);
+  gone('oom'); gone('crashed');
+  assert.equal(timers.length, 1);
+  assert.equal(window.contentProtected, true);
+  timers.shift()();
+  assert.deepEqual(loaded[1], loaded[0]);
+  gone('killed');
+  app.emit('before-quit');
+  timers.shift()();
+  assert.equal(loaded.length, 2);
+});
 
 test('all update IPC rejects remote frames, child frames and renderer-supplied update parameters', async () => {
   const { handlers, calls, window } = await mainFixture();

@@ -18,12 +18,14 @@ public final class NivraPushRegistrationWorker extends Worker {
     @NonNull @Override public Result doWork() {
         Context context = getApplicationContext();
         boolean retry = false;
-        for (JSONObject session : NivraNativePushRegistration.readAll(context)) {
-            if (isStopped()) return Result.success();
-            String token = session.optString("pendingToken");
-            if (token.isEmpty() || !NivraNativePushRegistration.isCurrent(context, session, token)) continue;
-            retry |= renewAccount(context, session, token);
-        }
+        try {
+            for (JSONObject session : NivraNativePushRegistration.readAll(context)) {
+                if (isStopped()) return Result.success();
+                String token = session.optString("pendingToken");
+                if (token.isEmpty() || !NivraNativePushRegistration.isCurrent(context, session, token)) continue;
+                retry |= renewAccount(context, session, token);
+            }
+        } catch (IllegalStateException unavailable) { return retryBounded(); }
         return retry ? retryBounded() : Result.success();
     }
 

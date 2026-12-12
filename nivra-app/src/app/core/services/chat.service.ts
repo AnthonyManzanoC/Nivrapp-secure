@@ -94,6 +94,7 @@ interface SendPayloadOptions {
 interface ChatSendContext {
   userId: string;
   deviceId: string;
+  generation?: number;
 }
 
 interface MessageSyncCursor {
@@ -123,6 +124,8 @@ interface ConversationPageState {
   oldestLoadedId: string | null;
   hasMore: boolean;
   loadingOlder: boolean;
+  olderRemoteCursor?: { at: string; id: string } | null;
+  olderRequest?: symbol;
 }
 
 const TTL_SWEEP_INTERVAL_MS = 30_000;
@@ -282,19 +285,18 @@ export class ChatService implements OnDestroy {
       void this.retryRecoveredHistory();
     });
     effect(() => {
+      const pendingChats = new Set(this.textOutbox.entries().map(entry => entry.conversationId));
+      if (!pendingChats.size) return;
+      const messages = this.messagesByConversation();
+      untracked(() => this.textOutbox.reconcile([...pendingChats].flatMap(id => messages[id] ?? [])));
+    });
+    effect(() => {
       const userId = this.auth.session()?.user.id;
       const conversations = this.conversations();
       this.privateChats.protectedIdsForUser(userId ?? '');
       this.contacts();
       this.profilesByUserId();
       this.messagesByConversation();
-      untracked(() => {
-        const pendingChats = new Set(this.textOutbox.entries().map(entry => entry.conversationId));
-        if (pendingChats.size) {
-          const messages = this.messagesByConversation();
-          this.textOutbox.reconcile([...pendingChats].flatMap(id => messages[id] ?? []));
-        }
-      });
       if (userId && conversations.length) {
         untracked(() => this.scheduleLaunchCacheSave(userId));
       }
@@ -824,22 +826,40 @@ export class ChatService implements OnDestroy {
       await this.loadMessages(conversationId);
       return true;
     }
-    this.patchConversationPageState(conversationId, { loadingOlder: true });
+    const context = this.captureSendContext();
+    const generation = this.historyGeneration(conversationId);
+    const current = () => this.isSendContextCurrent(context) && generation === this.historyGeneration(conversationId);
+    let olderRemoteCursor = paging?.olderRemoteCursor;
+    if (olderRemoteCursor === undefined) olderRemoteCursor = { at: oldest.at, id: oldest.id };
+    const olderRequest = Symbol();
+    this.patchConversationPageState(conversationId, { loadingOlder: true, olderRequest });
     try {
       const cached = await this.loadCachedMessages(conversationId, {
         before: oldest.at,
         beforeId: oldest.id,
         limit: CHAT_PAGE_SIZE,
       });
-      const remote = await this.loadRemoteMessagesPage(conversationId, {
-        before: oldest.at,
-        beforeId: oldest.id,
-      }).catch(() => []);
-      const loaded = cached.length + remote.length;
-      this.refreshConversationPageState(conversationId, remote.length >= CHAT_PAGE_SIZE || cached.length >= CHAT_PAGE_SIZE);
-      return loaded > 0;
+      if (!current()) return false;
+      let remote: MessageResponse[] = [];
+      if (olderRemoteCursor) {
+        try {
+          remote = await this.loadRemoteMessagesPage(conversationId, { before: olderRemoteCursor.at, beforeId: olderRemoteCursor.id });
+          if (!current()) return false;
+          olderRemoteCursor = remote.length >= CHAT_PAGE_SIZE ? { at: remote[0].serverReceivedAt, id: remote[0].id } : null;
+        } catch (error) {
+          if (!current()) return false;
+          // Cache and server can cover different ranges. Retry the same server boundary after a failed page.
+          this.patchConversationPageState(conversationId, { olderRemoteCursor, hasMore: true });
+          if (!cached.length) throw error;
+          return true;
+        }
+      }
+      this.patchConversationPageState(conversationId, { olderRemoteCursor, hasMore: !!olderRemoteCursor || cached.length >= CHAT_PAGE_SIZE });
+      return cached.length + remote.length > 0;
     } finally {
-      this.patchConversationPageState(conversationId, { loadingOlder: false });
+      if (this.conversationPaging()[conversationId]?.olderRequest === olderRequest) {
+        this.patchConversationPageState(conversationId, { loadingOlder: false, olderRequest: undefined });
+      }
     }
   }
 
@@ -1232,13 +1252,12 @@ export class ChatService implements OnDestroy {
       && !!validatedCallSummary(options.clientMessageId, payload, conversation.id);
     const requireAccess = () => { if (!internalSummary) this.assertPrivateChatUnlocked(conversation.id); };
     requireAccess();
-    const requestedUserId = this.auth.session()?.user.id;
+    const context = this.captureSendContext();
     const identity = await bounded(this.auth.ensureDeviceIdentity());
-    if (this.auth.session()?.user.id !== requestedUserId || identity.userId !== requestedUserId
-      || identity.deviceId !== this.auth.session()?.device.id) {
+    this.assertSendContext(context);
+    if (identity.userId !== context.userId || identity.deviceId !== context.deviceId) {
       throw new Error('La cuenta o el dispositivo cambió durante el envío. Vuelve al chat y reintenta.');
     }
-    const context = this.captureSendContext();
     requireAccess();
     if (this.isConversationBlocked(conversation.id)) {
       throw new Error('Desbloquea este contacto o chat antes de enviar mensajes.');
@@ -1303,8 +1322,11 @@ export class ChatService implements OnDestroy {
       response = await firstValueFrom(this.api.post<MessageResponse>(endpoint, request));
     }
     this.assertSendContext(context);
-    await this.ratchet?.confirmSent(response, outgoingPayload, () => historyGeneration === this.historyGeneration(conversation.id));
-    if (options.queueManaged && historyGeneration !== this.historyGeneration(conversation.id)) return response;
+    await this.ratchet?.confirmSent(response, outgoingPayload,
+      () => this.isSendContextCurrent(context) && historyGeneration === this.historyGeneration(conversation.id));
+    this.assertSendContext(context);
+    if (historyGeneration !== this.historyGeneration(conversation.id)
+      || !internalSummary && this.privateChats?.isLocked(conversation.id)) return response;
     if (!options.suppressLocalMessage) {
       if (options.clientMessageId?.startsWith('call-summary:') && response.senderUserId !== context.userId) await this.ingestMessage(response, false);
       else await this.ingestLocalSent(response, outgoingPayload);
@@ -2144,7 +2166,7 @@ export class ChatService implements OnDestroy {
     if (!current) {
       return false;
     }
-    const ingestContext: ChatSendContext = { userId: current.user.id, deviceId: current.device.id };
+    const ingestContext: ChatSendContext = { userId: current.user.id, deviceId: current.device.id, generation: this.auth.sessionGeneration?.() };
     const recipients = this.ownRecipientCandidates(message.recipients, current.user.id, current.device.id);
     if (!recipients.length) return false;
     const recipient = recipients[0];
@@ -3125,7 +3147,8 @@ export class ChatService implements OnDestroy {
     this.patchConversationPageState(conversationId, {
       oldestLoadedAt: oldest?.at ?? null,
       oldestLoadedId: oldest?.id ?? null,
-      hasMore: hasMore ?? current?.hasMore ?? Boolean(oldest && (this.messagesByConversation()[conversationId] ?? []).length >= CHAT_PAGE_SIZE),
+      hasMore: Boolean(current?.olderRemoteCursor)
+        || (hasMore ?? current?.hasMore ?? Boolean(oldest && (this.messagesByConversation()[conversationId] ?? []).length >= CHAT_PAGE_SIZE)),
       loadingOlder: current?.loadingOlder ?? false,
     });
   }
@@ -4764,12 +4787,13 @@ export class ChatService implements OnDestroy {
     if (!current?.user.id || !current.device.id) {
       throw new Error('Inicia sesión antes de enviar un mensaje.');
     }
-    return { userId: current.user.id, deviceId: current.device.id };
+    return { userId: current.user.id, deviceId: current.device.id, generation: this.auth.sessionGeneration?.() };
   }
 
   private isSendContextCurrent(context: ChatSendContext): boolean {
     const current = this.auth.session();
-    return current?.user.id === context.userId && current?.device.id === context.deviceId;
+    return current?.user.id === context.userId && current?.device.id === context.deviceId
+      && this.auth.sessionGeneration?.() === context.generation;
   }
 
   private assertSendContext(context: ChatSendContext): void {

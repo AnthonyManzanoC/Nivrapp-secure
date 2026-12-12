@@ -384,9 +384,11 @@ export class RatchetMessagingService implements OnDestroy {
 
   async confirmed(conversationId: string, clientMessageId: string): Promise<MessageResponse | null> {
     if (!environment.ratchetEnabled) return null;
+    const owner = this.owner();
     return this.run(async () => {
-      const owner = this.owner();
+      owner.assert();
       if (!await this.history.readRatchetState(owner.userId, owner.deviceId)) return null;
+      owner.assert();
       const engine = await this.open(false), entry = (await this.state(engine)).confirmed[clientMessageId]; owner.assert();
       if (!entry) return null;
       if (entry.conversationId !== conversationId) throw Error('Identificador de envío reutilizado.');
@@ -398,8 +400,11 @@ export class RatchetMessagingService implements OnDestroy {
   }
   async confirmSent(message: MessageResponse, payload: ChatPayload, isCurrent: () => boolean = () => true): Promise<void> {
     if (!message.recipients.some(recipient => this.isEnvelope(recipient.header))) return;
+    const owner = this.owner();
     return this.run(async () => {
-      const owner = this.owner(), engine = await this.open(false), state = await this.state(engine);
+      owner.assert();
+      const engine = await this.open(false), state = await this.state(engine);
+      owner.assert();
       // History must be durable before the only local self-copy is released.
       if (isCurrent() && message.senderUserId === owner.userId && message.senderDeviceId === owner.deviceId && message.recipients.some(recipient => recipient.deviceId === owner.deviceId && this.isEnvelope(recipient.header))) await this.persistDelivery(message, payload, 'sent', isCurrent);
       owner.assert();

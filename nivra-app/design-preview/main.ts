@@ -279,6 +279,6 @@ bootstrapApplication(PreviewRoot, { providers: [
   { provide: NativeDeviceService, useValue: { getPendingShareIntent: async () => ({
     id: 'preview-share', text: 'Te comparto el plan para este fin de semana.', files: [],
   }) } },
-  { provide: PushService, useValue: { permission: signal('default'), registering: signal(false), tokenId: signal(null), registeredOnServer: signal(false), serverReady: signal(true), error: signal(''), refreshStatus: async () => true, requestPermissionAndRegister: async () => false } },
+  { provide: PushService, useValue: { permission: signal('default'), settingsBlocked: signal(null), callChannelEnabled: signal(null), registering: signal(false), tokenId: signal(null), registeredOnServer: signal(false), serverReady: signal(true), error: signal(''), refreshStatus: async () => true, requestPermissionAndRegister: async () => false } },
   { provide: TranslateService, useValue: { instant: (_key: string, fallback: string) => fallback, currentLanguage: signal('es') } },
 ] }).catch(error => console.error(error));

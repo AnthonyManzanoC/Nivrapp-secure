@@ -2,6 +2,7 @@ import { TransientNoticeDirective } from './transient-notice.directive';
 import { CommonModule } from '@angular/common';
 import { Component, EventEmitter, Input, Output } from '@angular/core';
 import { CallGameAction, CallGameKind, CallGameState, TRIVIA_QUESTION_COUNT, reversiFlips } from '../core/games/call-game-engine';
+import { isExtendedCallGame } from '../core/games/call-game-kinds';
 
 @Component({
   selector: 'app-call-game-panel',
@@ -15,6 +16,7 @@ export class CallGamePanelComponent {
   @Input() currentUserId = '';
   @Input() participants: Array<{ userId: string; label: string }> = [];
   @Input() transportReady = false;
+  @Input() extendedBoardsReady = false;
   @Input() error = '';
   @Input() activeGameAvailable = false;
   @Output() resume = new EventEmitter<void>();
@@ -33,7 +35,10 @@ export class CallGamePanelComponent {
     { kind: 'reversi', title: 'Reversi', symbol: '◐', description: 'Encierra fichas rivales. Gana quien conquista más casillas.' },
     { kind: 'hex', title: 'Hex', symbol: '⬡', description: 'Conecta tus dos bordes con un camino de fichas.' },
     { kind: 'dots-boxes', title: 'Puntos y cajas', symbol: '•─•', description: 'Cierra cajas para sumar puntos y repetir turno.' },
+    { kind: 'light-islands', title: 'Islas de luz', symbol: '✦', description: 'Coloca una ficha junto a dos o más del rival para convertirlas. Gana quien ocupe más casillas al llenar el tablero.' },
+    { kind: 'echo-crossing', title: 'Cruce de ecos', symbol: '◇', description: 'Al colocar tu ficha, sumas un punto por cada ficha rival que toque por un lado. Gana el mayor puntaje al llenar el tablero.' },
   ];
+  readonly isExtendedCallGame = isExtendedCallGame;
 
   remaining(): number { return this.state?.board.filter(cell => cell === null).length ?? 0; }
   readonly dotsCells = Array.from({length:25}, (_, index) => {
@@ -56,6 +61,7 @@ export class CallGamePanelComponent {
     return this.participants.find((person) => person.userId === userId)?.label || 'Participante';
   }
 
+  rules(): string { return this.choices.find(choice => choice.kind === this.state?.kind)?.description ?? ''; }
   title(): string { return this.choices.find((choice) => choice.kind === this.state?.kind)?.title || 'Juegos en llamada'; }
   isHost(): boolean { return this.state?.hostUserId === this.currentUserId; }
   hasJoined(): boolean { return this.state?.playerIds.includes(this.currentUserId) === true; }
@@ -72,6 +78,7 @@ export class CallGamePanelComponent {
       if (state.draw) { return '¡Empate!'; }
       return state.winnerId === this.currentUserId ? '¡Ganaste la ronda!' : `${this.label(state.winnerId)} ganó la ronda`;
     }
+    if (!this.transportReady) return 'Partida en espera mientras se restablece la conexión.';
     if (state.status === 'lobby') {
       return state.playerIds.length < 2 ? 'Esperando a otra persona de la llamada' : 'Todo listo. El anfitrión puede comenzar.';
     }
@@ -83,6 +90,14 @@ export class CallGamePanelComponent {
   }
 
   symbol(userId: string | null): string { return userId ? (userId === this.state?.playerIds[0] ? '×' : '○') : ''; }
+
+  canCreate(kind: CallGameKind): boolean {
+    return this.transportReady && !this.activeGameAvailable && (!isExtendedCallGame(kind) || this.extendedBoardsReady);
+  }
+
+  choose(kind: CallGameKind): void {
+    if (this.canCreate(kind)) this.create.emit(kind);
+  }
 
   dispatch(type: 'join' | 'start' | 'rematch' | 'leave'): void {
     if (!this.state || !this.transportReady) { return; }
@@ -96,6 +111,7 @@ export class CallGamePanelComponent {
 
   answer(optionIndex: number): void {
     if (!this.state || !this.transportReady || !this.hasJoined() || this.hasAnswered() || this.state.status !== 'playing') { return; }
-    this.action.emit({ type: 'answer', gameId: this.state.id, expectedRevision: this.state.revision, optionIndex });
+    this.action.emit({ type: 'answer', gameId: this.state.id, expectedRevision: this.state.revision, optionIndex,
+      round: this.state.round, questionIndex: this.state.questionIndex });
   }
 }

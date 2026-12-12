@@ -8,7 +8,7 @@ const { DEFAULT_API_ORIGIN, PINNED_API_ORIGINS, allowedApiOrigin } = require('./
 const { installWindowPrivacy } = require('./window-privacy');
 const { isBundledEntry, isTrustedIpc } = require('./renderer-security');
 const { createElectronRequest, createUpdateManager, updateErrorCode } = require('./update-manager');
-const { createLauncherAppearanceManager, installLauncherAppearanceHandlers } = require('./launcher-appearance');
+const { createLauncherAppearanceManager, installLauncherAppearanceHandlers, WINDOWS_NOTIFICATION_ID } = require('./launcher-appearance');
 const { registerRatchetScheme, installRatchetAssets } = require('./ratchet-assets');
 if (protocol) registerRatchetScheme(protocol);
 
@@ -328,7 +328,33 @@ function createWindow(webRoot, apiBaseUrl) {
     }
   });
 
-  mainWindow.loadFile(indexPath, { query });
+  const window = mainWindow;
+  const privacy = windowPrivacy;
+  let retryTimer = null;
+  let retryDelay = 1000;
+  let lastRetry = 0;
+  function scheduleRecovery() {
+    if (retryTimer !== null || isQuitting || window.isDestroyed()) return;
+    privacy.setProtected(true);
+    if (Date.now() - lastRetry > 60_000) retryDelay = 1000;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (isQuitting || window.isDestroyed()) return;
+      lastRetry = Date.now();
+      retryDelay = Math.min(30_000, retryDelay * 2);
+      loadEntry();
+    }, retryDelay);
+  }
+  function loadEntry() {
+    Promise.resolve(window.loadFile(indexPath, { query })).catch(scheduleRecovery);
+  }
+  window.webContents.on('render-process-gone', (_event, details) => {
+    if (['crashed', 'oom', 'killed', 'abnormal-exit', 'launch-failed'].includes(details.reason)) scheduleRecovery();
+  });
+  window.once('closed', () => {
+    if (retryTimer !== null) clearTimeout(retryTimer);
+  });
+  loadEntry();
 }
 
 function installApiCorsBridge(apiBaseUrl) {
@@ -358,6 +384,10 @@ if (!hasSingleInstanceLock) {
   app.on("second-instance", showMainWindow);
 
   app.whenReady().then(() => {
+    if (process.platform === 'win32' && app.isPackaged) {
+      app.setAppUserModelId(WINDOWS_NOTIFICATION_ID.appUserModelId);
+      app.setToastActivatorCLSID(WINDOWS_NOTIFICATION_ID.toastActivatorClsid);
+    }
     Menu.setApplicationMenu(null);
     const webRoot = resolveWebRoot();
     if (protocol) installRatchetAssets(protocol, webRoot);

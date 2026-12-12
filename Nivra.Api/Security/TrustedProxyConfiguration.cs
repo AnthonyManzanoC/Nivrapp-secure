@@ -15,7 +15,7 @@ public static class TrustedProxyConfiguration
         };
         // Clear the implicit loopback trust; production trusts only operator-specified hops.
         options.KnownProxies.Clear();
-        options.KnownNetworks.Clear();
+        options.KnownIPNetworks.Clear();
         foreach (var item in configuration.GetSection("ReverseProxy:KnownProxies").Get<string[]>() ?? [])
         {
             if (!IPAddress.TryParse(item, out var address)) throw new InvalidOperationException("Invalid trusted proxy address.");
@@ -27,9 +27,9 @@ public static class TrustedProxyConfiguration
             if (pieces.Length != 2 || !IPAddress.TryParse(pieces[0], out var address) || !int.TryParse(pieces[1], out var prefix) ||
                 prefix <= 0 || prefix > (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? 32 : 128))
                 throw new InvalidOperationException("Invalid trusted proxy CIDR network. Trusting every network is forbidden.");
-            options.KnownNetworks.Add(new Microsoft.AspNetCore.HttpOverrides.IPNetwork(address, prefix));
+            options.KnownIPNetworks.Add(new System.Net.IPNetwork(address, prefix));
         }
-        if (options.KnownProxies.Count == 0 && options.KnownNetworks.Count == 0)
+        if (options.KnownProxies.Count == 0 && options.KnownIPNetworks.Count == 0)
             throw new InvalidOperationException("Forwarded headers require an explicit trusted proxy or network list.");
         return options;
     }

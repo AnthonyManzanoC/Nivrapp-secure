@@ -50,9 +50,9 @@ var config = Config(settings);
 Check(TrustedProxyConfiguration.Read(config) is null, "unconfigured forwarded headers do not trust caller-supplied IPs");
 var proxySettings = new Dictionary<string, string?> { ["ReverseProxy:Enabled"] = "true", ["ReverseProxy:KnownProxies:0"] = "192.0.2.2" };
 var trustedProxy = TrustedProxyConfiguration.Read(Config(proxySettings))!;
-Check(trustedProxy.KnownProxies.Count == 1 && trustedProxy.KnownProxies[0].ToString() == "192.0.2.2" && trustedProxy.KnownNetworks.Count == 0, "forwarded headers trust only explicitly configured proxies");
+Check(trustedProxy.KnownProxies.Count == 1 && trustedProxy.KnownProxies[0].ToString() == "192.0.2.2" && trustedProxy.KnownIPNetworks.Count == 0, "forwarded headers trust only explicitly configured proxies");
 proxySettings = new() { ["ReverseProxy:Enabled"] = "true", ["ReverseProxy:KnownNetworks:0"] = "192.0.2.0/24" };
-Check(TrustedProxyConfiguration.Read(Config(proxySettings))!.KnownNetworks.Count == 1, "explicit proxy networks retain bounded CIDR scope");
+Check(TrustedProxyConfiguration.Read(Config(proxySettings))!.KnownIPNetworks.Count == 1, "explicit proxy networks retain bounded CIDR scope");
 foreach (var network in new[] { "0.0.0.0/0", "::/0", "not-a-network", "192.0.2.0/99" })
 {
     var rejected = false;
@@ -155,6 +155,19 @@ await MessageDeliveryDispatch.NotifyAsync(committedMessage,
     NullLogger.Instance, CancellationToken.None);
 Check(notifiedDevices.SequenceEqual(committedMessage.Recipients.Select(recipient => recipient.DeviceId)), "a failed realtime notification does not suppress other devices after message commit");
 Check(notifiedUsers.SequenceEqual(new[] { "bob", "carol" }), "realtime failure still attempts push once per receiving user and excludes the sender");
+var stalledDevice = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+var realtimeDelivered = new System.Collections.Concurrent.ConcurrentBag<string>();
+try
+{
+    await MessageDeliveryDispatch.NotifyCommittedRealtimeAsync(committedMessage, async (recipient, _) =>
+    {
+        if (recipient.DeviceId == "sender-phone") await stalledDevice.Task;
+        realtimeDelivered.Add(recipient.DeviceId);
+    }, NullLogger.Instance, TimeSpan.FromSeconds(1));
+    Check(realtimeDelivered.Order().SequenceEqual(new[] { "bob-desktop", "bob-phone", "carol-phone" }),
+        "a stalled realtime device leaves the other devices free to receive the committed message");
+}
+finally { stalledDevice.TrySetResult(); }
 notifiedUsers.Clear();
 await MessageDeliveryDispatch.NotifyAsync(committedMessage,
     (_, _) => Task.FromException(new IOException("realtime unavailable")),

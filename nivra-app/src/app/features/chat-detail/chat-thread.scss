@@ -1,7 +1,7 @@
 .chat-header { border-bottom: 1px solid var(--nivra-line); }
 .chat-header ion-toolbar { --min-height: 72px; padding-inline: 14px; }
 .chat-header ion-buttons ion-button { --border-radius: 13px; --color: var(--nivra-soft); width: 44px; height: 44px; margin: 0; }
-.title-wrap { width: calc(100% - 172px); max-width: calc(100% - 172px); gap: 10px; }
+.title-wrap { width: min(100%, 520px); max-width: 100%; gap: 10px; }
 .title-wrap h1 { font-size: 16px; font-weight: 700; letter-spacing: -.3px; }
 .title-wrap p { margin-top: 4px; font-size: 12px; }
 .title-wrap .avatar { width: 42px; height: 42px; border: 1px solid var(--nivra-selection-line); border-radius: 14px; background: var(--nivra-selection); color: var(--nivra-brand-2); box-shadow: none; }
@@ -31,11 +31,16 @@
 .thread-search-input { display: flex; align-items: center; gap: 8px; min-width: 100px; flex: 1; min-height: 44px; padding: 8px 12px; border: 1px solid var(--nivra-line); border-radius: 12px; background: var(--nivra-bg-3); }
 .thread-search-input:focus-within { border-color: var(--nivra-selection-line); box-shadow: 0 0 0 3px var(--nivra-ring); }
 .thread-search-input input { width: 100%; min-width: 0; border: 0; background: transparent; color: var(--nivra-text); outline: 0; font-size: 13px; }
-.thread-search-input span { font-size: 10px; color: var(--nivra-muted); }
+.thread-search-input span { flex: 0 0 auto; font-size: 11px; color: var(--nivra-muted); font-variant-numeric: tabular-nums; }
 .thread-search > button { width: 44px; height: 44px; border: 0; border-radius: 12px; display: grid; place-items: center; background: transparent; color: var(--nivra-soft); }
 .thread-search small { flex-basis: 100%; color: var(--nivra-muted); font-size: 10px; padding-inline: 10px; }
-.jump-latest { right: 14px; bottom: 14px; width: 42px; height: 42px; display: grid; place-items: center; border: 1px solid var(--nivra-line); border-radius: 50%; background: var(--nivra-panel-solid); color: var(--nivra-text); box-shadow: var(--nivra-shadow-tiny); }
+.jump-latest { right: max(14px, env(safe-area-inset-right)); bottom: 14px; width: 44px; height: 44px; display: grid; place-items: center; border: 1px solid var(--nivra-line); border-radius: 50%; background: var(--nivra-panel-solid); color: var(--nivra-text); box-shadow: var(--nivra-shadow-tiny); }
 .jump-latest ion-icon { font-size: 23px; }
+.thread-history-control { align-self: center; max-width: 100%; margin-block: 4px 10px; display: grid; justify-items: center; gap: 6px; text-align: center; }
+.thread-history-control p { margin: 0; color: var(--nivra-text); font-size: 13px; }
+.thread-history-control button { display: flex; align-items: center; justify-content: center; gap: 7px; min-height: 44px; padding: 7px 14px; border: 1px solid var(--nivra-line); border-radius: 14px; background: var(--nivra-panel-solid); color: var(--nivra-text); font: inherit; font-size: 13px; }
+.thread-history-control :is(ion-icon, ion-spinner) { width: 17px; height: 17px; }
+.thread-history-control button:disabled { color: var(--nivra-muted); }
 .composer-footer { background: var(--nivra-panel-solid); padding-bottom: var(--safe-area-inset-bottom, var(--ion-safe-area-bottom, env(safe-area-inset-bottom, 0px))); }
 .composer { padding: 14px 20px 5px; gap: 10px; border-top: 1px solid var(--nivra-line); background: var(--nivra-panel-solid); backdrop-filter: none; align-items: flex-end; }
 .composer-input { flex: 1; min-width: 0; display: flex; align-items: flex-end; border: 1px solid var(--nivra-line); border-radius: 17px; padding: 3px; background: var(--nivra-bg-3); transition: border-color .15s; }
@@ -74,7 +79,7 @@ ion-popover.chat-options-popover::part(content), ion-popover.message-actions-pop
 .media-message-card.sticker img { width: 100%; height: 100%; object-fit: contain; }
 .media-message-card.sticker .media-message-meta { display: none; }
 .sticker-message footer { margin: 3px 0 0 auto; width: fit-content; padding: 3px 7px; border-radius: 12px; background: var(--nivra-panel-solid); color: var(--nivra-muted); }
-:is(.thread-search button, .attachment-option, .call-log-bubble, .privacy-summary, .jump-latest):focus-visible { outline: 2px solid var(--nivra-brand); outline-offset: 2px; }
+:is(.thread-search button, .thread-history-control button, .attachment-option, .call-log-bubble, .privacy-summary, .jump-latest):focus-visible { outline: 2px solid var(--nivra-brand); outline-offset: 2px; }
 :host-context(.nivra-light-theme) .message.mine { background: #e0f3eb; color: #152e27; box-shadow: 0 1px 2px #00000008; }
 :host-context(.nivra-light-theme) .message.mine p, :host-context(.nivra-light-theme) .message.mine .file-copy strong { color: #152e27; }
 :host-context(.nivra-light-theme) .message.mine footer { color: #507b6a; }
@@ -86,15 +91,17 @@ ion-popover.chat-options-popover::part(content), ion-popover.message-actions-pop
 :host-context(.nivra-light-theme) .composer .send { --background: var(--nivra-brand); --color: var(--nivra-on-brand); --box-shadow: none; }
 @media (max-width: 768px) {
   .chat-header ion-toolbar { --min-height: 64px; padding-inline: 0; }
-  .chat-header ion-buttons ion-button { width: 38px; height: 44px; --padding-start: 6px; --padding-end: 6px; }
-  .title-wrap { width: calc(100vw - 152px); max-width: calc(100vw - 152px); gap: 8px; }
+  .chat-header ion-buttons ion-button { min-width: 44px; width: 44px; height: 44px; --padding-start: 6px; --padding-end: 6px; }
+  .chat-header ion-buttons .header-join-call { width: auto; --padding-start: 10px; --padding-end: 10px; }
+  .title-wrap { gap: 8px; }
   .title-wrap h1 { font-size: 15px; }
-  .messages { padding: 18px 12px 20px; }
+  .messages { padding: 18px max(12px, env(safe-area-inset-right)) 20px max(12px, env(safe-area-inset-left)); }
   .message { max-width: 87%; }
-  .message-more { opacity: 0; }
-  .message:focus-within .message-more, .message.actions-open .message-more { opacity: 1; }
+  .message-more { opacity: 0; pointer-events: none; }
+  .message:focus-within .message-more, .message.actions-open .message-more { opacity: 1; pointer-events: auto; }
   .composer { gap: 7px; padding: 9px max(8px, env(safe-area-inset-right)) 3px max(8px, env(safe-area-inset-left)); }
   .composer .composer-input .composer-icon { width: 34px !important; min-width: 34px !important; flex-basis: 34px !important; }
+  .composer .composer-input ion-textarea, .thread-search-input input { font-size: 16px; }
   .composer > ion-button { width: 48px !important; min-width: 48px !important; flex-basis: 48px !important; min-height: 48px; height: 48px; --border-radius: 15px; }
 }
 @media (max-width: 350px) { .composer .composer-input .camera { display: none !important; } .title-wrap .avatar { width: 34px; height: 34px; } }

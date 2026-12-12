@@ -207,6 +207,34 @@ describe('saved account push registration and routing', () => {
     expect(service.refreshPermission).toHaveBeenCalledTimes(2);
   });
 
+  it('repairs the shared native token when only messages are muted and caches a successful repair', async () => {
+    session.set(account()); await flush();
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    nativePermissions.check.and.resolveTo({ receive: 'granted' });
+    native.notificationStatus.and.resolveTo({ notificationsEnabled: true, messageChannelEnabled: false, incomingCallChannelEnabled: true });
+    const register = spyOn<any>(service, 'initializeNativeFirebase').and.callFake(async () => {
+      service.tokenId.set('registration-id'); service.registeredOnServer.set(true); service.serverReady.set(true);
+      return service.nativeBackgroundReady();
+    });
+    await service.resumeNativeRegistration();
+    await service.resumeNativeRegistration();
+    expect(service.callChannelEnabled()).toBeTrue();
+    expect(register).toHaveBeenCalledTimes(1);
+    expect(service.nativeBackgroundReady()).toBeFalse();
+    expect((service as any).nativeRepairTimer).toBeNull();
+  });
+
+  it('reads disabled call settings even if the API session check is temporarily offline', async () => {
+    session.set(account()); await flush();
+    nativePermissions.check.and.resolveTo({ receive: 'granted' });
+    native.notificationStatus.and.resolveTo({ notificationsEnabled: true, messageChannelEnabled: true, incomingCallChannelEnabled: false });
+    spyOn(TestBed.inject(AuthService), 'ensureFreshSession').and.resolveTo(false);
+    expect(await service.refreshStatus()).toBeFalse();
+    expect(service.permission()).toBe('granted');
+    expect(service.callChannelEnabled()).toBeFalse();
+    expect(api.get).not.toHaveBeenCalled();
+  });
+
   it('discards a late token response after A to B to A even if the same tuple is active again', async () => {
     const response = new Subject<any>(); api.post.and.returnValue(response); session.set(account());
     const registration = (service as any).registerServerToken('token'); await Promise.resolve(); await Promise.resolve();

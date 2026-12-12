@@ -96,8 +96,11 @@ export class PushService {
   readonly error = signal('');
   readonly registering = signal(false);
   readonly settingsBlocked = signal<'app' | 'messages' | null>(null);
-  readonly nativeBackgroundReady = computed(() => this.permission() === 'granted' && !this.settingsBlocked()
+  readonly callChannelEnabled = signal<boolean | null>(null);
+  private readonly nativeRegistrationReady = computed(() => this.permission() === 'granted'
     && this.serverReady() && this.registeredOnServer() === true && Boolean(this.tokenId()));
+  readonly nativeBackgroundReady = computed(() => this.nativeRegistrationReady() && !this.settingsBlocked()
+    && this.callChannelEnabled() !== false);
 
   constructor() {
     const foregroundRepair = () => {
@@ -230,7 +233,7 @@ export class PushService {
       this.initializing = false;
       this.registering.set(false);
       if (Capacitor.isNativePlatform()) {
-        if (this.nativeBackgroundReady()) {
+        if (this.nativeRegistrationReady()) {
           this.lastNativeSuccessAt = Date.now(); this.nativeRepairAttempt = 0; this.cancelNativeRepair();
         } else this.scheduleNativeRepair();
       }
@@ -257,8 +260,7 @@ export class PushService {
     const scope = this.pushScope();
     if (Capacitor.isNativePlatform()) {
       const result = await this.nativePermissions.check().catch(() => null);
-      const settings: { notificationsEnabled?: boolean; messageChannelEnabled?: boolean } | undefined =
-        await this.nativeDevice.notificationStatus?.().catch(() => ({}));
+      const settings = await this.nativeDevice.notificationStatus?.().catch(() => undefined);
       if (scope !== this.pushScope()) return this.permission();
       const permission = result ? this.mapNativePermission(result.receive) : this.permission();
       // Android 13 reports notifications disabled before the first runtime
@@ -266,6 +268,7 @@ export class PushService {
       const appBlocked = settings?.notificationsEnabled === false && permission !== 'default';
       this.settingsBlocked.set(appBlocked ? 'app'
         : settings?.messageChannelEnabled === false ? 'messages' : null);
+      this.callChannelEnabled.set(settings?.incomingCallChannelEnabled ?? null);
       if (result) this.permission.set(appBlocked ? 'denied' : permission);
     } else this.permission.set('Notification' in window ? Notification.permission : 'unsupported');
     return this.permission();
@@ -285,9 +288,9 @@ export class PushService {
   private async repairNativeRegistration(): Promise<boolean> {
     const scope = this.pushScope(), previous = this.permission();
     await this.refreshPermission();
-    if (scope !== this.pushScope() || this.permission() !== 'granted' || this.settingsBlocked()) return false;
+    if (scope !== this.pushScope() || this.permission() !== 'granted') return false;
     const now = Date.now();
-    if (this.nativeBackgroundReady() && now - this.lastNativeSuccessAt < 300_000) return true;
+    if (this.nativeRegistrationReady() && now - this.lastNativeSuccessAt < 300_000) return this.nativeBackgroundReady();
     if (previous === 'granted' && this.lastNativeAttemptAt > 0 && now - this.lastNativeAttemptAt < 15_000) return false;
     return this.initialize();
   }
@@ -303,7 +306,7 @@ export class PushService {
   }
 
   private scheduleNativeRepair(): void {
-    if (this.destroyRef.destroyed || this.nativeRepairTimer !== null || this.permission() !== 'granted' || this.settingsBlocked()
+    if (this.destroyRef.destroyed || this.nativeRepairTimer !== null || this.permission() !== 'granted'
       || !this.auth.isAuthenticated() || document.visibilityState === 'hidden' || navigator.onLine === false) return;
     const scope = this.pushScope();
     const delay = Math.min(300_000, 15_000 * 2 ** Math.min(this.nativeRepairAttempt++, 5));
@@ -321,13 +324,9 @@ export class PushService {
       const now = this.auth.session();
       return !!scope && !!now && scope === now.user.id + ':' + now.device.id && generation === this.auth.sessionGeneration?.();
     };
-    if (!this.auth.isAuthenticated() || !await this.auth.ensureFreshSession() || !current()) return false;
-    // Android permission is native. WebView's Notification.permission is unrelated.
-    if (Capacitor.isNativePlatform()) {
-      await this.refreshPermission();
-      if (!current()) return false;
-    } else if ('Notification' in window) this.permission.set(Notification.permission);
-    else this.permission.set('unsupported');
+    if (!this.auth.isAuthenticated()) return false;
+    await this.refreshPermission();
+    if (!current() || !await this.auth.ensureFreshSession() || !current()) return false;
     const status = await firstValueFrom(this.api.get<PushStatusResponse>('/push-tokens/status').pipe(timeout(12_000))).catch(() => null);
     if (!current()) return false;
     if (!status) { this.serverReady.set(false); this.registeredOnServer.set(null); return false; }

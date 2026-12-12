@@ -1,4 +1,4 @@
-import { Component, DestroyRef, effect, inject, signal, untracked } from '@angular/core';
+import { Component, DestroyRef, computed, effect, inject, signal, untracked } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import { Capacitor } from '@capacitor/core';
 import { PushService } from '../../core/services/push.service';
@@ -20,13 +20,17 @@ export class NotificationCheckComponent {
   readonly reachable = signal(false);
   readonly registered = signal<boolean | null>(null);
   readonly notice = signal('');
+  private readonly sessionScope = computed(() => {
+    const session = this.auth.session();
+    return session ? JSON.stringify([session.user.id, session.device.id, this.auth.sessionGeneration()]) : '';
+  });
   private generation = 0;
   permissionLabel(): string {
     return { granted: 'Permitido', denied: 'Bloqueado en el sistema', default: 'Pendiente de autorización', unsupported: 'No disponible en este entorno' }[this.push.permission()];
   }
   constructor() {
     effect(() => {
-      this.auth.session()?.user.id; this.auth.session()?.device.id;
+      this.sessionScope();
       ++this.generation;
       untracked(() => {
         this.checked.set(false); this.reachable.set(false); this.registered.set(null); this.busy.set(false); this.notice.set('');

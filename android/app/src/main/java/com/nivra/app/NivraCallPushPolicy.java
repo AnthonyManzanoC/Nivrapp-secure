@@ -10,17 +10,27 @@ final class NivraCallPushPolicy {
 
     private NivraCallPushPolicy() { }
 
-    static boolean isTimely(String expiryValue, long sentAt, long now) {
+    static long ringDeadline(String expiryValue, long sentAt, long now) {
+        if (sentAt <= 0 || sentAt > now + 30_000 || now - sentAt >= RING_WINDOW_MS) return 0;
+        long sentDeadline = sentAt + RING_WINDOW_MS;
         long expiry;
-        try { expiry = expiryValue == null || expiryValue.isEmpty() ? sentAt + RING_WINDOW_MS : Long.parseLong(expiryValue); }
-        catch (NumberFormatException ignored) { return false; }
-        return sentAt > 0 && sentAt <= now + 30_000 && now - sentAt < RING_WINDOW_MS && expiry > now && expiry - now <= RING_WINDOW_MS + 30_000;
+        try { expiry = expiryValue == null || expiryValue.isEmpty() ? sentDeadline : Long.parseLong(expiryValue); }
+        catch (NumberFormatException ignored) { return 0; }
+        if (expiry <= now || expiry - now > RING_WINDOW_MS + 30_000) return 0;
+        return Math.min(expiry, Math.min(sentDeadline, now + RING_WINDOW_MS));
     }
 
-    static boolean isCurrent(Context context, Map<String, String> data, long sentAt, long now) {
+    static long currentRingDeadline(Context context, Map<String, String> data, long sentAt, long now) {
         String callId = data.get("callId");
-        return callId != null && !callId.trim().isEmpty() && isTimely(data.get("expiresAt"), sentAt, now) &&
-            !wasEnded(context, data.get("recipientUserId"), data.get("recipientDeviceId"), callId, now);
+        long deadline = ringDeadline(data.get("expiresAt"), sentAt, now);
+        if (callId == null || callId.trim().isEmpty() || deadline == 0 ||
+            wasEnded(context, data.get("recipientUserId"), data.get("recipientDeviceId"), callId, now)) return 0;
+        return deadline;
+    }
+
+    static boolean endsCall(String type) {
+        return "end-call".equals(type) || "call-ended".equals(type) || "call-rejected".equals(type)
+            || "missed-call".equals(type) || "call-timeout".equals(type) || "call-failed".equals(type);
     }
 
     static boolean wasEnded(Context context, String userId, String deviceId, String callId, long now) {

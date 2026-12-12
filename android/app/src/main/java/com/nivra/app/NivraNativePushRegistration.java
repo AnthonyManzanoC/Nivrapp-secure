@@ -44,6 +44,7 @@ final class NivraNativePushRegistration {
     static final String ACTION_PRIVACY_CHANGED = "com.nivra.app.NOTIFICATION_PRIVACY_CHANGED";
     private static final String TOKEN_REPAIR_WORK_NAME = "nivra-native-push-token-repair";
     private static final long REGISTRATION_FRESH_MS = TimeUnit.HOURS.toMillis(24);
+    private static final FcmTokenOrder tokenOrder = new FcmTokenOrder();
     private NivraNativePushRegistration() { }
 
     /** Legacy bridge upserts only its scope; it must never remove the other account. */
@@ -62,7 +63,7 @@ final class NivraNativePushRegistration {
         write(context, root);
         clearNewlyProtectedNotifications(context, root, previousPrivacy);
         if (isScopeChange(previousUser, previousDevice, next.optString("userId"), next.optString("deviceId"))) clearCallNotifications(context, previousUser, previousDevice);
-        schedule(context, registrationChanged);
+        schedule(context, accounts, registrationChanged);
     }
 
     static synchronized void syncAll(Context context, JSObject options) throws Exception {
@@ -98,7 +99,7 @@ final class NivraNativePushRegistration {
             if (indexOf(next, prior.optString("userId"), prior.optString("deviceId")) < 0)
                 clearNotifications(context, prior.optString("userId"), prior.optString("deviceId"));
         }
-        if (next.length() == 0) cancelWork(context); else schedule(context, registrationChanged);
+        if (next.length() == 0) cancelWork(context); else schedule(context, next, registrationChanged);
     }
 
     private static boolean hasNewEpoch(JSONObject next, JSONObject previous) {
@@ -228,10 +229,8 @@ final class NivraNativePushRegistration {
 
     static synchronized List<JSONObject> readAll(Context context) {
         List<JSONObject> values = new ArrayList<>();
-        try {
-            JSONArray accounts = registry(context).optJSONArray("accounts");
-            for (int i = 0; i < accounts.length(); i++) if (accounts.optJSONObject(i) != null) values.add(accounts.optJSONObject(i));
-        } catch (IllegalStateException unavailable) { }
+        JSONArray accounts = registry(context).optJSONArray("accounts");
+        for (int i = 0; i < accounts.length(); i++) if (accounts.optJSONObject(i) != null) values.add(accounts.optJSONObject(i));
         return values;
     }
 
@@ -421,33 +420,53 @@ final class NivraNativePushRegistration {
     }
 
     static synchronized void tokenChanged(Context context, String token) {
+        observeToken(context, token, beginTokenLookup());
+    }
+
+    static synchronized long beginTokenLookup() { return tokenOrder.begin(); }
+
+    private static void observeToken(Context context, String token, long observation) {
+        try { reconcileObservedToken(context, token, observation); }
+        catch (Exception unavailable) { queueTokenRepair(context); }
+    }
+
+    static synchronized void reconcileObservedToken(Context context, String token, long observation) throws Exception {
+        if (token == null || token.trim().isEmpty() || !tokenOrder.accept(observation)) return;
+        reconcileToken(context, token);
+    }
+
+    static synchronized void reconcileToken(Context context, String token) throws Exception {
         if (token == null || token.trim().isEmpty()) return;
-        try {
-            JSONObject root = registry(context);
-            boolean replaced = !token.equals(root.optString("routingToken"));
-            root.put("routingToken", token);
-            JSONArray accounts = root.optJSONArray("accounts");
-            boolean pending = false;
-            for (int i = 0; i < accounts.length(); i++) {
-                JSONObject account = accounts.getJSONObject(i);
-                if (registrationFresh(token, account.optString("registeredToken"), account.optLong("registeredAt"), System.currentTimeMillis(), account.optBoolean("fcmReady")) && account.optString("pendingToken").isEmpty()) continue;
-                account.put("pendingToken", token); pending = true;
+        JSONObject root = registry(context);
+        boolean replaced = !token.equals(root.optString("routingToken"));
+        boolean changed = replaced, pending = false;
+        root.put("routingToken", token);
+        JSONArray accounts = root.optJSONArray("accounts");
+        long now = System.currentTimeMillis();
+        for (int i = 0; i < accounts.length(); i++) {
+            JSONObject account = accounts.getJSONObject(i);
+            String pendingToken = account.optString("pendingToken");
+            if (pendingToken.isEmpty() && registrationFresh(token, account.optString("registeredToken"), account.optLong("registeredAt"), now, account.optBoolean("fcmReady"))) continue;
+            pending = true;
+            if (!token.equals(pendingToken)) {
+                account.put("pendingToken", token);
+                changed = true;
             }
-            write(context, root);
-            if (!pending) return;
-            enqueueRegistration(context, replaced ? ExistingWorkPolicy.REPLACE : ExistingWorkPolicy.KEEP);
-        } catch (Exception ignored) { queueTokenRepair(context); }
+        }
+        if (changed) write(context, root);
+        if (pending) enqueueRegistration(context, replaced ? ExistingWorkPolicy.REPLACE : ExistingWorkPolicy.KEEP);
     }
 
     static boolean registrationFresh(String token, String registeredToken, long registeredAt, long now, boolean fcmReady) {
         return token != null && !token.isEmpty() && token.equals(registeredToken) && fcmReady && registeredAt > 0 && now >= registeredAt && now - registeredAt < REGISTRATION_FRESH_MS;
     }
 
-    private static void schedule(Context context, boolean registrationChanged) {
+    private static void schedule(Context context, JSONArray accounts, boolean registrationChanged) {
         // A new epoch needs a worker with the new scope or credentials.
         // Repeated resume/privacy syncs should preserve an existing retry's backoff.
-        for (JSONObject account : readAll(context)) {
-            if (account.optString("pendingToken").isEmpty()) continue;
+        for (int i = 0; i < accounts.length(); i++) {
+            JSONObject account = accounts.optJSONObject(i);
+            if (account == null || account.optString("pendingToken").isEmpty()) continue;
             if (registrationChanged) enqueueRegistration(context, ExistingWorkPolicy.REPLACE);
             else enqueueRegistration(context, ExistingWorkPolicy.KEEP);
             break;
@@ -456,7 +475,10 @@ final class NivraNativePushRegistration {
             .setConstraints(new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build();
         WorkManager.getInstance(context).enqueueUniquePeriodicWork(MAINTENANCE_WORK_NAME, ExistingPeriodicWorkPolicy.KEEP, maintenance);
-        FirebaseMessaging.getInstance().getToken().addOnSuccessListener(token -> tokenChanged(context, token)).addOnFailureListener(unavailable -> queueTokenRepair(context));
+        long observation = beginTokenLookup();
+        FirebaseMessaging.getInstance().getToken()
+            .addOnSuccessListener(token -> observeToken(context, token, observation))
+            .addOnFailureListener(unavailable -> queueTokenRepair(context));
     }
     private static void enqueueRegistration(Context context, ExistingWorkPolicy policy) {
         OneTimeWorkRequest work = new OneTimeWorkRequest.Builder(NivraPushRegistrationWorker.class)
@@ -465,7 +487,8 @@ final class NivraNativePushRegistration {
         WorkManager.getInstance(context).enqueueUniqueWork(WORK_NAME, policy, work);
     }
     private static synchronized void queueTokenRepair(Context context) {
-        if (readAll(context).isEmpty()) return;
+        // The worker checks for a saved session before contacting Firebase. The
+        // callback may run while Android Keystore is temporarily unavailable.
         OneTimeWorkRequest repair = new OneTimeWorkRequest.Builder(NivraPushMaintenanceWorker.class)
             .setConstraints(new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build();
@@ -477,10 +500,8 @@ final class NivraNativePushRegistration {
     }
 
     static synchronized boolean isCurrent(Context context, JSONObject snapshot, String token) {
-        try {
-            JSONObject value = find(registry(context).optJSONArray("accounts"), snapshot.optString("userId"), snapshot.optString("deviceId"));
-            return value != null && NivraPushScopePolicy.currentSnapshot(value.optString("epoch"), snapshot.optString("epoch"), value.optString("pendingToken"), token);
-        } catch (IllegalStateException unavailable) { return false; }
+        JSONObject value = find(registry(context).optJSONArray("accounts"), snapshot.optString("userId"), snapshot.optString("deviceId"));
+        return value != null && NivraPushScopePolicy.currentSnapshot(value.optString("epoch"), snapshot.optString("epoch"), value.optString("pendingToken"), token);
     }
     static synchronized void registered(Context context, JSONObject snapshot, String token, boolean fcmReady) throws Exception {
         JSONObject root = registry(context);
@@ -529,7 +550,9 @@ final class NivraNativePushRegistration {
         } catch (RuntimeException ignored) { return false; }
     }
     static void diagnostics(Context context, JSObject result) {
-        List<JSONObject> accounts = readAll(context);
+        List<JSONObject> accounts;
+        try { accounts = readAll(context); }
+        catch (IllegalStateException unavailable) { accounts = java.util.Collections.emptyList(); }
         long registeredAt = 0; boolean pending = false, ready = !accounts.isEmpty();
         for (JSONObject account : accounts) { registeredAt = Math.max(registeredAt, account.optLong("registeredAt")); pending |= !account.optString("pendingToken").isEmpty(); ready &= account.optBoolean("fcmReady"); }
         result.put("nativePushSessionReady", !accounts.isEmpty()); result.put("nativePushAccountCount", accounts.size());

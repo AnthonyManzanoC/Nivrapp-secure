@@ -5,8 +5,7 @@ import { Router } from '@angular/router';
 import { Capacitor } from '@capacitor/core';
 import type { Room, Track, AudioCaptureOptions, VideoCaptureOptions } from 'livekit-client';
 import { loadLiveKit } from './livekit-loader';
-import { firstValueFrom } from 'rxjs';
-import { environment } from '../../../environments/environment';
+import { firstValueFrom, timeout } from 'rxjs';
 import { CallPhase, CallSession, CallSignalEvent, GroupCallRoom, PublicKeyDirectory, RecipientCipherRequest } from '../models/nivra.models';
 import { AuthService } from './auth.service';
 import { CallAudioOutputService } from './call-audio-output.service';
@@ -76,6 +75,7 @@ interface LiveKitTrackLike {
 
 interface LiveKitPublicationLike {
   source?: unknown;
+  isMuted?: boolean;
   track?: LiveKitTrackLike | null;
 }
 
@@ -83,6 +83,7 @@ const CALL_RING_TIMEOUT_MS = 45_000;
 const VIDEO_UPGRADE_RESPONSE_TIMEOUT_MS = 30_000;
 const CALL_RECOVERY_HINT_KEY = 'nivra.callRecoveryHint';
 const MAX_ICE_RESTART_ATTEMPTS = 3;
+const MAX_PENDING_ICE_CANDIDATES = 128;
 const CALL_SIGNAL_POLL_MS = 1_500;
 const ICE_CONFIG_MAX_AGE_MS = 4 * 60_000;
 const CONNECTION_RECOVERY_DELAY_MS = 10_000;
@@ -140,6 +141,8 @@ export class CallsService implements OnDestroy {
   private readonly systemLoggedCallIds = new Set<string>();
   private readonly directories = new Map<string, PublicKeyDirectory>();
   private liveKitRoom: Room | null = null;
+  private readyLiveKitRoom: Room | null = null;
+  private liveKitJoin: { callId: string; generation: number; operation: Promise<void> } | null = null;
   private groupEncryptionContext: GroupEncryptionContext | null = null;
   private readonly textDecoder = new TextDecoder();
   private ringTimeout: number | null = null;
@@ -756,7 +759,15 @@ export class CallsService implements OnDestroy {
       this.setConnectingPhase();
       this.clearRingTimeout();
       this.addHistory(normalized);
-      await this.connectLiveKitRoom(normalized);
+      try {
+        await this.connectLiveKitRoom(normalized);
+      } catch (error) {
+        if (!isCurrent() || this.activeCall()?.id !== normalized.id) return;
+        this.clearConnectionWatchdog();
+        this.phase.set('failed');
+        this.setConnectionError(error instanceof Error ? error.message : 'No se pudo entrar a la sala.');
+        throw error;
+      }
       return;
     }
     await this.loadIceConfiguration();
@@ -782,15 +793,19 @@ export class CallsService implements OnDestroy {
   async toggleMute(): Promise<void> {
     const next = !this.muted();
     const call = this.activeCall();
+    if (!call) return;
+    const current = this.currentCallGuard(call);
     try {
       if (this.isGroupCall(call) && this.liveKitRoom) {
         await (this.liveKitRoom.localParticipant as unknown as {
           setMicrophoneEnabled: (enabled: boolean, options?: AudioCaptureOptions) => Promise<unknown>;
         }).setMicrophoneEnabled(!next, CALL_AUDIO_PROCESSING);
+        if (!current()) return;
         this.syncLiveKitLocalTracks();
-      } else if (!next && !this.localStream()?.getAudioTracks().some((track) => track.readyState === 'live')) {
+      } else if (!next && !this.localStream()?.getAudioTracks().some(track => track.readyState === 'live' && !track.muted)) {
         await this.restoreDirectMediaTrack('audio');
       }
+      if (!current()) return;
       this.muted.set(next);
       this.localStream()?.getAudioTracks().forEach((track) => {
         track.enabled = !next;
@@ -798,7 +813,7 @@ export class CallsService implements OnDestroy {
       this.error.set('');
       this.broadcastControl('muted', next);
     } catch {
-      this.error.set('No se pudo reactivar el microfono. Revisa el permiso del dispositivo.');
+      if (current()) this.error.set('No se pudo reactivar el microfono. Revisa el permiso del dispositivo.');
     }
   }
 
@@ -1037,7 +1052,7 @@ export class CallsService implements OnDestroy {
           iceServers: this.iceServers,
           iceTransportPolicy: this.iceTransportPolicy,
         });
-        await this.restartIceForPeer(userId, this.shouldCreateOfferTo(userId));
+        await this.restartIceForPeer(userId);
       }
       await this.pollPersistedSignals(call.id);
       if (!isCurrent()) return;
@@ -1357,19 +1372,22 @@ export class CallsService implements OnDestroy {
     this.localStream.set(new MediaStream([...audioTracks, cameraTrack]));
   }
 
-  private async connectLiveKitRoom(call: CallSession, preserveMediaIntent = false): Promise<void> {
+  private connectLiveKitRoom(call: CallSession, preserveMediaIntent = false): Promise<void> {
+    const generation = this.callGeneration;
+    if (this.liveKitJoin?.callId === call.id && this.liveKitJoin.generation === generation) return this.liveKitJoin.operation;
+    const operation = this.connectLiveKitRoomCore(call, preserveMediaIntent).finally(() => {
+      if (this.liveKitJoin?.operation === operation) this.liveKitJoin = null;
+    });
+    this.liveKitJoin = { callId: call.id, generation, operation };
+    return operation;
+  }
+
+  private async connectLiveKitRoomCore(call: CallSession, preserveMediaIntent: boolean): Promise<void> {
     if (this.activeCall()?.id === call.id) call = this.activeCall()!;
     const isCurrent = this.currentCallGuard(call);
-    const credentials = await this.liveKitCredentialsForCall(call).catch((error) => {
-      if (isCurrent()) this.setConnectionError(error instanceof Error ? error.message : 'No se pudo obtener el acceso a la sala.');
-      return null;
-    });
+    if (!preserveMediaIntent) this.error.set('');
+    const credentials = await this.liveKitCredentialsForCall(call);
     if (!isCurrent()) return;
-    if (!credentials?.serverUrl || !credentials.token) {
-      this.phase.set('failed');
-      this.rememberGroupRoom(call);
-      return;
-    }
     await this.disconnectLiveKitRoomForReconnect();
     if (!isCurrent()) return;
     this.livekit = await loadLiveKit();
@@ -1380,32 +1398,38 @@ export class CallsService implements OnDestroy {
       return this.sendCallSignal(current, target, type, payload);
     });
     if (!isCurrent()) { encryptionContext.dispose(); return; }
+    let room: Room;
+    try {
+      room = new this.livekit.Room({
+        encryption: encryptionContext.encryption,
+        audioCaptureDefaults: CALL_AUDIO_PROCESSING,
+        // The views use srcObject rather than LiveKit track.attach().
+        adaptiveStream: false,
+        dynacast: true,
+      });
+    } catch (error) {
+      encryptionContext.dispose();
+      throw error;
+    }
     this.groupEncryptionContext = encryptionContext;
-    const room = new this.livekit!.Room({
-      encryption: encryptionContext.encryption,
-      audioCaptureDefaults: CALL_AUDIO_PROCESSING,
-      adaptiveStream: true,
-      dynacast: true,
-    });
     this.liveKitRoom = room;
     const isCurrentRoom = () => isCurrent() && this.liveKitRoom === room;
     this.games.configure(this.activeCall() ?? call, this.currentUserId() ?? '');
+    const isMediaReady = () => isCurrentRoom() && this.readyLiveKitRoom === room && room.isE2EEEnabled;
     room.on(this.livekit!.RoomEvent.TrackSubscribed, (track: unknown, publication: unknown, participant: { identity?: string }) => {
-      if (!isCurrentRoom()) return;
-      this.addLiveKitRemoteTrack(participant?.identity || crypto.randomUUID(), track, publication);
+      if (!isMediaReady()) return;
+      this.addLiveKitRemoteTrack(participant?.identity || '', track, publication);
     });
     room.on(this.livekit!.RoomEvent.TrackUnsubscribed, (track: unknown, publication: unknown, participant: { identity?: string }) => {
-      if (!isCurrentRoom()) return;
+      if (!isMediaReady()) return;
       this.removeLiveKitRemoteTrack(participant?.identity || '', track, publication);
     });
     room.on(this.livekit!.RoomEvent.ParticipantConnected, () => {
-      if (!isCurrentRoom()) return;
+      if (!isMediaReady()) return;
       this.refreshLiveKitRemoteStreams();
     });
-    room.on(this.livekit!.RoomEvent.ParticipantDisconnected, (participant: { identity?: string }) => {
-      if (isCurrentRoom() && participant?.identity) {
-        this.removeRemoteStream(participant.identity);
-      }
+    room.on(this.livekit!.RoomEvent.ParticipantDisconnected, () => {
+      if (isMediaReady()) this.refreshLiveKitRemoteStreams();
     });
     const reconcileLocalPublication = () => { if (isCurrentRoom()) this.syncLiveKitLocalTracks(); };
     room.on(this.livekit!.RoomEvent.LocalTrackPublished, reconcileLocalPublication);
@@ -1413,7 +1437,7 @@ export class CallsService implements OnDestroy {
     const reconcilePublication = () => {
       if (!isCurrentRoom()) return;
       this.syncLiveKitLocalTracks();
-      this.refreshLiveKitRemoteStreams();
+      if (isMediaReady()) this.refreshLiveKitRemoteStreams();
     };
     room.on(this.livekit!.RoomEvent.TrackMuted, reconcilePublication);
     room.on(this.livekit!.RoomEvent.TrackUnmuted, reconcilePublication);
@@ -1421,57 +1445,71 @@ export class CallsService implements OnDestroy {
     room.on(this.livekit!.RoomEvent.SignalReconnecting, onReconnecting);
     room.on(this.livekit!.RoomEvent.Reconnecting, onReconnecting);
     room.on(this.livekit!.RoomEvent.Reconnected, () => {
-      if (isCurrentRoom()) {
-        this.refreshLiveKitRemoteStreams();
-        this.syncLiveKitLocalTracks();
-        this.setConnectedPhase();
+      if (!isCurrentRoom() || this.readyLiveKitRoom !== room) return;
+      if (!room.isE2EEEnabled) {
+        this.failLiveKitRoom('Se perdió el cifrado de la sala. Vuelve a entrar.');
+        return;
       }
+      this.refreshLiveKitRemoteStreams();
+      this.syncLiveKitLocalTracks();
+      this.setConnectedPhase();
     });
     room.on(this.livekit!.RoomEvent.Disconnected, () => {
-      if (isCurrentRoom()) {
-        this.clearConnectionWatchdog();
-        this.phase.set('failed');
-        this.setConnectionError('La sala perdió la conexión. Puedes intentar unirte de nuevo.');
+      if (isCurrentRoom() && this.readyLiveKitRoom === room) {
+        this.failLiveKitRoom('La sala perdió la conexión. Puedes intentar unirte de nuevo.');
       }
     });
-    await room.setE2EEEnabled(true);
-    if (!isCurrentRoom()) { await room.disconnect(); return; }
-    await this.withTimeout(
-      room.connect(credentials.serverUrl, credentials.token),
-      20_000,
-      'La sala esta tardando demasiado en conectar.',
-    );
-    if (!isCurrentRoom()) {
-      await room.disconnect();
-      return;
+    try {
+      await room.setE2EEEnabled(true);
+      if (!isCurrentRoom()) return;
+      await this.withTimeout(room.connect(credentials.serverUrl, credentials.token), 20_000, 'La sala está tardando demasiado en conectar.');
+      if (!isCurrentRoom()) return;
+      await encryptionContext.enable(room);
+      if (!isCurrentRoom()) return;
+      await this.publishLiveKitLocalMedia(room, call, preserveMediaIntent);
+      if (!isCurrentRoom()) return;
+      if (!room.isE2EEEnabled || room.state === 'disconnected') throw new Error('No se pudo mantener la conexión cifrada con la sala.');
+      this.readyLiveKitRoom = room;
+      this.games.transport.attachRoom(room);
+      this.syncLiveKitLocalTracks();
+      this.refreshLiveKitRemoteStreams();
+      if (room.state === 'connected') this.setConnectedPhase();
+    } catch (error) {
+      if (isCurrentRoom()) {
+        if (!this.groupMigrationPromise) this.clearLiveKitMedia();
+        await this.disconnectLiveKitRoomForReconnect().catch(() => undefined);
+      }
+      throw error;
     }
-    await encryptionContext.enable(room);
-    if (!isCurrentRoom()) { await room.disconnect(); return; }
-    this.games.transport.attachRoom(room);
-    await this.publishLiveKitLocalMedia(room, call, preserveMediaIntent);
-    if (!isCurrentRoom()) {
-      await room.disconnect();
-      return;
-    }
-    this.syncLiveKitLocalTracks();
-    this.refreshLiveKitRemoteStreams();
-    this.setConnectedPhase();
-    if (!this.cameraOff()) {
-      this.error.set('');
-    }
+  }
+
+  private failLiveKitRoom(message: string): void {
+    this.clearConnectionWatchdog();
+    this.phase.set('failed');
+    this.setConnectionError(message);
+    this.clearLiveKitMedia();
+    void this.disconnectLiveKitRoomForReconnect().catch(() => undefined);
+  }
+
+  private clearLiveKitMedia(): void {
+    this.localStream.set(null);
+    this.remoteStreams.set({});
+    this.activeScreenShareStreamId.set(null);
   }
 
   /** A room migration/reconnect preserves the participant's own capture choices. */
   private async publishLiveKitLocalMedia(room: Room, call: CallSession, preserveMediaIntent: boolean): Promise<void> {
     const cameraWanted = call.type === 'Video' && (!preserveMediaIntent || !this.cameraOff());
-    await (room.localParticipant as unknown as {
-      setMicrophoneEnabled: (enabled: boolean, options?: AudioCaptureOptions) => Promise<unknown>;
-      setCameraEnabled: (enabled: boolean) => Promise<unknown>;
-    }).setMicrophoneEnabled(preserveMediaIntent ? !this.muted() : true, CALL_AUDIO_PROCESSING);
-    if (this.activeCall()?.id !== call.id || this.liveKitRoom !== room) {
-      await room.disconnect();
-      return;
+    const microphoneWanted = !preserveMediaIntent || !this.muted();
+    try {
+      await room.localParticipant.setMicrophoneEnabled(microphoneWanted, CALL_AUDIO_PROCESSING);
+    } catch (error) {
+      if (this.activeCall()?.id !== call.id || this.liveKitRoom !== room) return;
+      if (!microphoneWanted || (room.state !== 'connected' && room.state !== 'reconnecting')) throw error;
+      this.muted.set(true);
+      this.error.set('Puedes escuchar. Revisa el permiso del micrófono y toca Activar micrófono para hablar.');
     }
+    if (this.activeCall()?.id !== call.id || this.liveKitRoom !== room) return;
     const screen = preserveMediaIntent ? this.screenShareStream : null;
     if (screen?.getVideoTracks().some(track => track.readyState === 'live')) {
       try {
@@ -1543,19 +1581,14 @@ export class CallsService implements OnDestroy {
     }
   }
 
-  private async liveKitCredentialsForCall(call: CallSession): Promise<LiveKitRoomTokenResponse | null> {
-    const embeddedUrl = this.liveKitString(call, 'liveKitUrl') || environment.livekit?.url || '';
-    const embeddedToken = this.liveKitString(call, 'liveKitToken') || environment.livekit?.token || '';
-    if (embeddedUrl && embeddedToken) {
-      return {
-        serverUrl: embeddedUrl,
-        token: embeddedToken,
-      };
-    }
-
+  private async liveKitCredentialsForCall(call: CallSession): Promise<LiveKitRoomTokenResponse> {
+    const query = `?clientSessionId=${encodeURIComponent(this.callSignalSessionId)}`;
     const callCredentials = await firstValueFrom(
-      this.api.get<LiveKitRoomTokenResponse>(`/calls/${encodeURIComponent(call.id)}/room-token?clientSessionId=${encodeURIComponent(this.callSignalSessionId)}`),
-    ).catch(() => null);
+      this.api.get<LiveKitRoomTokenResponse>(`/calls/${encodeURIComponent(call.id)}/room-token${query}`).pipe(timeout(8_000)),
+    ).catch((error) => {
+      if ((error as { status?: number })?.status === 404) return null;
+      throw new Error('No se pudo obtener el acceso a la sala. Intenta de nuevo.');
+    });
     if (callCredentials?.serverUrl && callCredentials.token) {
       return callCredentials;
     }
@@ -1565,21 +1598,19 @@ export class CallsService implements OnDestroy {
       throw new Error('No se pudo resolver la sala segura para esta llamada.');
     }
 
-    const response = await firstValueFrom(this.api.get<LiveKitRoomTokenResponse>(`/api/calls/room-token/${encodeURIComponent(groupId)}?clientSessionId=${encodeURIComponent(this.callSignalSessionId)}`));
+    const response = await firstValueFrom(
+      this.api.get<LiveKitRoomTokenResponse>(`/api/calls/room-token/${encodeURIComponent(groupId)}${query}`).pipe(timeout(8_000)),
+    ).catch(() => { throw new Error('No se pudo obtener el acceso a la sala. Intenta de nuevo.'); });
     if (!response?.serverUrl || !response.token) {
       throw new Error('El servidor no devolvio credenciales LiveKit validas.');
     }
     return response;
   }
 
-  private liveKitString(call: CallSession, key: 'liveKitUrl' | 'liveKitToken'): string {
-    const value = (call as unknown as Record<string, unknown>)[key];
-    return typeof value === 'string' ? value.trim() : '';
-  }
-
   private addLiveKitRemoteTrack(participantId: string, track: unknown, publication?: unknown): void {
     const mediaTrack = (track as LiveKitTrackLike).mediaStreamTrack;
-    if (!participantId || !mediaTrack) {
+    if (!participantId || !mediaTrack || mediaTrack.readyState === 'ended' ||
+        (mediaTrack.kind === 'video' && (publication as LiveKitPublicationLike | null)?.isMuted)) {
       return;
     }
     const streamId = this.liveKitStreamId(participantId, track, publication);
@@ -1591,9 +1622,6 @@ export class CallsService implements OnDestroy {
       this.remoteStreams.update((items) => ({ ...items, [streamId]: stream }));
       if (mediaTrack.kind === 'video' && this.isLiveKitScreenShare(track, publication)) {
         this.activeScreenShareStreamId.set(streamId);
-      }
-      if (this.isLiveKitScreenShareAudio(track, publication)) {
-        this.activeScreenShareStreamId.update((current) => current ?? streamId);
       }
     });
   }
@@ -1610,13 +1638,13 @@ export class CallsService implements OnDestroy {
       if (this.activeScreenShareStreamId() === streamId && (!stream || !stream.getVideoTracks().length)) {
         this.activeScreenShareStreamId.set(null);
       }
-      if (!stream || !stream.getTracks().length) {
+      if (streamId !== participantId && !stream?.getTracks().length) {
         this.remoteStreams.update((items) => {
           const next = { ...items };
           delete next[streamId];
           return next;
         });
-      } else {
+      } else if (stream) {
         this.remoteStreams.update((items) => ({ ...items, [streamId]: stream }));
       }
     });
@@ -1627,35 +1655,36 @@ export class CallsService implements OnDestroy {
       remoteParticipants?: Map<string, { identity?: string; trackPublications?: Map<string, LiveKitPublicationLike> }>;
     } | null)?.remoteParticipants;
 
-    const next: Record<string, MediaStream> = {};
-    let screenShareId: string | null = null;
+    const streams = new Map<string, MediaStreamTrack[]>();
+    const videoScreens = new Set<string>();
     for (const participant of participants?.values() ?? []) {
-      const participantId = participant.identity || crypto.randomUUID();
+      const participantId = participant.identity;
+      if (!participantId) continue;
+      streams.set(participantId, []);
       for (const publication of participant.trackPublications?.values() ?? []) {
         const track = publication.track;
         const mediaTrack = track?.mediaStreamTrack;
-        if (!mediaTrack) {
-          continue;
-        }
+        if (!mediaTrack || mediaTrack.readyState === 'ended' || (mediaTrack.kind === 'video' && publication.isMuted)) continue;
         const streamId = this.liveKitStreamId(participantId, track, publication);
-        next[streamId] ??= new MediaStream();
-        if (!next[streamId].getTracks().some((item) => item.id === mediaTrack.id)) {
-          next[streamId].addTrack(mediaTrack);
-        }
-        if (mediaTrack.kind === 'video' && this.isLiveKitScreenShare(track, publication)) {
-          screenShareId = streamId;
-        }
-        if (!screenShareId && this.isLiveKitScreenShareAudio(track, publication)) {
-          screenShareId = streamId;
-        }
+        const tracks = streams.get(streamId) ?? [];
+        if (!tracks.some(item => item.id === mediaTrack.id)) tracks.push(mediaTrack);
+        streams.set(streamId, tracks);
+        if (mediaTrack.kind === 'video' && streamId !== participantId) videoScreens.add(streamId);
       }
     }
 
     this.zone.run(() => {
+      const currentStreams = this.remoteStreams();
+      const next = Object.fromEntries([...streams].map(([id, tracks]) => {
+        const current = currentStreams[id];
+        const currentTracks = current?.getTracks();
+        const sameTracks = currentTracks?.length === tracks.length && tracks.every(track => currentTracks.includes(track));
+        return [id, sameTracks ? current : new MediaStream(tracks)];
+      }));
       this.remoteStreams.set(next);
-      if (screenShareId || this.activeScreenShareStreamId()) {
-        this.activeScreenShareStreamId.set(screenShareId);
-      }
+      const currentScreen = this.activeScreenShareStreamId();
+      this.activeScreenShareStreamId.set(currentScreen && videoScreens.has(currentScreen)
+        ? currentScreen : videoScreens.values().next().value ?? null);
     });
   }
 
@@ -1706,6 +1735,7 @@ export class CallsService implements OnDestroy {
   private async disconnectLiveKitRoomForReconnect(): Promise<void> {
     const room = this.liveKitRoom;
     this.liveKitRoom = null;
+    this.readyLiveKitRoom = null;
     this.groupEncryptionContext?.dispose();
     this.groupEncryptionContext = null;
     if (!room) return;
@@ -1735,6 +1765,7 @@ export class CallsService implements OnDestroy {
   private disconnectLiveKitRoom(): void {
     const room = this.liveKitRoom;
     this.liveKitRoom = null;
+    this.readyLiveKitRoom = null;
     this.groupEncryptionContext?.dispose();
     this.groupEncryptionContext = null;
     if (!room) {
@@ -1848,6 +1879,7 @@ export class CallsService implements OnDestroy {
       return;
     }
 
+    const isCurrent = this.currentCallGuard(call);
     const previousPhase = this.phase();
     const previousLocal = this.localStream();
     const previousRemoteStreams = this.remoteStreams();
@@ -1857,10 +1889,7 @@ export class CallsService implements OnDestroy {
     this.groupMigrationPromise = (async () => {
       try {
         await this.connectLiveKitRoom(call, true);
-        if (this.activeCall()?.id !== call.id) {
-          this.disconnectLiveKitRoom();
-          return;
-        }
+        if (!isCurrent()) return;
         if (!this.liveKitRoom || this.phase() === 'failed') {
           throw new Error(this.error() || 'No se pudo migrar la llamada a la sala grupal.');
         }
@@ -1877,6 +1906,7 @@ export class CallsService implements OnDestroy {
           .filter((track) => !activeTrackIds.has(track.id))
           .forEach((track) => track.stop());
       } catch (error) {
+        if (!isCurrent()) return;
         const failedLocal = this.localStream();
         const failedRemoteTracks = Object.values(this.remoteStreams()).flatMap((stream) => stream.getTracks());
         this.disconnectLiveKitRoom();
@@ -1899,8 +1929,10 @@ export class CallsService implements OnDestroy {
         }
         this.error.set(error instanceof Error ? error.message : 'No se pudo preparar la sala grupal.');
       } finally {
-        this.groupMigrationCallId = null;
-        this.groupMigrationPromise = null;
+        if (isCurrent()) {
+          this.groupMigrationCallId = null;
+          this.groupMigrationPromise = null;
+        }
       }
     })();
     return this.groupMigrationPromise;
@@ -2754,6 +2786,9 @@ export class CallsService implements OnDestroy {
       if (connection.connectionState === 'failed') {
         void this.restartIceForPeer(userId);
       }
+      if (connection.connectionState === 'disconnected') {
+        this.schedulePeerDisconnectRecovery(userId, connection);
+      }
       if (connection.connectionState === 'closed') {
         this.removeRemoteStream(userId);
       }
@@ -2885,22 +2920,13 @@ export class CallsService implements OnDestroy {
   private handlePeerIceState(userId: string, connection: RTCPeerConnection): void {
     if (this.peers.get(userId)?.connection !== connection) return;
     const state = connection.iceConnectionState;
-    if (state === 'connected' || state === 'completed') {
+    if ((state === 'connected' || state === 'completed') && this.peerConnectionLooksConnected(connection)) {
       this.resetPeerRecovery(userId);
       this.publishRemoteStreamIfConnected(userId, connection);
       return;
     }
     if (state === 'disconnected') {
-      const peer = this.peers.get(userId);
-      if (!peer || peer.disconnectTimer !== null) {
-        return;
-      }
-      peer.disconnectTimer = window.setTimeout(() => {
-        peer.disconnectTimer = null;
-        if (this.peers.get(userId) === peer && connection.iceConnectionState === 'disconnected') {
-          void this.restartIceForPeer(userId);
-        }
-      }, 4_000);
+      this.schedulePeerDisconnectRecovery(userId, connection);
       return;
     }
     if (state === 'failed') {
@@ -2911,7 +2937,19 @@ export class CallsService implements OnDestroy {
     }
   }
 
-  private async restartIceForPeer(userId: string, forceOffer = false): Promise<void> {
+  private schedulePeerDisconnectRecovery(userId: string, connection: RTCPeerConnection): void {
+    const peer = this.peers.get(userId);
+    if (!peer || peer.connection !== connection || peer.disconnectTimer !== null) return;
+    peer.disconnectTimer = window.setTimeout(() => {
+      peer.disconnectTimer = null;
+      if (this.peers.get(userId) === peer &&
+        (connection.connectionState === 'disconnected' || connection.iceConnectionState === 'disconnected')) {
+        void this.restartIceForPeer(userId);
+      }
+    }, 4_000);
+  }
+
+  private async restartIceForPeer(userId: string, requestedByPeer = false): Promise<void> {
     const call = this.activeCall();
     const peer = this.peers.get(userId);
     if (!call || this.isGroupCall(call) || !peer || peer.iceRestartInFlight ||
@@ -2919,13 +2957,16 @@ export class CallsService implements OnDestroy {
       return;
     }
     const connection = peer.connection;
-    if (this.peerConnectionLooksConnected(connection)) {
+    const healthy = this.peerConnectionLooksConnected(connection);
+    if (healthy && !requestedByPeer) {
       this.reconcileHealthyConnection(call);
       return;
     }
-    this.clearPeerDisconnectTimer(peer);
-    this.setConnectingPhase(true);
-    const createsOffer = forceOffer || this.shouldCreateOfferTo(userId);
+    if (!healthy) {
+      this.clearPeerDisconnectTimer(peer);
+      this.setConnectingPhase(true);
+    }
+    const createsOffer = this.shouldCreateOfferTo(userId);
     if (createsOffer && (peer.makingOffer || peer.isSettingRemoteAnswerPending ||
         !['stable', 'have-local-offer'].includes(connection.signalingState))) {
       // Allow the pending negotiation to finish. The call watchdog can retry
@@ -2933,6 +2974,7 @@ export class CallsService implements OnDestroy {
       return;
     }
     if (peer.iceRestartAttempts >= MAX_ICE_RESTART_ATTEMPTS) {
+      if (healthy) return;
       this.clearConnectionWatchdog();
       this.phase.set('failed');
       this.stopRingingTone();
@@ -2949,7 +2991,7 @@ export class CallsService implements OnDestroy {
         // Discard its pending description before generating fresh ICE candidates.
         if (connection.signalingState === 'have-local-offer') {
           await connection.setLocalDescription({ type: 'rollback' });
-          if (!isCurrent() || this.reconcileHealthyConnection(call)) return;
+          if (!isCurrent() || !requestedByPeer && this.reconcileHealthyConnection(call)) return;
         }
         await this.createAndSendOffer(userId, true);
       } else {
@@ -3077,16 +3119,23 @@ export class CallsService implements OnDestroy {
     if (!peer?.connection || !candidateInit) {
       return;
     }
-    const candidate = new RTCIceCandidate(candidateInit);
-    if (!peer.connection.remoteDescription?.type) {
+    await this.applyOrQueueIceCandidate(peer, new RTCIceCandidate(candidateInit));
+  }
+
+  private async applyOrQueueIceCandidate(peer: PeerState, candidate: RTCIceCandidate): Promise<void> {
+    const description = peer.connection.remoteDescription;
+    // After an ICE restart a description from the previous transport can
+    // still be active while candidates from the new one arrive first.
+    const fragment = candidate.usernameFragment || /(?:^|\s)ufrag\s+(\S+)/.exec(candidate.candidate)?.[1];
+    const currentSdp = peer.connection.currentRemoteDescription?.sdp;
+    const remoteSdps = new Set([description?.sdp, currentSdp]);
+    const remoteFragments = Array.from([...remoteSdps].join('\n').matchAll(/^a=ice-ufrag:(\S+)/gm), match => match[1]);
+    if (!description?.type || fragment && remoteFragments.length > 0 && !remoteFragments.includes(fragment)) {
+      if (peer.pendingIce.length >= MAX_PENDING_ICE_CANDIDATES) peer.pendingIce.shift();
       peer.pendingIce.push(candidate);
-      return;
+    } else {
+      await peer.connection.addIceCandidate(candidate).catch(() => undefined);
     }
-    await peer.connection.addIceCandidate(candidate).catch(() => {
-      if (!peer.connection.remoteDescription?.type) {
-        peer.pendingIce.push(candidate);
-      }
-    });
   }
 
   private async flushPeerIce(userId: string): Promise<void> {
@@ -3096,7 +3145,8 @@ export class CallsService implements OnDestroy {
     }
     const candidates = peer.pendingIce.splice(0);
     for (const candidate of candidates) {
-      await peer.connection.addIceCandidate(candidate).catch(() => undefined);
+      if (this.peers.get(userId) !== peer) return;
+      await this.applyOrQueueIceCandidate(peer, candidate);
     }
   }
 
@@ -3587,7 +3637,8 @@ export class CallsService implements OnDestroy {
 
   private reconcileHealthyConnection(call: CallSession): boolean {
     if (this.activeCall()?.id !== call.id) return false;
-    const healthy = this.isGroupCall(call) ? this.liveKitRoom?.state === 'connected'
+    const healthy = this.isGroupCall(call) ? this.readyLiveKitRoom === this.liveKitRoom &&
+      this.liveKitRoom?.state === 'connected' && this.liveKitRoom.isE2EEEnabled
       : this.otherParticipantIds(call).length > 0 && this.otherParticipantIds(call).every(userId => {
         const peer = this.peers.get(userId);
         return Boolean(peer && this.peerConnectionLooksConnected(peer.connection));

@@ -1,7 +1,7 @@
 {
-  "version": "10.2.1",
-  "versionCode": 65,
-  "url": "https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/download/v10.2.1/Nivra-10.2.1-debug.apk",
-  "sha256": "1109e82ffb1b41e94f7dc562f45db7bc71f3414cd1e8c7be5bad581ae531e679",
-  "size": 143634012
+    "version":  "10.2.2",
+    "versionCode":  66,
+    "url":  "https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/download/v10.2.2/Nivra-10.2.2-debug.apk",
+    "sha256":  "c9fdecfa8b37403d48cd601ad77d135866ce8ee4eacdbac086530c02a73923d8",
+    "size":  143654576
 }

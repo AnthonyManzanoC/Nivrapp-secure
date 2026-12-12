@@ -29,9 +29,15 @@ public sealed class LiveKitTokenService
     }
 
     public bool IsConfigured =>
-        !string.IsNullOrWhiteSpace(_options.Url) &&
+        ValidServerUrl(_options.Url) &&
         !string.IsNullOrWhiteSpace(_options.ApiKey) &&
         !string.IsNullOrWhiteSpace(_options.ApiSecret);
+
+    private static bool ValidServerUrl(string? value) =>
+        Uri.TryCreate(value?.Trim(), UriKind.Absolute, out var uri) &&
+        uri.Host.Length > 0 && string.IsNullOrEmpty(uri.UserInfo) &&
+        string.IsNullOrEmpty(uri.Query) && string.IsNullOrEmpty(uri.Fragment) &&
+        (uri.Scheme is "wss" or "https" || uri.IsLoopback && uri.Scheme is ("ws" or "http"));
 
     public LiveKitRoomToken CreateRoomToken(ConversationRecord group, UserAccount user)
     {

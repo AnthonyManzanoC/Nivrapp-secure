@@ -19,10 +19,12 @@ public static class MessagePushOutbox
     {
         var expires = message.ServerReceivedAt + Lifetime;
         if (message.ExpiresAt is { } ttl && ttl < expires) expires = ttl;
-        foreach (var userId in message.Recipients.Where(row => row.UserId != message.SenderUserId)
-                     .Select(row => row.UserId).Distinct(StringComparer.Ordinal))
+        var queued = db.MessagePushOutbox.Local.Where(row => row.MessageId == message.Id)
+            .Select(row => row.RecipientUserId).ToHashSet(StringComparer.Ordinal);
+        foreach (var recipient in message.Recipients)
         {
-            if (db.MessagePushOutbox.Local.Any(row => row.MessageId == message.Id && row.RecipientUserId == userId)) continue;
+            var userId = recipient.UserId;
+            if (userId == message.SenderUserId || !queued.Add(userId)) continue;
             db.MessagePushOutbox.Add(new MessagePushOutboxItem
             {
                 MessageId = message.Id, RecipientUserId = userId, CreatedAt = message.ServerReceivedAt,

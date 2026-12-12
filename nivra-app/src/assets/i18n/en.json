@@ -1478,6 +1478,8 @@
   "NOTIFY.CHATS_SETTINGS_ERROR": "We could not open notifications. You can review them in Account → Notifications.",
   "NOTIFY.INTRO": "Check these steps if messages or calls do not arrive. Checking does not request permission; enable notifications when you choose.",
   "NOTIFY.PERMISSION": "1. Device permission",
+  "NOTIFY.MESSAGES_BLOCKED": "Message notifications are turned off in Android settings.",
+  "NOTIFY.CALLS_BLOCKED": "Incoming call notifications are turned off in Android settings.",
   "NOTIFY.PERMISSION_granted": "Allowed",
   "NOTIFY.PERMISSION_denied": "Blocked in system settings",
   "NOTIFY.PERMISSION_default": "Waiting for permission",

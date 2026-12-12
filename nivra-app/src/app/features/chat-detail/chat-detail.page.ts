@@ -6,7 +6,6 @@ import { PrivateChatLockService } from '../../core/services/private-chat-lock.se
 import { PrivateChatLockComponent } from '../../shared/private-chat-lock.component';
 import { ActivatedRoute, Router } from '@angular/router';
 import { Camera, CameraResultType, CameraSource } from '@capacitor/camera';
-import { Keyboard } from '@capacitor/keyboard';
 import type { PluginListenerHandle } from '@capacitor/core';
 import {
   ActionSheetController,
@@ -275,6 +274,15 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     }
   }
   @ViewChild(IonContent) private content?: IonContent;
+  @ViewChild('threadTimeline', { read: ElementRef }) set threadTimeline(timeline: ElementRef<HTMLElement> | undefined) {
+    this.threadResizeObserver?.disconnect();
+    if (!timeline || typeof ResizeObserver === 'undefined') return;
+    this.threadResizeObserver = new ResizeObserver(() => this.followLatestAfterLayout());
+    this.threadResizeObserver.observe(timeline.nativeElement);
+    const viewport = timeline.nativeElement.parentElement;
+    if (viewport) this.threadResizeObserver.observe(viewport);
+  }
+  @ViewChild('threadSearchInput') private threadSearchInput?: ElementRef<HTMLInputElement>;
   @ViewChild('incognitoModal') private incognitoModal?: IonModal;
   readonly canDismissIncognito = (_data?: unknown, role?: string) => !this.busyAction || role === 'incognito-start';
   @ViewChild('chatOptions') private chatOptions?: IonPopover;
@@ -300,13 +308,19 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   private readonly performanceMode = inject(PerformanceModeService);
   private readonly privacyEnforcement = inject(PrivacyEnforcementService);
   private routeSub?: Subscription;
-  private keyboardHandles: PluginListenerHandle[] = [];
   private raiseGestureHandle: PluginListenerHandle | null = null;
   private micGesture?: ReturnType<GestureController['create']>;
   private initialScrollRequestId = 0;
   private initialScrollDoneForConversation = '';
   private initialScrollTimers: number[] = [];
+  private threadResizeObserver?: ResizeObserver;
+  private threadFollowFrame: number | null = null;
+  private threadViewActive = true;
+  private followingLatest = true;
+  private messageScrollRequest = 0;
   openingLatest = true;
+  loadingOlderHistory = false;
+  olderHistoryError = false;
   initialUnreadMessageId: string | null = null;
 
   draft = '';
@@ -395,6 +409,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   searchOpen = false;
   readonly searchQuery = signal('');
   readonly searchResults = computed(() => searchThreadMessages(this.messages(), this.searchQuery()));
+  private readonly searchHitIds = computed(() => new Set(this.searchResults()));
   searchIndex = 0;
   showScrollToLatest = false;
   private messageTouch: { id: string; x: number; y: number; moved: boolean } | null = null;
@@ -550,6 +565,10 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
         }
         this.composerConversationId = id;
         this.clearInitialScrollTimers(); this.openingLatest = true;
+        this.followingLatest = true;
+        this.showScrollToLatest = false;
+        this.loadingOlderHistory = false;
+        this.olderHistoryError = false;
         this.cancelSelection();
         void this.cancelVoiceNote();
         this.clearPendingAttachments(false);
@@ -565,13 +584,12 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
         this.restoreVerificationDraft(id);
         const requestId = ++this.initialScrollRequestId;
         void this.chat.selectConversation(id).then(() => {
+          if (this.destroyed || requestId !== this.initialScrollRequestId || !this.threadViewActive) return;
           this.refreshActiveGroupCallBanner(id);
           const conversation = this.conversation();
           void this.refreshConversationStories(conversation);
-          if (requestId === this.initialScrollRequestId) {
-            this.scheduleInitialScroll(id, { force: true });
-            this.openPendingContactInfo();
-          }
+          this.scheduleInitialScroll(id, { force: true });
+          this.openPendingContactInfo();
         });
       }
     });
@@ -580,7 +598,6 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
       this.openPendingContactInfo();
     });
     if (infoSubscription) this.routeSub.add(infoSubscription);
-    void this.bindKeyboard();
     void this.bindRaiseGestures();
     queueMicrotask(() => this.cdr.detectChanges());
   }
@@ -594,6 +611,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   }
 
   ionViewDidEnter(): void {
+    this.threadViewActive = true;
     this.stopGroupRoomRefresh();
     this.groupRoomRefreshTimer = window.setInterval(() => {
       if (document.visibilityState === 'visible') this.refreshActiveGroupCallBanner(this.conversation()?.id);
@@ -606,8 +624,10 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
       void this.refreshConversationStories();
     }
     window.requestAnimationFrame(() => {
+      if (this.destroyed || !this.threadViewActive) return;
       this.cdr.detectChanges();
-      this.scheduleInitialScroll(conversationId, { force: true });
+      this.scheduleInitialScroll(conversationId);
+      this.followLatestAfterLayout();
     });
   }
 
@@ -632,6 +652,9 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   }
 
   ionViewWillLeave(): void {
+    this.threadViewActive = false;
+    this.stopInitialScroll();
+    ++this.messageScrollRequest;
     void this.closeViewOnceText(); void this.closeAudioPreview(); void this.closeMediaViewer();
     this.discardMessageViewers();
     this.privateChats.relock();
@@ -646,26 +669,42 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     this.groupRoomRefreshTimer = null;
   }
 
-  async loadOlderMessages(event: Event): Promise<void> {
-    const infinite = event.target as HTMLIonInfiniteScrollElement | null;
+  canLoadOlderHistory(): boolean {
+    return !this.openingLatest && (!this.threadHistory().deferred || this.hasReadableMessages())
+      && this.chat.hasOlderMessages(this.conversation()?.id);
+  }
+
+  async loadOlderMessages(event?: Event): Promise<void> {
+    const infinite = event?.target as HTMLIonInfiniteScrollElement | undefined;
     const conversationId = this.conversation()?.id;
-    if (!conversationId || this.openingLatest) {
+    if (!conversationId || this.openingLatest || this.loadingOlderHistory) {
       await infinite?.complete();
       return;
     }
-    const scrollElement = await this.content?.getScrollElement().catch(() => null);
-    const previousHeight = scrollElement?.scrollHeight ?? 0;
-    const previousTop = scrollElement?.scrollTop ?? 0;
+    this.loadingOlderHistory = true;
+    this.olderHistoryError = false;
+    this.followingLatest = false;
+    const content = this.content;
+    const requestId = this.initialScrollRequestId;
+    const current = () => !this.destroyed && this.initialScrollRequestId === requestId && this.conversation()?.id === conversationId;
     try {
-      await this.chat.loadOlderMessages(conversationId);
-      if (this.destroyed || this.conversation()?.id !== conversationId) return;
+      const scrollElement = await content?.getScrollElement().catch(() => null);
+      if (!current()) return;
+      const previousHeight = scrollElement?.scrollHeight ?? 0;
+      const previousTop = scrollElement?.scrollTop ?? 0;
+      const loaded = await this.chat.loadOlderMessages(conversationId);
+      if (!current() || !this.threadViewActive || !loaded) return;
       this.cdr.detectChanges();
       await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
-      if (scrollElement && previousHeight > 0) {
+      if (current() && this.threadViewActive && content === this.content && scrollElement && previousHeight > 0) {
         const delta = scrollElement.scrollHeight - previousHeight;
-        await this.content?.scrollToPoint(0, previousTop + Math.max(0, delta), 0);
+        await content?.scrollToPoint(0, previousTop + Math.max(0, delta), 0);
+        this.onThreadScroll();
       }
+    } catch {
+      if (current()) this.olderHistoryError = true;
     } finally {
+      if (current()) this.loadingOlderHistory = false;
       await infinite?.complete();
     }
   }
@@ -684,10 +723,11 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
       void this.chat.sendTyping(conversationId, 'stopped', { force: true });
     }
     this.routeSub?.unsubscribe();
-    this.keyboardHandles.forEach((handle) => void handle.remove());
     void this.raiseGestureHandle?.remove();
     this.micGesture?.destroy();
     this.clearInitialScrollTimers();
+    this.threadResizeObserver?.disconnect();
+    if (this.threadFollowFrame !== null) window.cancelAnimationFrame(this.threadFollowFrame);
     this.cancelMessagePress();
     this.cancelAvatarPress();
     this.closeAudioPreview();
@@ -697,7 +737,6 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     this.stopVoiceTimer();
     this.stopStoryProgress();
     void this.cancelVoiceNote();
-    document.documentElement.style.setProperty('--keyboard-bottom', '0px');
   }
 
   canScheduleText(): boolean {
@@ -747,7 +786,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
       this.textQueueError = '';
       this.emojiPanelOpen = false;
       if (scheduleAt !== undefined) this.notice = this.tr('SCHEDULE.SAVED', 'Mensaje programado en este dispositivo.');
-      this.scrollBottom();
+      else this.scrollBottom();
       void this.chat.sendTyping(conversation.id, 'stopped', { force: true }).catch(() => undefined);
     } catch (error) {
       if (this.composerContextCurrent(conversation.id, session.user.id, session.device.id, generation)) {
@@ -2021,9 +2060,6 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     this.replyingMessage = message;
     this.closeMessageActions();
     this.closeChatMenu();
-    setTimeout(() => {
-      void this.content?.scrollToBottom(120);
-    }, 30);
   }
 
   cancelReply(): void {
@@ -2488,15 +2524,21 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     this.closeChatMenu();
     this.emojiPanelOpen = false;
     this.searchOpen = true;
+    this.stopInitialScroll();
+    window.requestAnimationFrame(() => {
+      if (!this.destroyed && this.threadViewActive && this.searchOpen) this.threadSearchInput?.nativeElement.focus();
+    });
   }
 
   closeSearch(): void {
+    ++this.messageScrollRequest;
     this.searchOpen = false;
     this.searchQuery.set('');
     this.searchIndex = 0;
   }
 
   updateSearch(query: string): void {
+    ++this.messageScrollRequest;
     this.searchQuery.set(query.slice(0, 160));
     this.searchIndex = 0;
     const id = this.searchResults()[0];
@@ -2511,12 +2553,13 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   }
 
   onSearchEnter(event: Event): void {
+    if ((event as KeyboardEvent).isComposing) return;
     event.preventDefault();
     this.navigateSearch((event as KeyboardEvent).shiftKey ? -1 : 1);
   }
 
   isSearchResult(messageId: string): boolean {
-    return this.searchOpen && this.searchResults().includes(messageId);
+    return this.searchOpen && this.searchHitIds().has(messageId);
   }
 
   showMessageDay(index: number): boolean {
@@ -2538,14 +2581,35 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     return state === 'read' ? this.tr('CHAT.READ', 'Leído') : state === 'delivered' ? this.tr('CHAT.DELIVERED', 'Entregado') : this.tr('CHAT.SENT', 'Enviado');
   }
 
-  onThreadScroll(event: CustomEvent): void {
-    const detail = event.detail as { scrollTop?: number; scrollHeight?: number };
-    void this.content?.getScrollElement().then(element => {
-      this.showScrollToLatest = element.scrollHeight - (detail.scrollTop ?? element.scrollTop) - element.clientHeight > 280;
-    });
+  onThreadScroll(): void {
+    const content = this.content;
+    const conversationId = this.conversation()?.id;
+    void content?.getScrollElement().then(element => {
+      if (this.destroyed || !this.threadViewActive || this.content !== content || this.conversation()?.id !== conversationId) return;
+      const remaining = element.scrollHeight - element.scrollTop - element.clientHeight;
+      this.followingLatest = remaining <= 72;
+      this.showScrollToLatest = !this.followingLatest;
+    }).catch(() => undefined);
   }
 
-  jumpToLatest(): void { this.closeSearch(); this.scrollBottom(); }
+  jumpToLatest(): void {
+    this.closeSearch();
+    this.stopInitialScroll();
+    this.followingLatest = true;
+    this.scrollBottom();
+  }
+
+  private followLatestAfterLayout(): void {
+    const content = this.content;
+    const conversationId = this.conversation()?.id;
+    const shouldFollow = () => !this.destroyed && this.threadViewActive && this.followingLatest && !this.searchOpen
+      && !this.selectionMode && !this.loadingOlderHistory && content === this.content && this.conversation()?.id === conversationId;
+    if (!content || !conversationId || this.threadFollowFrame !== null || !shouldFollow()) return;
+    this.threadFollowFrame = window.requestAnimationFrame(() => {
+      this.threadFollowFrame = null;
+      if (shouldFollow()) void content.scrollToBottom(0);
+    });
+  }
 
   reactions(message: ChatMessageVm): string[] {
     const reactions = message.payload.reactions ?? [];
@@ -3538,14 +3602,14 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     this.openingLatest = true;
     [0, 80, 220, 520, 1000].forEach((delay, index) => {
       const timer = window.setTimeout(() => {
-        this.scrollToInitialPosition(id, index);
+        this.scrollToInitialPosition(id);
         if (index === 4) { this.openingLatest = false; this.clearInitialScrollTimers(); }
       }, delay);
       this.initialScrollTimers.push(timer);
     });
   }
 
-  private scrollToInitialPosition(conversationId: string | null | undefined, attempt = 0): void {
+  private scrollToInitialPosition(conversationId: string | null | undefined): void {
     const id = conversationId || this.conversation()?.id;
     if (this.destroyed || !id || this.conversation()?.id !== id) return;
     // Keep the unread separator available when scrolling back, but open at the
@@ -3555,15 +3619,20 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   }
   stopInitialScroll(): void { this.openingLatest = false; this.clearInitialScrollTimers(); }
 
-  private scrollToMessage(messageId: string, attempt = 0): void {
-    const run = async () => {
+  private scrollToMessage(messageId: string): void {
+    this.stopInitialScroll();
+    this.followingLatest = false;
+    const request = ++this.messageScrollRequest;
+    const conversationId = this.conversation()?.id;
+    const content = this.content;
+    const current = () => !this.destroyed && this.threadViewActive && this.messageScrollRequest === request
+      && this.conversation()?.id === conversationId && this.content === content;
+    const run = async (attempt: number) => {
+      if (!current()) return;
       const element = document.getElementById(this.messageElementId(messageId));
-      const content = this.content;
       if (element && content) {
         const scrollElement = await content.getScrollElement().catch(() => null);
-        if (!scrollElement) {
-          return;
-        }
+        if (!scrollElement || !element.isConnected || !current()) return;
         const elementRect = element.getBoundingClientRect();
         const scrollRect = scrollElement.getBoundingClientRect();
         const elementTop = elementRect.top - scrollRect.top + scrollElement.scrollTop;
@@ -3573,22 +3642,22 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
         return;
       }
       if (attempt < 8) {
-        window.setTimeout(() => this.scrollToMessage(messageId, attempt + 1), 80);
-        return;
+        window.setTimeout(() => void run(attempt + 1), 80);
       }
-      this.scrollBottom({ strong: true });
     };
-    window.setTimeout(run, attempt ? 0 : 60);
+    window.setTimeout(() => void run(0), 60);
   }
 
-  private scrollBottom(options: { strong?: boolean } = {}): void {
-    const delays = options.strong ? [40, 140, 320, 700] : [40];
-    delays.forEach((delay, index) => {
-      window.setTimeout(() => {
-        const duration = this.performanceMode.efficiencyMode() || index ? 0 : 220;
-        void this.content?.scrollToBottom(duration);
-      }, delay);
-    });
+  private scrollBottom(): void {
+    const conversationId = this.conversation()?.id;
+    const content = this.content;
+    const request = this.initialScrollRequestId;
+    window.setTimeout(() => {
+      if (this.destroyed || !this.threadViewActive || this.content !== content || this.initialScrollRequestId !== request
+        || this.conversation()?.id !== conversationId) return;
+      const duration = this.performanceMode.efficiencyMode() ? 0 : 220;
+      void content?.scrollToBottom(duration);
+    }, 40);
   }
 
   private clearInitialScrollTimers(): void {
@@ -3914,22 +3983,6 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     const minutes = Math.floor(total / 60);
     const seconds = total % 60;
     return `${minutes}:${seconds.toString().padStart(2, '0')}`;
-  }
-
-  private async bindKeyboard(): Promise<void> {
-    try {
-      const show = await Keyboard.addListener('keyboardWillShow', (info) => {
-        document.documentElement.style.setProperty('--keyboard-bottom', `${info.keyboardHeight}px`);
-        this.scrollBottom();
-      });
-      const hide = await Keyboard.addListener('keyboardWillHide', () => {
-        document.documentElement.style.setProperty('--keyboard-bottom', '0px');
-        this.scrollBottom();
-      });
-      this.keyboardHandles = [show, hide];
-    } catch {
-      this.keyboardHandles = [];
-    }
   }
 
   private async bindRaiseGestures(): Promise<void> {

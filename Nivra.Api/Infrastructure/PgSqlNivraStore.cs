@@ -246,25 +246,21 @@ public sealed class PgSqlNivraStore(NivraDbContext db) : INivraStore
         return db.Messages.FirstOrDefaultAsync(message => message.Id == messageId, cancellationToken);
     }
 
-    public async Task<List<MessageEnvelope>> PendingMessagesForDeviceAsync(string userId, string deviceId, DateTimeOffset now, CancellationToken cancellationToken = default)
+    public Task<List<MessageEnvelope>> PendingMessagesForDeviceAsync(string userId, string deviceId, DateTimeOffset now, int take, CancellationToken cancellationToken = default)
     {
-        return await db.Messages
-            .Where(message => message.Recipients.Any(recipient => recipient.UserId == userId && recipient.DeviceId == deviceId))
-            .Where(message => message.ExpiresAt == null || message.ExpiresAt > now)
-            .Where(message => !message.Receipts.Any(receipt => receipt.UserId == userId && receipt.DeletedAt != null))
-            .Where(message => !message.DeleteAfterRead || !message.Receipts.Any(receipt =>
-                receipt.UserId == userId &&
-                receipt.DeletedAt != null))
+        return VisibleMessagesForDevice(userId, deviceId, now)
             .Where(message => message.Receipts.Any(receipt =>
                 receipt.UserId == userId &&
                 receipt.DeviceId == deviceId &&
                 receipt.DeliveredAt == null &&
                 receipt.DeletedAt == null))
             .OrderBy(message => message.ServerReceivedAt)
+            .ThenBy(message => EF.Functions.Collate(message.Id, "C"))
+            .Take(Math.Clamp(take, 1, 100))
             .ToListAsync(cancellationToken);
     }
 
-    public async Task<List<MessageEnvelope>> MessagesForDeviceSinceAsync(
+    public Task<List<MessageEnvelope>> MessagesForDeviceSinceAsync(
         string userId,
         string deviceId,
         DateTimeOffset since,
@@ -273,21 +269,29 @@ public sealed class PgSqlNivraStore(NivraDbContext db) : INivraStore
         CancellationToken cancellationToken = default)
     {
         var limit = Math.Clamp(take, 1, 500);
-        return await db.Messages
-            .Where(message => message.Recipients.Any(recipient => recipient.UserId == userId && recipient.DeviceId == deviceId))
+        return VisibleMessagesForDevice(userId, deviceId, now)
             .Where(message => message.ServerReceivedAt > since)
-            .Where(message => message.ExpiresAt == null || message.ExpiresAt > now)
-            .Where(message => !message.Receipts.Any(receipt => receipt.UserId == userId && receipt.DeletedAt != null))
-            .Where(message => !message.DeleteAfterRead || !message.Receipts.Any(receipt =>
-                receipt.UserId == userId &&
-                receipt.DeletedAt != null))
             .Where(message => message.Receipts.Any(receipt =>
                 receipt.UserId == userId &&
                 receipt.DeviceId == deviceId &&
                 receipt.DeletedAt == null))
             .OrderBy(message => message.ServerReceivedAt)
+            .ThenBy(message => EF.Functions.Collate(message.Id, "C"))
             .Take(limit)
             .ToListAsync(cancellationToken);
+    }
+
+    private IQueryable<MessageEnvelope> VisibleMessagesForDevice(string userId, string deviceId, DateTimeOffset now)
+    {
+        var activeConversations = db.Conversations
+            .Where(conversation => conversation.Participants.Any(participant => participant.UserId == userId && participant.RemovedAt == null))
+            .Select(conversation => conversation.Id);
+        return db.Messages.AsNoTracking().AsSplitQuery()
+            .Include(message => message.Recipients.Where(recipient => recipient.UserId == userId && recipient.DeviceId == deviceId))
+            .Where(message => activeConversations.Contains(message.ConversationId))
+            .Where(message => message.Recipients.Any(recipient => recipient.UserId == userId && recipient.DeviceId == deviceId))
+            .Where(message => message.ExpiresAt == null || message.ExpiresAt > now)
+            .Where(message => !message.Receipts.Any(receipt => receipt.UserId == userId && receipt.DeletedAt != null));
     }
 
     public async Task<int> MarkMessagesDeliveredAsync(

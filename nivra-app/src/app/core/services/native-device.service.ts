@@ -429,10 +429,14 @@ export class NativeDeviceService {
     };
   }
 
-  async notificationStatus(): Promise<{ notificationsEnabled?: boolean; messageChannelEnabled?: boolean }> {
+  async notificationStatus(): Promise<Pick<NativeDiagnostics, 'notificationsEnabled' | 'messageChannelEnabled' | 'incomingCallChannelEnabled'>> {
     if (Capacitor.getPlatform() !== 'android') return {};
     const status = await NivraNative.diagnostics().catch(() => ({} as NativeDiagnostics));
-    return { notificationsEnabled: status.notificationsEnabled, messageChannelEnabled: status.messageChannelEnabled };
+    return {
+      notificationsEnabled: status.notificationsEnabled,
+      messageChannelEnabled: status.messageChannelEnabled,
+      incomingCallChannelEnabled: status.incomingCallChannelEnabled,
+    };
   }
 
   async firebaseSigningDiagnostics(): Promise<FirebaseSigningDiagnostics | null> {

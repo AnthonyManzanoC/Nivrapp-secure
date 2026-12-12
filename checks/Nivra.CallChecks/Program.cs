@@ -21,6 +21,48 @@ void Check(bool condition, string description)
     Console.WriteLine($"PASS {description}");
     checks++;
 }
+
+var iceTime = DateTimeOffset.Parse("2026-12-06T20:00:00Z");
+var temporaryTurn = new WebRtcOptions
+{
+    Turn = new()
+    {
+        SharedSecret = "fixture-only-turn-secret-at-least-thirty-two-characters",
+        CredentialMinutes = 60,
+        Urls = ["turn:relay.example.test:3478?transport=udp", "turns:relay.example.test:443?transport=tcp",
+            "turns:relay.example.test/not-an-ice-url", "turn:bad.example.test#fragment", "stun:relay.example.test"]
+    },
+    IceServers =
+    [
+        new() { Urls = ["stun:stun.example.test:3478"] },
+        new() { Urls = ["turn:relay.example.test:3478?transport=udp"], Username = "legacy", Credential = "legacy-password" },
+        new() { Urls = ["turn:unauthenticated.example.test"] }
+    ]
+};
+var clientIce = temporaryTurn.IceConfigurationFor("test-device-a", iceTime);
+var relay = clientIce.IceServers[0];
+Check(temporaryTurn.HasConfiguredRelay && relay.Urls.Count == 2 && clientIce.IceServers.Count == 2, "RTC configuration advertises valid authenticated relay and STUN transports only");
+Check(relay.Username!.Split(':')[0] == iceTime.AddHours(1).ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture), "TURN password expires at the configured UTC time");
+Check(relay.Username != temporaryTurn.IceConfigurationFor("test-device-b", iceTime).IceServers[0].Username &&
+    !relay.Username.Contains("test-device-a", StringComparison.Ordinal), "TURN usernames distinguish devices with an opaque value");
+var expectedTurnPassword = Convert.ToBase64String(System.Security.Cryptography.HMACSHA1.HashData(
+    System.Text.Encoding.UTF8.GetBytes(temporaryTurn.Turn.SharedSecret!),
+    System.Text.Encoding.UTF8.GetBytes(relay.Username)));
+Check(relay.Credential == expectedTurnPassword, "TURN password matches the coturn credential protocol");
+var iceJson = JsonSerializer.Serialize(clientIce);
+Check(!iceJson.Contains(temporaryTurn.Turn.SharedSecret!, StringComparison.Ordinal) &&
+    !iceJson.Contains("legacy-password", StringComparison.Ordinal), "ICE response hides the shared secret and superseded static credentials");
+temporaryTurn.RelayOnly = true;
+Check(temporaryTurn.IceConfigurationFor("test-device-a", iceTime).IceServers.Count == 1, "relay-only ICE excludes direct discovery");
+var noRelay = new WebRtcOptions { RelayOnly = true };
+Check(!noRelay.HasConfiguredRelay && noRelay.IceConfigurationFor("test-device-a", iceTime).IceServers.Count == 0, "relay-only without a relay cannot fall back to direct connections");
+Check(new WebRtcOptions().IceConfigurationFor("test-device-a", iceTime).IceServers[0].Urls.Count > 0, "STUN defaults remain available for ordinary direct calls");
+
+bool LiveKitConfigured(string url) => new LiveKitTokenService(Options.Create(new LiveKitOptions
+    { Url = url, ApiKey = "fixture-key", ApiSecret = "fixture-secret" }), TimeProvider.System).IsConfigured;
+Check(LiveKitConfigured("wss://calls.example.test") && LiveKitConfigured("http://127.0.0.1:57980"), "LiveKit accepts secure hosting and loopback testing");
+Check(!LiveKitConfigured("ws://calls.example.test") && !LiveKitConfigured("https://user:fake@calls.example.test"), "LiveKit refuses insecure remote signaling and credentials embedded in URLs");
+
 CallSession NewCall() => new()
 {
     Id = "cal-test", InitiatorUserId = "alice", InitiatorDeviceId = "phone-a", InitiatorSessionId = "tab-a",
@@ -266,8 +308,8 @@ var latestMigration = db.Database.GetMigrations().Last();
 var outboxMigration = db.GetService<IMigrator>().GenerateScript("20261026060301_StoryMusicFragment", latestMigration);
 Check(outboxMigration.Contains("CREATE TABLE public.call_push_outbox") && outboxMigration.Contains("IX_calls_Status_StartedAt") && !outboxMigration.Contains("DROP TABLE") && !outboxMigration.Contains("DELETE FROM"), "the new migration adds queue and expiry index while preserving histories");
 var invalidIce = new WebRtcOptions { IceServers = [new() { Urls = ["https://wrong.example", " turn:relay.example.test:3478 ", "turn:relay.example.test:3478"], Username = " user ", Credential = " secret " }] };
-Check(invalidIce.PublicIceServers()[0].Urls.SequenceEqual(new[]{"turn:relay.example.test:3478"}), "ICE advertisement sanitizes schemes, whitespace and duplicate addresses");
-Check(invalidIce.PublicIceServers()[0].Username == "user" && invalidIce.HasConfiguredRelay, "authenticated advertised TURN survives normalization");
+Check(invalidIce.IceConfigurationFor("test-device", iceTime).IceServers[0].Urls.SequenceEqual(new[]{"turn:relay.example.test:3478"}), "ICE advertisement sanitizes schemes, whitespace and duplicate addresses");
+Check(invalidIce.IceConfigurationFor("test-device", iceTime).IceServers[0].Username == "user" && invalidIce.HasConfiguredRelay, "authenticated advertised TURN survives normalization");
 Check(!new WebRtcOptions { IceServers = [new() { Urls = ["turn:relay.example.test:3478"] }] }.HasConfiguredRelay, "unauthenticated TURN is never advertised as a working relay");
 Check(!new WebRtcOptions { IceServers = Enumerable.Range(0,8).Select(i=>new WebRtcIceServerOptions { Urls=["stun:stun"+i+".example.test:3478"] }).Append(new() { Urls=["turn:relay.example.test:3478"],Username="user",Credential="secret" }).ToList() }.HasConfiguredRelay, "relay health follows the actual bounded ICE response");
 Check(!new WebRtcOptions().HasConfiguredRelay, "STUN-only configuration cannot advertise a configured relay");

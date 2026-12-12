@@ -2,9 +2,8 @@ import { Injectable, OnDestroy, computed, effect, inject, signal, untracked } fr
 import { Subscription } from 'rxjs';
 import { CallSession } from '../models/nivra.models';
 import type { CallGameAction, CallGameKind, CallGameState } from '../games/call-game-engine';
+import { CALL_GAME_KINDS, isExtendedCallGame } from '../games/call-game-kinds';
 import { CallGameTransportService, type CallGamePacket } from './call-game-transport.service';
-
-const KINDS: readonly string[] = ['tic-tac-toe', 'connect-four', 'trivia', 'gomoku', 'take-away', 'reversi', 'hex', 'dots-boxes'];
 
 /** One coordinator serializes moves; the game's creator controls its lobby.
  * State lives only for the call. A participant cannot submit a move for someone else.
@@ -16,7 +15,14 @@ export class CallGameSessionService implements OnDestroy {
   readonly panelOpen = signal(false);
   readonly browsing = signal(false);
   readonly error = signal('');
-  readonly ready = computed(() => this.transport.connectedPeers().length > 0);
+  private readonly coordinatorId = signal('');
+  private readonly peersWithExtendedBoards = signal<ReadonlySet<string>>(new Set());
+  readonly ready = computed(() => {
+    const coordinator = this.coordinatorId();
+    const peers = this.transport.connectedPeers();
+    return Boolean(coordinator && (coordinator === this.localUserId ? peers.length : peers.includes(coordinator)));
+  });
+  readonly extendedBoardsReady = computed(() => this.ready() && this.transport.connectedPeers().every(id => this.peersWithExtendedBoards().has(id)));
   readonly invitationVisible = signal(false);
   private invitationGameId = '';
   private dismissedInvitationId = '';
@@ -31,7 +37,7 @@ export class CallGameSessionService implements OnDestroy {
   private callId = '';
   private localUserId = '';
   private users: string[] = [];
-  private coordinator = '';
+  private get coordinator(): string { return this.coordinatorId(); }
   private readonly subscription: Subscription;
   private seenPeers: string[] = [];
   private readonly requests = new Set<string>();
@@ -46,8 +52,12 @@ export class CallGameSessionService implements OnDestroy {
       const peers = this.transport.connectedPeers();
       untracked(() => {
         const added = peers.filter(id => !this.seenPeers.includes(id));
+        if (this.seenPeers.some(id => !peers.includes(id))) {
+          this.peersWithExtendedBoards.update(known => new Set([...known].filter(id => peers.includes(id))));
+        }
         this.seenPeers = [...peers];
         if (!this.callId || !added.length) return;
+        this.send({ type: 'extended-boards', reply: false }, added, false);
         if (this.coordinator === this.localUserId) this.broadcast(added);
         else if (peers.includes(this.coordinator)) this.send({ type: 'sync' }, [this.coordinator]);
       });
@@ -60,7 +70,7 @@ export class CallGameSessionService implements OnDestroy {
     this.callId = call.id;
     this.localUserId = localUserId;
     this.users = Object.keys(call.participantSessions ?? {}).filter(id => call.participantUserIds.includes(id)).sort();
-    this.coordinator = this.users[0] ?? '';
+    this.coordinatorId.set(this.users[0] ?? '');
     this.transport.configure(call.id, this.users.filter(id => id !== localUserId));
     const current = this.state();
     if (current && !this.users.includes(current.hostUserId)) {
@@ -70,7 +80,11 @@ export class CallGameSessionService implements OnDestroy {
       for (const playerId of current.playerIds.filter(id => !this.users.includes(id))) {
         const latest = this.state()!;
         const result = this.engine!.applyCallGameAction(latest, playerId, { type: 'leave', gameId: latest.id, expectedRevision: latest.revision });
-        if (result.accepted) this.setGameState(result.state);
+        if (result.accepted) {
+          const next = result.state.playerIds.length < 2 ? null : result.state;
+          this.setGameState(next);
+          if (!next) break;
+        }
       }
       if (this.state() !== current || previousCoordinator !== this.coordinator) this.broadcast();
     }
@@ -83,6 +97,10 @@ export class CallGameSessionService implements OnDestroy {
     this.error.set('');
     this.browsing.set(false);
     this.panelOpen.set(true);
+    if (isExtendedCallGame(kind) && !this.extendedBoardsReady()) {
+      this.error.set('Para abrir este tablero, las personas conectadas necesitan la versión actual de NIVRAPP.');
+      return;
+    }
     this.request({ type: 'create', kind });
   }
 
@@ -92,6 +110,7 @@ export class CallGameSessionService implements OnDestroy {
   }
 
   leaveGame(closePanel = false): void {
+    this.error.set('');
     const current = this.state();
     if (current?.hostUserId === this.localUserId) {
       this.request({ type: 'cancel', gameId: current.id });
@@ -99,7 +118,6 @@ export class CallGameSessionService implements OnDestroy {
       this.act({ type: 'leave', gameId: current.id, expectedRevision: current.revision });
     }
     this.browsing.set(true);
-    this.error.set('');
     if (closePanel) this.panelOpen.set(false);
     // Keep the call's transport available for the next game. No media tracks
     // or peer connections belong to the transient panel component.
@@ -111,7 +129,8 @@ export class CallGameSessionService implements OnDestroy {
     this.invitationVisible.set(false); this.invitationGameId = ''; this.dismissedInvitationId = '';
     this.callId = '';
     this.localUserId = '';
-    this.coordinator = '';
+    this.coordinatorId.set('');
+    this.peersWithExtendedBoards.set(new Set());
     this.users = [];
     this.seenPeers = [];
     this.requests.clear();
@@ -183,6 +202,13 @@ export class CallGameSessionService implements OnDestroy {
 
   private receive({ senderUserId, body }: CallGamePacket): void {
     if (!this.callId || !this.users.includes(senderUserId)) return;
+    if (body['type'] === 'extended-boards' && typeof body['reply'] === 'boolean') {
+      if (senderUserId !== this.localUserId) {
+        this.peersWithExtendedBoards.update(known => known.has(senderUserId) ? known : new Set([...known, senderUserId]));
+        if (!body['reply']) this.send({ type: 'extended-boards', reply: true }, [senderUserId], false);
+      }
+      return;
+    }
     if (!this.engine && (this.enginePending || body['type'] === 'create' || body['type'] === 'action' || (body['type'] === 'state' && body['state'] != null))) {
       const epoch = this.epoch;
       void this.loadEngine().then(() => { if (epoch === this.epoch) this.receive({ senderUserId, body }); })
@@ -218,17 +244,22 @@ export class CallGameSessionService implements OnDestroy {
       return;
     }
     if (body['type'] === 'create') {
-      if (!KINDS.includes(String(body['kind']))) return;
+      const kind = body['kind'] as CallGameKind;
+      if (!CALL_GAME_KINDS.includes(kind)) return;
+      if (isExtendedCallGame(kind) && !this.extendedBoardsReady()) {
+        this.reject(senderUserId, 'Para abrir este tablero, las personas conectadas necesitan la versión actual de NIVRAPP.');
+        return;
+      }
       if (current && current.status !== 'finished') { this.reject(senderUserId, 'Ya hay una partida disponible. Únete desde Juegos.'); return; }
-      this.setGameState(this.engine!.createCallGame(body['kind'] as CallGameKind, crypto.randomUUID(), senderUserId));
+      this.setGameState(this.engine!.createCallGame(kind, crypto.randomUUID(), senderUserId));
       this.broadcast();
       return;
     }
     if (body['type'] !== 'action' || !current || !this.validAction(body['action'])) return;
     const result = this.engine!.applyCallGameAction(current, senderUserId, body['action'] as CallGameAction);
     if (!result.accepted) {
+      if (senderUserId !== this.localUserId) this.broadcast([senderUserId]);
       this.reject(senderUserId, result.error || 'El movimiento ya cambió. Revisa la partida e intenta de nuevo.');
-      this.broadcast([senderUserId]);
       return;
     }
     const leaving = (body['action'] as CallGameAction).type === 'leave';
@@ -245,10 +276,10 @@ export class CallGameSessionService implements OnDestroy {
     else this.send({ type: 'error', message }, [userId]);
   }
 
-  private send(body: Record<string, unknown>, targets: string[]): void {
-    const callId = this.callId;
+  private send(body: Record<string, unknown>, targets: string[], reportError = true): void {
+    const epoch = this.epoch;
     void this.transport.send(body, targets).catch(error => {
-      if (this.callId === callId) this.error.set(error instanceof Error ? error.message : 'No se pudo enviar el movimiento.');
+      if (reportError && this.epoch === epoch) this.error.set(error instanceof Error ? error.message : 'No se pudo enviar el movimiento.');
     });
   }
 
@@ -259,7 +290,9 @@ export class CallGameSessionService implements OnDestroy {
     switch (action['type']) {
       case 'join': case 'start': case 'rematch': case 'leave': return true;
       case 'move': return Number.isInteger(action['index']) && Number(action['index']) >= 0 && Number(action['index']) < 64;
-      case 'answer': return Number.isInteger(action['optionIndex']) && Number(action['optionIndex']) >= 0 && Number(action['optionIndex']) < 8;
+      case 'answer': return Number.isInteger(action['optionIndex']) && Number(action['optionIndex']) >= 0 && Number(action['optionIndex']) < 8
+        && ((action['round'] === undefined && action['questionIndex'] === undefined)
+          || (Number.isSafeInteger(action['round']) && Number(action['round']) > 0 && Number.isSafeInteger(action['questionIndex']) && Number(action['questionIndex']) >= 0));
       default: return false;
     }
   }
@@ -268,11 +301,11 @@ export class CallGameSessionService implements OnDestroy {
     if (value === null) return true;
     if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
     const s = value as CallGameState;
-    return typeof s.id === 'string' && s.id.length <= 80 && KINDS.includes(s.kind) &&
-      this.users.includes(s.hostUserId) && Array.isArray(s.playerIds) && s.playerIds.length <= 12 &&
+    return typeof s.id === 'string' && s.id.length > 0 && s.id.length <= 80 && CALL_GAME_KINDS.includes(s.kind) &&
+      this.users.includes(s.hostUserId) && Array.isArray(s.playerIds) && s.playerIds.includes(s.hostUserId) && s.playerIds.length <= (s.kind === 'trivia' ? 12 : 2) &&
       s.playerIds.every(id => this.users.includes(id)) && new Set(s.playerIds).size === s.playerIds.length &&
       ['lobby', 'playing', 'finished'].includes(s.status) && Number.isSafeInteger(s.revision) && s.revision >= 0 &&
-      Number.isSafeInteger(s.round) && Array.isArray(s.board) && s.board.length === this.engine!.callGameBoardSize(s.kind) &&
+      Number.isSafeInteger(s.round) && s.round > 0 && Array.isArray(s.board) && s.board.length === this.engine!.callGameBoardSize(s.kind) &&
       s.board.every(cell => cell === null || s.playerIds.includes(cell)) &&
       (s.turnUserId === null || s.playerIds.includes(s.turnUserId)) &&
       (s.winnerId === null || s.playerIds.includes(s.winnerId)) && typeof s.draw === 'boolean' &&

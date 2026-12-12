@@ -26,7 +26,9 @@ public static partial class EndpointExtensions
             // Unknown IDs, envelopes addressed to another account, and removed
             // conversation membership all produce the same empty result.
             // Neither absence nor lack of permission is proof of deletion.
-            var rows = await MessageHistoryRecoveryQuery(db.Messages.AsNoTracking(), db.Conversations.AsNoTracking(), current.UserId, ids)
+            var envelopes = db.Messages.AsNoTracking().AsSplitQuery()
+                .Include(message => message.Recipients.Where(recipient => recipient.UserId == current.UserId));
+            var rows = await MessageHistoryRecoveryQuery(envelopes, db.Conversations.AsNoTracking(), current.UserId, ids)
                 .OrderBy(message => message.ServerReceivedAt).ThenBy(message => message.Id)
                 .ToListAsync(ct);
             return Results.Ok(BuildMessageHistoryRecoveryResponse(rows, current.UserId, current.DeviceId, clock.GetUtcNow()));

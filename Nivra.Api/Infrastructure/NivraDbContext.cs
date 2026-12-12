@@ -472,6 +472,10 @@ public sealed class NivraDbContext(DbContextOptions<NivraDbContext> options) : D
             entity.Property(message => message.SenderDeviceId).HasMaxLength(64).IsRequired();
             entity.Property(message => message.Kind).HasConversion<string>().HasMaxLength(32).IsRequired();
             entity.HasIndex(message => new { message.ConversationId, message.ServerReceivedAt });
+            entity.HasIndex(message => new { message.ServerReceivedAt, message.Id }, "IX_messages_sync_cursor")
+                .UseCollation(null!, "C");
+            entity.HasIndex(message => new { message.ConversationId, message.ServerReceivedAt, message.Id }, "IX_messages_history_cursor")
+                .UseCollation(null!, null!, "C");
             entity.HasIndex(message => message.ExpiresAt);
             entity.HasIndex(message => new { message.SenderUserId, message.ClientMessageId }).IsUnique();
             entity.HasOne<ConversationRecord>().WithMany().HasForeignKey(message => message.ConversationId).OnDelete(DeleteBehavior.Cascade);

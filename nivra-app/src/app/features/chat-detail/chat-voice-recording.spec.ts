@@ -54,6 +54,7 @@ describe('Chat voice recording lifecycle', () => {
       cdr: { detectChanges: jasmine.createSpy('detectChanges') },
       currentPolicy: () => ({ ttlSeconds: null }), scrollBottom: jasmine.createSpy('scrollBottom'),
       destroyed: false, composerGeneration: 0, sending: false, attachmentError: '', notice: '',
+      threadViewActive: true, openingLatest: true, initialScrollTimers: [], messageScrollRequest: 0,
       voiceGeneration: 0, voiceContext: null, voiceRecorder: null, voiceStream: null, voiceChunks: [],
       voiceStarting: false, voiceMode: 'idle', recordingVoice: false, voiceTimer: null, voiceStartPromise: null,
       voiceStopPromise: null, voiceStartedAt: 0, voicePausedDurationMs: 0, voicePauseStartedAt: 0,

@@ -217,6 +217,39 @@ describe('chat sends stay with their original account and device', () => {
     expect(h.service.history.putMessage).not.toHaveBeenCalled();
   });
 
+  it('does not display an old account message after local confirmation finishes in a new account', async () => {
+    const h = harness();
+    const confirmation = deferred(), started = deferred();
+    h.service.ratchet = {
+      confirmed: () => Promise.resolve(null),
+      isEnvelope: () => false,
+      confirmSent: () => { started.resolve(); return confirmation.promise; },
+    };
+    spyOn(h.service, 'encryptedRecipients').and.resolveTo([{ ciphertext: 'sealed' }]);
+    const pending = h.service.sendPayload(h.conversation, { type: 'text', text: 'private' });
+    const rejected = expectAsync(pending).toBeRejectedWithError(contextError);
+    await started.promise;
+    h.switchAccount();
+    confirmation.resolve();
+    await rejected;
+    expect(h.service.messagesByConversation()).toEqual({});
+    expect(h.service.history.putMessage).not.toHaveBeenCalled();
+  });
+
+  it('isolates an in-flight send across a new session on the same account and device', async () => {
+    const h = harness();
+    h.service.auth.sessionGeneration = signal(1);
+    const response = new Subject();
+    h.routes.message = response;
+    const pending = h.service.sendPayload(h.conversation, { type: 'text', text: 'previous session' });
+    const rejected = expectAsync(pending).toBeRejectedWithError(contextError);
+    await h.messageStarted.promise;
+    h.service.auth.sessionGeneration.set(3);
+    response.next(sent);
+    await rejected;
+    expect(h.service.messagesByConversation()).toEqual({});
+  });
+
   it('does not retry a transient POST after the account changes during the retry delay', fakeAsync(() => {
     const h = harness();
     h.routes.message = throwError(() => ({ status: 503 }));

@@ -545,9 +545,12 @@ public sealed class PushNotificationService(
                 return FcmSendResult.Success;
             }
 
-            var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
-            logger.LogWarning("FCM rejected a push notification with status {StatusCode}: {Body}", response.StatusCode, responseBody);
-            return FcmSendResult.FromError(responseBody);
+            var result = response.StatusCode == HttpStatusCode.NotFound
+                ? FcmSendResult.FromNotFound(await response.Content.ReadAsStringAsync(cancellationToken))
+                : FcmSendResult.TransientFailure;
+            logger.LogWarning("FCM rejected a push notification with status {StatusCode}. Token unregistered: {Unregistered}.",
+                response.StatusCode, result.InvalidToken);
+            return result;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -607,8 +610,7 @@ public sealed class PushNotificationService(
                 return FcmSendResult.Success;
             }
 
-            var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
-            logger.LogWarning("Web Push rejected a notification with status {StatusCode}: {Body}", response.StatusCode, responseBody);
+            logger.LogWarning("Web Push rejected a notification with status {StatusCode}.", response.StatusCode);
             return response.StatusCode is HttpStatusCode.Gone or HttpStatusCode.NotFound
                 ? FcmSendResult.Invalid
                 : FcmSendResult.TransientFailure;
@@ -1249,13 +1251,29 @@ public sealed class PushNotificationService(
         public static readonly FcmSendResult TransientFailure = new(false, false);
         public static readonly FcmSendResult Invalid = new(true, false);
 
-        public static FcmSendResult FromError(string responseBody)
+        public static FcmSendResult FromNotFound(string responseBody)
         {
-            var invalid = responseBody.Contains("UNREGISTERED", StringComparison.OrdinalIgnoreCase) ||
-                responseBody.Contains("registration-token-not-registered", StringComparison.OrdinalIgnoreCase) ||
-                responseBody.Contains("NOT_FOUND", StringComparison.OrdinalIgnoreCase) ||
-                responseBody.Contains("Requested entity was not found", StringComparison.OrdinalIgnoreCase);
-            return new FcmSendResult(invalid, false);
+            // A missing project or intermediary route also returns 404. Only the
+            // FCM-specific detail confirms that this particular token was retired.
+            try
+            {
+                using var json = JsonDocument.Parse(responseBody);
+                if (json.RootElement.ValueKind == JsonValueKind.Object &&
+                    json.RootElement.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object &&
+                    error.TryGetProperty("details", out var details) && details.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var detail in details.EnumerateArray())
+                    {
+                        if (detail.ValueKind == JsonValueKind.Object &&
+                            detail.TryGetProperty("@type", out var type) && type.ValueKind == JsonValueKind.String &&
+                            type.ValueEquals("type.googleapis.com/google.firebase.fcm.v1.FcmError") &&
+                            detail.TryGetProperty("errorCode", out var code) && code.ValueKind == JsonValueKind.String &&
+                            code.ValueEquals("UNREGISTERED")) return Invalid;
+                    }
+                }
+            }
+            catch (JsonException) { /* An unrecognized provider response does not revoke a device. */ }
+            return TransientFailure;
         }
     }
 

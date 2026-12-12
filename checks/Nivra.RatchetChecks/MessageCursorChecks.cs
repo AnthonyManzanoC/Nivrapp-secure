@@ -16,6 +16,7 @@ internal static class MessageCursorChecks
         const string sender = "usr-lab-alice";
         const string recipient = "usr-lab-bob";
         const string device = "dev-lab-bob-hybrid";
+        const string pendingDevice = "dev-lab-bob-client-two";
         var timestamp = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()).AddMinutes(5);
         var count = measure ? 4096 : 130;
         var ids = Enumerable.Range(0, count).Select(index => $"msg-scale-{index:D5}").ToList();
@@ -53,10 +54,12 @@ internal static class MessageCursorChecks
                     SharedPayloadCiphertext = new string('c', 768),
                     Recipients = [
                         new() { UserId = recipient, DeviceId = device, Header = "fixture", Ciphertext = "opaque" },
+                        new() { UserId = recipient, DeviceId = pendingDevice, Header = "fixture", Ciphertext = "opaque" },
                         new() { UserId = "usr-lab-carol", DeviceId = "dev-lab-carol", Header = "fixture", Ciphertext = "opaque" }
                     ],
                     Receipts = [
                         new() { UserId = recipient, DeviceId = device, DeletedAt = id == deleted ? timestamp : null },
+                        new() { UserId = recipient, DeviceId = pendingDevice, DeletedAt = id == deleted ? timestamp : null },
                         new() { UserId = "usr-lab-carol", DeviceId = "dev-lab-carol" }
                     ]
                 });
@@ -81,6 +84,35 @@ internal static class MessageCursorChecks
             if (!condition) throw new InvalidOperationException(message);
             Console.WriteLine("PASS " + message);
         }
+        async Task<List<MessageResponse>> Pending(string actor, int take)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"/messages/pending?take={take}");
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", tokens[actor]);
+            using var response = await client.SendAsync(request);
+            response.EnsureSuccessStatusCode();
+            return await response.Content.ReadFromJsonAsync<List<MessageResponse>>() ?? throw new InvalidOperationException("Missing pending page");
+        }
+        var firstPending = await Pending("bob-client-two", 10_000);
+        var firstFixtureIds = firstPending.Where(row => row.ConversationId == conversationId).Select(row => row.Id).ToArray();
+        Check(firstPending.Count == 100 && firstFixtureIds.Length > 0 && firstFixtureIds.SequenceEqual(
+            ids.Order(StringComparer.Ordinal).Prepend(earlier).Take(firstFixtureIds.Length))
+            && firstPending.All(row => row.Recipients.Count == 1 && row.Recipients[0].UserId == recipient && row.Recipients[0].DeviceId == pendingDevice),
+            "pending caps each batch, orders ties and only includes ciphertext for the authenticated device");
+        Check(!(await Pending("carol", 100)).Any(row => row.ConversationId == conversationId),
+            "pending stops returning envelopes when the device owner is removed from a group");
+        using (var request = new HttpRequestMessage(HttpMethod.Post, "/messages/sync/ack")
+        {
+            Content = JsonContent.Create(new { messageIds = firstPending.Select(row => row.Id).ToArray() })
+        })
+        {
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", tokens["bob-client-two"]);
+            using var response = await client.SendAsync(request);
+            response.EnsureSuccessStatusCode();
+        }
+        var nextPending = await Pending("bob-client-two", 100);
+        Check(nextPending.Any(row => row.ConversationId == conversationId) &&
+            !nextPending.Select(row => row.Id).Intersect(firstPending.Select(row => row.Id)).Any(),
+            "acknowledging one bounded batch exposes the next pending messages without duplicates");
         using (var anonymous = await Read(null, timestamp, null, 100))
             Check(anonymous.StatusCode == HttpStatusCode.Unauthorized, "sync pages require an authenticated device");
         foreach (var actor in new[] { "carol", "stranger" })
@@ -112,6 +144,12 @@ internal static class MessageCursorChecks
             var page = await response.Content.ReadFromJsonAsync<MessageSyncResponse>();
             Check(page is not null && page.Messages.Select(row => row.Id).SequenceEqual([later]),
                 "a deleted cursor still moves to the next timestamp");
+        }
+        using (var response = await Read("bob-hybrid", timestamp.ToOffset(TimeSpan.FromHours(-5)), deleted, 100))
+        {
+            response.EnsureSuccessStatusCode();
+            Check((await response.Content.ReadFromJsonAsync<MessageSyncResponse>())?.Messages.Select(row => row.Id)
+                .SequenceEqual([later]) == true, "a sync cursor with a timezone offset locates the same inbox rows");
         }
         var seen = new List<string>();
         DateTimeOffset since = timestamp;

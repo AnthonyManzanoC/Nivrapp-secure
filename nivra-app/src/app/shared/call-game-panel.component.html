@@ -1,7 +1,7 @@
 <section class="call-games" aria-label="Juegos en llamada">
   <header>
-    <div><small>JUEGA CON TU GENTE</small><h2>{{ title() }}</h2></div>
-    <button type="button" class="close-game" (click)="closed.emit()" aria-label="Cerrar juegos">×</button>
+    <h2>{{ title() }}</h2>
+    <button type="button" class="close-game" (click)="closed.emit()" aria-label="Ocultar juegos" title="Ocultar juegos">−</button>
   </header>
 
   @if (!transportReady) {
@@ -10,29 +10,32 @@
   @if (error) { <p [appTransientNotice]="error" [appNoticeDuration]="15000" class="game-error" role="alert">{{ error }}</p> }
 
   @if (!state) {
-    <p class="intro">La llamada sigue mientras juegan. Invita a quienes están contigo.</p>
     @if (activeGameAvailable) {
       <button class="primary-game-action" type="button" (click)="resume.emit()">Volver a la partida del grupo</button>
     }
+    <p class="intro">Elige un juego para invitar a quienes están en la llamada. Los tableros son para dos y el reto de cálculo admite hasta doce personas.</p>
+    @if (transportReady && !extendedBoardsReady) {
+      <p class="connection-note" id="new-game-availability">Islas de luz y Cruce de ecos se habilitan cuando los equipos conectados confirman que tienen la versión actual de NIVRAPP.</p>
+    }
     <div class="game-selection">
       @for (choice of choices; track choice.kind) {
-        <button type="button" [disabled]="!transportReady" (click)="create.emit(choice.kind)" class="game-choice">
+        <button type="button" [disabled]="!canCreate(choice.kind)" (click)="choose(choice.kind)" class="game-choice"
+          [attr.aria-describedby]="transportReady && !extendedBoardsReady && isExtendedCallGame(choice.kind) ? 'new-game-availability' : null">
           <span class="game-art" aria-hidden="true">{{ choice.symbol }}</span>
           <span><strong>{{ choice.title }}</strong><small>{{ choice.description }}</small></span>
           <span class="choice-arrow" aria-hidden="true">›</span>
         </button>
       }
     </div>
-    <p class="fine-print">Los tableros son para dos jugadores. En el reto de cálculo pueden participar hasta doce; las demás personas pueden mirar.</p>
   } @else {
-    <button type="button" class="leave-game" (click)="catalogue.emit()">← {{ isHost() ? 'Terminar partida y cambiar de juego' : 'Salir al catálogo de juegos' }}</button>
-    <div class="round-head"><span>Ronda {{ state.round }}</span><span>{{ state.playerIds.length }} jugadores</span></div>
+    <div class="round-head"><span>Ronda {{ state.round }}</span><span>{{ state.playerIds.length }} {{ state.playerIds.length === 1 ? 'jugador' : 'jugadores' }}</span></div>
     <div class="player-list" aria-label="Jugadores">
       @for (playerId of state.playerIds; track playerId; let index = $index) {
         <div class="player-chip" [class.player-one]="index === 0" [class.player-two]="index === 1" [class.active-player]="state.turnUserId === playerId">
-          <span class="player-dot" aria-hidden="true"></span>
+          @if (state.kind === 'trivia') { <span class="player-dot" aria-hidden="true"></span> }
+          @else { <span class="player-marker" aria-hidden="true">{{ symbol(playerId) }}</span> }
           <strong>{{ label(playerId) }}</strong>
-          @if (state.kind === 'trivia' || state.kind === 'dots-boxes') { <b>{{ state.scores[playerId] || 0 }}</b> }
+          @if (state.kind === 'trivia' || state.kind === 'dots-boxes' || isExtendedCallGame(state.kind)) { <b>{{ state.scores[playerId] || 0 }}</b> }
           @if (state.hostUserId === playerId) { <small>Anfitrión</small> }
         </div>
       }
@@ -40,7 +43,7 @@
     <p class="game-status" [class.my-turn]="myTurn()" role="status" aria-live="polite">{{ statusLabel() }}</p>
 
     @if (state.status === 'lobby') {
-      <div class="lobby-art" aria-hidden="true">{{ state.kind === 'trivia' ? '+ × −' : '× ○' }}</div>
+      <p class="board-hint">{{ rules() }}</p>
       @if (canJoin()) {
         <button type="button" class="primary-game-action" (click)="dispatch('join')" [disabled]="!transportReady">Unirme a la partida</button>
       } @else if (!hasJoined()) {
@@ -62,10 +65,11 @@
       <p class="game-status">{{ remaining() }} fichas restantes · La última gana</p>
       <div class="token-pile" aria-label="Fichas disponibles">@for(cell of state.board; track $index){<span [class.taken]="cell !== null">●</span>}</div>
       <div class="take-actions">@for(count of [1,2,3]; track count){<button type="button" (click)="move(count)" [disabled]="!transportReady || !myTurn() || remaining() < count">Retirar {{ count }}</button>}</div>
-    } @else if (state.kind === 'tic-tac-toe' || state.kind === 'gomoku' || state.kind === 'reversi' || state.kind === 'hex') {
+    } @else if (state.kind === 'tic-tac-toe' || state.kind === 'gomoku' || state.kind === 'reversi' || state.kind === 'hex' || isExtendedCallGame(state.kind)) {
       @if (state.kind === 'hex') { <p class="board-hint">× une arriba y abajo · ○ une izquierda y derecha. Las casillas se conectan en seis direcciones.</p> }
       @if (state.kind === 'reversi') { <p class="board-hint">Encierra fichas rivales entre las tuyas. Las casillas resaltadas son tus jugadas disponibles.</p> }
-      <div class="tic-board" [class.gomoku-board]="state.kind === 'gomoku'" [class.reversi-board]="state.kind === 'reversi'" [class.hex-board]="state.kind === 'hex'" role="group" [attr.aria-label]="title()">
+      @if (isExtendedCallGame(state.kind)) { <p class="board-hint">{{ rules() }}</p> }
+      <div class="tic-board" [class.gomoku-board]="state.kind === 'gomoku'" [class.reversi-board]="state.kind === 'reversi'" [class.hex-board]="state.kind === 'hex'" [class.extended-board]="isExtendedCallGame(state.kind)" role="group" [attr.aria-label]="title()">
         @for (cell of state.board; track $index; let index = $index) {
           <button type="button" [class.player-one]="cell && cell === state.playerIds[0]" [class.player-two]="cell && cell === state.playerIds[1]"
             [class.legal-move]="myTurn() && legalMove(index)" [disabled]="!transportReady || !myTurn() || !legalMove(index)" (click)="move(index)"
@@ -78,9 +82,10 @@
           <button type="button" (click)="move(column)" [disabled]="!transportReady || !myTurn() || !!state.board[column]" [attr.aria-label]="'Dejar ficha en columna ' + (column + 1)">↓</button>
         }
       </div>
-      <div class="four-board" role="img" aria-label="Tablero de cuatro en línea">
-        @for (cell of state.board; track $index) {
-          <span class="four-cell" [class.player-one]="cell && cell === state.playerIds[0]" [class.player-two]="cell && cell === state.playerIds[1]"><i>{{ cell ? symbol(cell) : '' }}</i></span>
+      <div class="four-board" role="group" aria-label="Tablero de cuatro en línea">
+        @for (cell of state.board; track $index; let index = $index) {
+          <span class="four-cell" [class.player-one]="cell && cell === state.playerIds[0]" [class.player-two]="cell && cell === state.playerIds[1]" role="img"
+            [attr.aria-label]="'Casilla ' + (index + 1) + ', ' + (cell ? label(cell) : 'libre')"><i aria-hidden="true">{{ symbol(cell) }}</i></span>
         }
       </div>
     } @else if (state.question && state.status === 'playing') {
@@ -96,8 +101,8 @@
     @if (state.status === 'finished' && isHost()) {
       <button type="button" class="primary-game-action" (click)="dispatch('rematch')" [disabled]="!transportReady">Preparar revancha</button>
     }
-    @if (hasJoined() && !isHost() && state.status !== 'finished') {
-      <button type="button" class="leave-game" (click)="dispatch('leave')" [disabled]="!transportReady">Dejar la partida y seguir mirando</button>
-    }
+    <button type="button" class="leave-game" (click)="catalogue.emit()" [disabled]="hasJoined() && !transportReady">
+      {{ isHost() ? 'Terminar partida y ver juegos' : (hasJoined() ? 'Dejar partida y ver juegos' : 'Ver catálogo de juegos') }}
+    </button>
   }
 </section>

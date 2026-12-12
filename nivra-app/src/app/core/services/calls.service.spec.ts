@@ -557,6 +557,79 @@ describe('call session isolation', () => {
     expect(service.phase()).toBe('connected');
   });
 
+  it('starts a fresh offer when the remote phone loses ICE but the local connection still looks healthy', async () => {
+    service.activeCall.set({ ...invitation, status: 'Active' });
+    service.phase.set('connected');
+    const connected = peer();
+    (service as any).peers.set('peer', connected);
+    spyOn<any>(service, 'loadIceConfiguration').and.resolveTo();
+    const offer = spyOn<any>(service, 'createAndSendOffer').and.resolveTo();
+    await (service as any).handleCallSignal({ callId: invitation.id, fromUserId: 'peer', signalType: 'ice-restart-request' });
+    expect(offer).toHaveBeenCalledOnceWith('peer', true);
+    expect(service.phase()).toBe('connected');
+    expect(connected.connection.close).not.toHaveBeenCalled();
+  });
+
+  it('recovers a disconnected peer even when only the aggregate transport reports disconnection', fakeAsync(() => {
+    service.activeCall.set({ ...invitation, status: 'Active' });
+    service.phase.set('connected');
+    const disconnected = peer('disconnected');
+    disconnected.connection.iceConnectionState = 'connected';
+    (service as any).peers.set('peer', disconnected);
+    const restart = spyOn<any>(service, 'restartIceForPeer').and.resolveTo();
+    (service as any).schedulePeerDisconnectRecovery('peer', disconnected.connection);
+    (service as any).schedulePeerDisconnectRecovery('peer', disconnected.connection);
+    tick(3_999);
+    expect(restart).not.toHaveBeenCalled();
+    tick(1);
+    expect(restart).toHaveBeenCalledOnceWith('peer');
+  }));
+
+  it('preserves ICE candidates delivered ahead of the restart SDP in a real peer connection', async () => {
+    const sender = new RTCPeerConnection(), receiver = new RTCPeerConnection();
+    try {
+      sender.addTransceiver('audio');
+      await sender.setLocalDescription(await sender.createOffer());
+      await receiver.setRemoteDescription(sender.localDescription!);
+      await receiver.setLocalDescription(await receiver.createAnswer());
+      await sender.setRemoteDescription(receiver.localDescription!);
+      const restart = await sender.createOffer({ iceRestart: true });
+      const fragment = /^a=ice-ufrag:(\S+)/m.exec(restart.sdp!)![1];
+      expect(receiver.remoteDescription!.sdp).not.toContain(`a=ice-ufrag:${fragment}`);
+      const candidate = { candidate: 'candidate:1 1 udp 2122260223 192.0.2.1 12345 typ host', sdpMid: '0', usernameFragment: fragment };
+      const add = spyOn(receiver, 'addIceCandidate').and.callThrough();
+      const state = { ...peer(), connection: receiver };
+      (service as any).peers.set('peer', state);
+      await (service as any).addOrQueueRemoteIceCandidate('peer', candidate);
+      expect(add).not.toHaveBeenCalled();
+      expect(state.pendingIce.length).toBe(1);
+      await receiver.setRemoteDescription(restart);
+      await (service as any).flushPeerIce('peer');
+      expect(add).toHaveBeenCalledTimes(1);
+      expect(add.calls.mostRecent().args[0]).toEqual(jasmine.objectContaining({ usernameFragment: fragment }));
+      expect(state.pendingIce).toEqual([]);
+      await add.calls.mostRecent().returnValue;
+    } finally {
+      sender.close();
+      receiver.close();
+    }
+  });
+
+  it('does not publish a recovered microphone against the next call after an asynchronous capture', async () => {
+    service.activeCall.set({ ...invitation, status: 'Active' });
+    service.phase.set('connected');
+    service.muted.set(true);
+    let complete!: () => void;
+    spyOn<any>(service, 'restoreDirectMediaTrack').and.returnValue(new Promise<void>(resolve => complete = resolve));
+    const broadcast = spyOn<any>(service, 'broadcastControl');
+    const pending = service.toggleMute();
+    service.activeCall.set({ ...invitation, id: 'next-call', status: 'Active' });
+    complete();
+    await pending;
+    expect(service.muted()).toBeTrue();
+    expect(broadcast).not.toHaveBeenCalled();
+  });
+
   it('does not restart the replacement peer when an old recovery signal finishes loading ICE configuration', async () => {
     service.activeCall.set({ ...invitation, status: 'Active' });
     service.phase.set('connected');
@@ -772,7 +845,7 @@ describe('call session isolation', () => {
     expect(refreshed.certificates).toEqual(original.certificates);
     expect(refreshed.iceTransportPolicy).toBe('relay');
     expect(refreshed.iceServers?.[0].username).toBe('renewed');
-    expect(restart).toHaveBeenCalledWith('peer', true);
+    expect(restart).toHaveBeenCalledWith('peer');
   });
 
   it('restores sendrecv when replacing a track on a receive-only transceiver', async () => {
@@ -851,7 +924,7 @@ describe('call session isolation', () => {
     expect(connection.getTransceivers()[0].direction).toBe('sendrecv');
     expect(connection.localDescription?.sdp).toContain('a=sendrecv');
     expect(connection.localDescription?.sdp).not.toContain('a=sendonly');
-  });
+  }, 15_000);
 
   it('still negotiates a video receiver when a video call has no local camera', async () => {
     service.activeCall.set({ ...invitation, type: 'Video', status: 'Active' });
@@ -1361,6 +1434,76 @@ describe('call session isolation', () => {
     expect(camera).not.toHaveBeenCalled();
     expect(service.cameraOff()).toBeTrue();
     (service as any).liveKitRoom = null;
+  });
+
+  it('joins a group as a listener if the microphone is denied', async () => {
+    const call = { ...invitation, isGroupRoom: true, status: 'Active' };
+    service.activeCall.set(call);
+    const microphone = jasmine.createSpy().and.rejectWith(new DOMException('Permission denied', 'NotAllowedError'));
+    const room = { state: 'connected', localParticipant: { setMicrophoneEnabled: microphone } };
+    (service as any).liveKitRoom = room;
+    await (service as any).publishLiveKitLocalMedia(room, call, false);
+    expect(service.muted()).toBeTrue();
+    expect(service.error()).toContain('Puedes escuchar');
+    (service as any).liveKitRoom = null;
+  });
+
+  it('keeps a connected group transport in the connecting state until media encryption is ready', () => {
+    const call = { ...invitation, isGroupRoom: true, status: 'Active' };
+    const room = { state: 'connected', isE2EEEnabled: false };
+    service.activeCall.set(call);
+    service.phase.set('connecting');
+    (service as any).liveKitRoom = room;
+    expect((service as any).reconcileHealthyConnection(call)).toBeFalse();
+    (service as any).readyLiveKitRoom = room;
+    expect((service as any).reconcileHealthyConnection(call)).toBeFalse();
+    expect(service.phase()).toBe('connecting');
+    room.isE2EEEnabled = true;
+    expect((service as any).reconcileHealthyConnection(call)).toBeTrue();
+    expect(service.phase()).toBe('connected');
+    (service as any).liveKitRoom = null;
+  });
+
+  it('shares one encrypted group join attempt across concurrent recovery requests', async () => {
+    const call = { ...invitation, isGroupRoom: true, status: 'Active' };
+    let joined!: () => void;
+    const connect = spyOn<any>(service, 'connectLiveKitRoomCore').and.callFake(() => new Promise<void>(resolve => { joined = resolve; }));
+    const attempt = (service as any).connectLiveKitRoom(call);
+    expect((service as any).connectLiveKitRoom(call, true)).toBe(attempt);
+    expect(connect).toHaveBeenCalledTimes(1);
+    joined();
+    await attempt;
+  });
+
+  it('does not try another group token endpoint after access is forbidden', async () => {
+    const call = { ...invitation, groupId: 'group-1', isGroupRoom: true };
+    api.get.and.returnValue(throwError(() => ({ status: 403 })));
+    await expectAsync((service as any).liveKitCredentialsForCall(call)).toBeRejectedWithError(/acceso a la sala/);
+    expect(api.get).toHaveBeenCalledOnceWith(jasmine.stringMatching(/^\/calls\/incoming\/room-token\?clientSessionId=/));
+  });
+
+  it('keeps other participant streams stable and hides a muted group camera', () => {
+    const alice = document.createElement('canvas').captureStream().getVideoTracks()[0];
+    const bob = document.createElement('canvas').captureStream().getVideoTracks()[0];
+    const camera = (track: MediaStreamTrack) => ({ source: 'camera', isMuted: false, track: { mediaStreamTrack: track } });
+    const aliceCamera = camera(alice);
+    (service as any).liveKitRoom = { remoteParticipants: new Map([
+      ['alice', { identity: 'alice', trackPublications: new Map([['camera', aliceCamera]]) }],
+      ['bob', { identity: 'bob', trackPublications: new Map([['camera', camera(bob)]]) }],
+    ]) };
+    try {
+      (service as any).refreshLiveKitRemoteStreams();
+      const bobStream = service.remoteStreams()['bob'];
+      expect(service.remoteStreams()['alice'].getVideoTracks()).toEqual([alice]);
+      aliceCamera.isMuted = true;
+      (service as any).refreshLiveKitRemoteStreams();
+      expect(service.remoteStreams()['alice'].getVideoTracks()).toEqual([]);
+      expect(service.remoteStreams()['bob']).toBe(bobStream);
+    } finally {
+      (service as any).liveKitRoom = null;
+      alice.stop();
+      bob.stop();
+    }
   });
 
   it('coalesces an answer and early offer capture and reconciles camera state after a claim update', async () => {

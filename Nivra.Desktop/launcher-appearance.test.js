@@ -71,7 +71,9 @@ test('startup preserves the user choice and reapplies it after an installer rese
   assert.equal(f.writes.length, 2);
   for (const [file, operation, details] of f.writes) {
     assert.ok(f.shortcutPaths.includes(file)); assert.equal(operation, 'update');
-    assert.deepEqual(Object.keys(details).sort(), ['icon', 'iconIndex']);
+    assert.deepEqual(Object.keys(details).sort(), ['appUserModelId', 'icon', 'iconIndex', 'toastActivatorClsid']);
+    assert.equal(details.appUserModelId, 'Nivra.PrivateMessenger');
+    assert.match(details.toastActivatorClsid, /^\{[\dA-F]{8}(?:-[\dA-F]{4}){3}-[\dA-F]{12}\}$/i);
     assert.equal(details.icon, upgraded.getIconPath()); assert.equal(details.iconIndex, 0);
   }
 });

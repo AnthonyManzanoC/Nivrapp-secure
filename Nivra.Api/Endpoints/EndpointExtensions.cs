@@ -1348,7 +1348,10 @@ public static partial class EndpointExtensions
             var now = timeProvider.GetUtcNow();
             var limit = Math.Clamp(take ?? 30, 1, 100);
             var query = db.Messages.AsNoTracking().AsSplitQuery()
+                .Include(message => message.Recipients.Where(recipient => recipient.UserId == current.UserId))
                 .Where(message => message.ConversationId == conversationId)
+                .Where(message => db.Conversations.Any(conversation => conversation.Id == message.ConversationId &&
+                    conversation.Participants.Any(participant => participant.UserId == current.UserId && participant.RemovedAt == null)))
                 .Where(message => message.ExpiresAt == null || message.ExpiresAt > now)
                 .Where(message => message.Recipients.Any(recipient => recipient.UserId == current.UserId))
                 .Where(message => !message.Receipts.Any(receipt =>
@@ -1357,7 +1360,8 @@ public static partial class EndpointExtensions
 
             var messages = await MessageHistoryPage(query, before, beforeId, limit).ToListAsync(cancellationToken);
             messages.Reverse();
-            return Results.Ok(messages.Select(message => ToMessageResponseForUser(message, current.UserId, current.DeviceId)).ToList());
+            return Results.Ok(messages.Where(message => message.Recipients.Count > 0)
+                .Select(message => ToMessageResponseForUser(message, current.UserId, current.DeviceId)).ToList());
         });
 
         conversations.MapPatch("/{conversationId}", async Task<IResult> (string conversationId, PatchConversationRequest request, HttpContext http, INivraStore store, NivraDbContext db, TimeProvider timeProvider, IHubContext<NivraHub> hub, CancellationToken cancellationToken) => await CallCoordination.RunAsync<IResult>(db, async () =>
@@ -2087,7 +2091,7 @@ public static partial class EndpointExtensions
             return Results.NoContent();
         });
 
-        messages.MapGet("/pending", async Task<IResult> (HttpContext http, INivraStore store, TimeProvider timeProvider, CancellationToken cancellationToken) =>
+        messages.MapGet("/pending", async Task<IResult> (int? take, HttpContext http, INivraStore store, TimeProvider timeProvider, CancellationToken cancellationToken) =>
         {
             var current = http.GetCurrentUser();
             if (current is null)
@@ -2095,7 +2099,8 @@ public static partial class EndpointExtensions
                 return Results.Unauthorized();
             }
 
-            var pending = (await store.PendingMessagesForDeviceAsync(current.UserId, current.DeviceId, timeProvider.GetUtcNow(), cancellationToken))
+            var pending = (await store.PendingMessagesForDeviceAsync(current.UserId, current.DeviceId, timeProvider.GetUtcNow(), take ?? 100, cancellationToken))
+                .Where(message => message.Recipients.Count > 0)
                 .Select(message => ToMessageResponseForDevice(message, current.UserId, current.DeviceId))
                 .ToList();
             return Results.Ok(pending);
@@ -2117,6 +2122,7 @@ public static partial class EndpointExtensions
             // Avoid multiplying ciphertext rows when messages have multiple
             // recipients and receipts; retain the existing sync cursor semantics.
             var query = db.Messages.AsNoTracking().AsSplitQuery()
+                .Include(message => message.Recipients.Where(recipient => recipient.UserId == current.UserId))
                 .Where(message => activeConversations.Contains(message.ConversationId))
                 .Where(message => message.Recipients.Any(recipient => recipient.UserId == current.UserId))
                 .Where(message => message.ExpiresAt == null || message.ExpiresAt > now)
@@ -2131,10 +2137,11 @@ public static partial class EndpointExtensions
             page = page.Take(limit).ToList();
 
             var pending = page
+                .Where(message => message.Recipients.Count > 0)
                 .Select(message => ToMessageResponseForUser(message, current.UserId, current.DeviceId))
                 .ToList();
-            // An empty read cannot advance past a message whose transaction is
-            // still committing. Only envelopes actually returned move a cursor.
+            // Advance to the last row scanned, allowing another page to proceed
+            // even if membership changed during the split reads for this batch.
             var syncedAt = page.Count > 0 ? page[^1].ServerReceivedAt : since ?? now;
             var cursorId = page.Count > 0 ? page[^1].Id : sinceId;
             return Results.Ok(new MessageSyncResponse(pending, syncedAt, composite ? cursorId : null, composite ? hasMore : null));
@@ -2925,7 +2932,8 @@ public static partial class EndpointExtensions
             return Results.Created($"/files/{file.Id}", ToFileResponse(file));
         });
 
-        group.MapPut("/{fileId}/blob", UploadEncryptedFileAsync);
+        group.MapPut("/{fileId}/blob", UploadEncryptedFileAsync)
+            .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(MaxEncryptedUploadBytes));
 
         group.MapGet("/{fileId}", async Task<IResult> (string fileId, HttpContext http, INivraStore store, NivraDbContext db, TimeProvider timeProvider, CancellationToken cancellationToken) =>
         {
@@ -3599,18 +3607,17 @@ public static partial class EndpointExtensions
     {
         var group = app.MapGroup("/calls");
 
-        group.MapGet("/ice-config", (HttpContext http, Microsoft.Extensions.Options.IOptions<WebRtcOptions> options) =>
+        group.MapGet("/ice-config", (HttpContext http, Microsoft.Extensions.Options.IOptions<WebRtcOptions> options, TimeProvider clock) =>
         {
-            if (http.GetCurrentUser() is null)
-            {
-                return Results.Unauthorized();
-            }
+            if (http.GetCurrentUser() is not { } current) return Results.Unauthorized();
 
-            if (options.Value.RelayOnly && !options.Value.HasConfiguredRelay) {
+            var config = options.Value.IceConfigurationFor(current.DeviceId, clock.GetUtcNow());
+            if (config.RelayOnly && config.IceServers.Count == 0)
+            {
                 http.Response.Headers.RetryAfter = "30";
                 return Results.Json(new { code = "call_relay_unavailable", message = "La conexión privada de llamadas todavía no está disponible. Intenta de nuevo en un momento." }, statusCode: 503);
             }
-            return Results.Ok(new WebRtcIceConfigResponse(options.Value.PublicIceServers(), options.Value.RelayOnly));
+            return Results.Ok(config);
         });
 
         static async Task<IResult> RoomToken(string groupId, HttpContext http, INivraStore store, NivraDbContext db, LiveKitTokenService liveKit, CancellationToken cancellationToken)

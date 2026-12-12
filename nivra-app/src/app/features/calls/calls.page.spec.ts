@@ -52,6 +52,15 @@ describe('call video presentation', () => {
 
   afterEach(() => page.ionViewWillLeave());
 
+  it('hides and reopens the game panel without leaving the match', () => {
+    calls.games.leaveGame = jasmine.createSpy('leaveGame');
+    page.toggleGames();
+    expect(calls.games.panelOpen()).toBeTrue();
+    page.toggleGames();
+    expect(calls.games.panelOpen()).toBeFalse();
+    expect(calls.games.leaveGame).not.toHaveBeenCalled();
+  });
+
   it('does not start a pending contact call after switching accounts', async () => {
     calls.activeCall.set(null); TestBed.flushEffects();
     let finish!: (value: any) => void;

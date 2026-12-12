@@ -73,7 +73,7 @@ public static partial class EndpointExtensions
                 }
                 await tx.CommitAsync(ct);return Results.Ok(new{accepted});
             });
-        });
+        }).WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(16L * 1024 * 1024));
         routes.MapGet("/",async Task<IResult>(string? after,HttpContext http,NivraDbContext db,TimeProvider clock,CancellationToken ct)=>{
             var current=http.GetCurrentUser();if(current is null)return Results.Unauthorized();
             http.Response.Headers.CacheControl="no-store";

@@ -1,6 +1,6 @@
 /** Pure host reducer. The transport must authenticate senders as current call participants. */
-export const CALL_GAME_KINDS = ['tic-tac-toe', 'connect-four', 'trivia', 'gomoku', 'take-away', 'reversi', 'hex', 'dots-boxes'] as const;
-export type CallGameKind = typeof CALL_GAME_KINDS[number];
+import { CALL_GAME_KINDS, isExtendedCallGame, type CallGameKind } from './call-game-kinds';
+export { CALL_GAME_KINDS, type CallGameKind } from './call-game-kinds';
 export interface CallGameQuestion { prompt: string; options: string[]; }
 export interface CallGameState {
   id: string;
@@ -23,7 +23,7 @@ interface ActionVersion { gameId: string; expectedRevision: number; }
 export type CallGameAction = ActionVersion & (
   { type: 'join' | 'start' | 'rematch' | 'leave' } |
   { type: 'move'; index: number } |
-  { type: 'answer'; optionIndex: number }
+  { type: 'answer'; optionIndex: number; round?: number; questionIndex?: number }
 );
 export interface CallGameResult { accepted: boolean; state: CallGameState; error?: string; }
 export const TRIVIA_QUESTION_COUNT = 5;
@@ -41,7 +41,10 @@ export function createCallGame(kind: CallGameKind, id: string, hostUserId: strin
 export function applyCallGameAction(state: CallGameState, senderUserId: string, action: CallGameAction): CallGameResult {
   const reject = (error: string): CallGameResult => ({ accepted: false, state, error });
   if (!senderUserId || !action || action.gameId !== state.id) { return reject('La partida no está disponible.'); }
-  if (!Number.isSafeInteger(action.expectedRevision) || action.expectedRevision !== state.revision) {
+  const sameQuestion = action.type === 'answer' && state.kind === 'trivia' && state.status === 'playing'
+    && action.round === state.round && action.questionIndex === state.questionIndex;
+  if (!Number.isSafeInteger(action.expectedRevision) || action.expectedRevision < 0 || action.expectedRevision > state.revision
+    || (action.expectedRevision !== state.revision && !sameQuestion)) {
     return reject('La partida cambió. Espera la actualización y vuelve a intentar.');
   }
   const next: CallGameState = {
@@ -105,6 +108,9 @@ export function applyCallGameAction(state: CallGameState, senderUserId: string, 
   if (!joined) { return reject('Estás viendo la partida como espectador.'); }
   if (action.type === 'answer') {
     if (state.kind !== 'trivia' || !state.question) { return reject('Esta partida no tiene preguntas.'); }
+    if ((action.round !== undefined || action.questionIndex !== undefined) && !sameQuestion) {
+      return reject('Ya pasamos a otra pregunta. Responde la que se muestra ahora.');
+    }
     if (!Number.isInteger(action.optionIndex) || action.optionIndex < 0 || action.optionIndex >= state.question.options.length) {
       return reject('Selecciona una respuesta válida.');
     }
@@ -117,6 +123,11 @@ export function applyCallGameAction(state: CallGameState, senderUserId: string, 
   if (action.type !== 'move') { return reject('Jugada no válida.'); }
   if (state.kind === 'trivia') { return reject('Elige una respuesta para continuar.'); }
   if (state.turnUserId !== senderUserId) { return reject('Es el turno de otra persona.'); }
+  if (isExtendedCallGame(state.kind)) {
+    if (!Number.isInteger(action.index) || state.board[action.index] !== null) return reject('Selecciona una casilla libre.');
+    applyExtendedMove(next, senderUserId, action.index);
+    return accept();
+  }
   if (state.kind === 'dots-boxes') {
     if (!Number.isInteger(action.index) || action.index < 0 || action.index >= 12 || state.board[action.index] !== null) return reject('Elige una línea libre.');
     next.board[action.index] = senderUserId;
@@ -208,7 +219,36 @@ function resetRound(state: CallGameState): void {
 }
 
 export function callGameBoardSize(kind: CallGameKind): number {
-  return ({'tic-tac-toe':9,'connect-four':42,gomoku:64,'take-away':21,trivia:0,reversi:36,hex:25,'dots-boxes':16})[kind];
+  return ({'tic-tac-toe':9,'connect-four':42,gomoku:64,'take-away':21,trivia:0,reversi:36,hex:25,'dots-boxes':16,'light-islands':16,'echo-crossing':16})[kind];
+}
+
+function applyExtendedMove(state: CallGameState, player: string, position: number): void {
+  const side = 4;
+  const row = Math.floor(position / side);
+  const column = position % side;
+  const rival = state.playerIds.find(id => id !== player)!;
+  const contacts: number[] = [];
+  for (const [rowStep, columnStep] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
+    const nextRow = row + rowStep;
+    const nextColumn = column + columnStep;
+    const neighbor = nextRow * side + nextColumn;
+    if (nextRow >= 0 && nextRow < side && nextColumn >= 0 && nextColumn < side && state.board[neighbor] === rival) {
+      contacts.push(neighbor);
+    }
+  }
+  state.board[position] = player;
+  if (state.kind === 'light-islands') {
+    if (contacts.length >= 2) contacts.forEach(index => { state.board[index] = player; });
+    for (const id of state.playerIds) state.scores[id] = state.board.filter(cell => cell === id).length;
+  } else {
+    state.scores[player] += contacts.length;
+  }
+  if (state.board.every(cell => cell !== null)) {
+    const difference = state.scores[player] - state.scores[rival];
+    finishGame(state, difference === 0 ? null : difference > 0 ? player : rival);
+  } else {
+    state.turnUserId = rival;
+  }
 }
 
 export function reversiFlips(board: Array<string | null>, position: number, player: string, rival: string): number[] {

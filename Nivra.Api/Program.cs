@@ -12,15 +12,17 @@ using Nivra.Api.Services;
 using StackExchange.Redis;
 
 var builder = WebApplication.CreateBuilder(args);
-const long maxEncryptedUploadBytes = 256L * 1024 * 1024 + 4096;
 
 builder.Logging.ClearProviders();
 builder.Logging.AddConsole();
 builder.Logging.AddDebug();
+// SignalR can carry session tokens and QR secrets in its request query.
+builder.Logging.AddFilter("Microsoft.AspNetCore.Hosting.Diagnostics", LogLevel.Warning);
 builder.WebHost.ConfigureKestrel(options =>
 {
     options.AddServerHeader = false;
-    options.Limits.MaxRequestBodySize = maxEncryptedUploadBytes;
+    // Binary uploads and account-history batches opt into their own size limits.
+    options.Limits.MaxRequestBodySize = 8L * 1024 * 1024;
 });
 
 builder.Services.ConfigureHttpJsonOptions(options =>
@@ -136,7 +138,7 @@ builder.Services.AddCors(options =>
             .AllowAnyHeader()
             .AllowAnyMethod()
             .AllowCredentials()
-            .WithExposedHeaders("WWW-Authenticate", "X-Nivra-Action")
+            .WithExposedHeaders("WWW-Authenticate", "X-Nivra-Action", "Retry-After")
             .SetPreflightMaxAge(TimeSpan.FromHours(1));
     });
 });
@@ -144,6 +146,16 @@ builder.Services.AddCors(options =>
 builder.Services.AddRateLimiter(options =>
 {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.OnRejected = async (context, cancellationToken) =>
+    {
+        if (context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter))
+            context.HttpContext.Response.Headers.RetryAfter = Math.Max(1, (int)Math.Ceiling(retryAfter.TotalSeconds))
+                .ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+        await context.HttpContext.Response.WriteAsJsonAsync(
+            new { code = "too_many_requests", message = "Espera antes de volver a intentarlo." },
+            cancellationToken);
+    };
     options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context =>
     {
         var current = context.GetCurrentUser();
@@ -231,16 +243,13 @@ app.UseExceptionHandler(exceptionApp =>
 app.UseCors("NivraClients");
 app.Use(async (context, next) =>
 {
-    // Bound message JSON before binding it; encrypted file uploads keep their own limit.
-    if (HttpMethods.IsPost(context.Request.Method) && context.Request.Path.StartsWithSegments("/conversations")
-        && (context.Request.Path.Value!.EndsWith("/messages", StringComparison.OrdinalIgnoreCase)
-            || context.Request.Path.Value.EndsWith("/messages/ratchet", StringComparison.OrdinalIgnoreCase)
-            || context.Request.Path.Value.EndsWith(GroupHistorySharing.RouteSuffix, StringComparison.OrdinalIgnoreCase)))
+    var limit = context.GetEndpoint()?.Metadata.GetMetadata<Microsoft.AspNetCore.Http.Metadata.IRequestSizeLimitMetadata>()?.MaxRequestBodySize
+        ?? context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>()?.MaxRequestBodySize;
+    if (context.Request.ContentLength > limit)
     {
-        const long messageLimit = 8L * 1024 * 1024;
-        if (context.Request.ContentLength > messageLimit) { context.Response.StatusCode = 413; await context.Response.WriteAsJsonAsync(new { code = "message_too_large" }); return; }
-        var feature = context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>();
-        if (feature is { IsReadOnly: false }) feature.MaxRequestBodySize = messageLimit;
+        context.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
+        await context.Response.WriteAsJsonAsync(new { code = "request_too_large" }, context.RequestAborted);
+        return;
     }
     await next();
 });
@@ -290,7 +299,7 @@ app.MapGet("/client/android-release", (HttpContext context) =>
     var release = AndroidReleaseService.Read(app.Environment.ContentRootPath);
     return release is null ? Results.StatusCode(503) : Results.Ok(release);
 });
-app.MapGet("/health/ready", async (NivraDbContext db, PushNotificationService push, EncryptedFileStorage storage, Microsoft.Extensions.Options.IOptions<WebRtcOptions> webRtc, HttpContext context, CancellationToken cancellationToken) =>
+app.MapGet("/health/ready", async (NivraDbContext db, PushNotificationService push, EncryptedFileStorage storage, Microsoft.Extensions.Options.IOptions<WebRtcOptions> webRtc, LiveKitTokenService liveKit, HttpContext context, CancellationToken cancellationToken) =>
 {
     context.Response.Headers.CacheControl = "no-store";
     var ready = await db.Database.CanConnectAsync(cancellationToken);
@@ -313,7 +322,8 @@ app.MapGet("/health/ready", async (NivraDbContext db, PushNotificationService pu
         durableSigningKeyReady = infrastructure.DurableSigningKey,
         pushProjectConfigured = infrastructure.PushProjectConfigured,
         push = new { fcm = fcmReady, webPush = webPushReady },
-        pushFcmReady = fcmReady, pushWebReady = webPushReady, webrtcRelayConfigured = webRtc.Value.HasConfiguredRelay },
+        pushFcmReady = fcmReady, pushWebReady = webPushReady, webrtcRelayConfigured = webRtc.Value.HasConfiguredRelay,
+        groupCallsConfigured = liveKit.IsConfigured },
         statusCode: ready ? StatusCodes.Status200OK : StatusCodes.Status503ServiceUnavailable);
 });
 app.MapHub<NivraHub>("/hubs/realtime");

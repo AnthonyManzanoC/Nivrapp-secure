@@ -42,6 +42,8 @@ export class TextOutboxService {
   private readonly running = new Map<string, string>();
   private readonly tasks = new Map<string, Promise<void>>();
   private readonly paused = new Map<string, number>();
+  private readonly acknowledged = new Set<string>();
+  private readonly confirming = new Map<string, Promise<void>>();
 
   constructor() {
     effect(() => {
@@ -52,6 +54,7 @@ export class TextOutboxService {
         if (scope === this.scope && generation === this.sessionGeneration) return;
         this.sessionGeneration = generation;
         this.scope = scope; const epoch = ++this.epoch;
+        this.acknowledged.clear();
         this.entries.set([]); this.storageError.set('');
         this.restoring = scope ? this.restore(scope, epoch) : Promise.resolve();
       });
@@ -159,8 +162,11 @@ export class TextOutboxService {
     }
   }
   async retry(id: string): Promise<void> {
+    const confirmed = this.entries().find(row => row.id === id && this.acknowledged.has(id));
+    if (confirmed) return this.acknowledge(confirmed, this.scope, this.epoch);
     await this.mutate(async () => {
       const entry = this.entries().find(row => row.id === id); if (!entry) return;
+      if (this.acknowledged.has(id)) return;
       const epoch = this.epoch;
       const next = { ...entry, blocked: false, retryAt: 0, lastFailure: undefined };
       await this.persist(this.scope, next);
@@ -182,14 +188,19 @@ export class TextOutboxService {
     this.wake();
   }
   reconcile(messages: ChatMessageVm[]): void {
-    const confirmed = new Set(messages.filter(row => row.mine && row.status !== 'sending').map(row => row.clientMessageId));
-    for (const entry of this.entries()) if (confirmed.has(entry.clientMessageId)) {
-      void this.removeConfirmed(entry, this.scope, this.epoch).catch(() => undefined);
+    const confirmed = new Set(messages.filter(row => row.mine && !row.decryptError && row.status !== 'sending' && row.clientMessageId)
+      .map(row => this.messageIdentity(row)));
+    for (const entry of this.entries()) if (confirmed.has(this.messageIdentity(entry))) {
+      void this.acknowledge(entry, this.scope, this.epoch);
     }
+  }
+  private messageIdentity(message: ChatMessageVm): string {
+    return JSON.stringify([message.conversationId, message.senderUserId, message.senderDeviceId, message.clientMessageId]);
   }
   failureMessage(entry: ChatMessageVm): string {
     const queued = this.entries().find(row => row.id === entry.id);
     if (!queued) return '';
+    if (this.acknowledged.has(queued.id)) return 'El servidor recibió este mensaje. Falta limpiar su copia en la cola de este equipo.';
     if(queued.abandoning)return 'Cancelando este mensaje en el almacenamiento cifrado. No se volverá a enviar desde esta cola.';
     if (queued.scheduledFor && !queued.scheduleStartedAt) return Date.parse(queued.scheduledFor) > Date.now()
       ? 'Programado en este dispositivo. Se enviará con esta cuenta abierta, desbloqueada y con conexión.'
@@ -211,17 +222,23 @@ export class TextOutboxService {
   wake(): void {
     if (!this.sender || !this.scope || this.sessionGeneration !== this.auth.sessionGeneration?.() || this.appLock.isContentLocked() || navigator.onLine === false || document.visibilityState === 'hidden') return;
     const heads = new Map<string, QueuedText>();
+    const now = Date.now();
     for (const entry of this.entries()) {
       // A future message must not hold up a text the user is sending now.
-      if (!entry.abandoning&&entry.scheduledFor && Date.parse(entry.scheduledFor) > Date.now()) continue;
+      if (this.acknowledged.has(entry.id) || this.confirming.has(entry.id)
+        || !entry.abandoning && entry.scheduledFor && Date.parse(entry.scheduledFor) > now) continue;
       if (!heads.has(entry.conversationId)) heads.set(entry.conversationId, entry);
     }
+    const concurrency = this.network.deliveryConcurrency();
+    const scopePrefix = `${this.scope}:`;
+    let active = [...this.running.keys()].filter(key => key.startsWith(scopePrefix)).length;
     for (const entry of heads.values()) {
-      if ([...this.running.keys()].filter(key => key.startsWith(`${this.scope}:`)).length >= this.network.deliveryConcurrency()) break;
-      const key = `${this.scope}:${entry.conversationId}`;
-      const retiring=entry.abandoning||!!entry.expiresAt&&Date.parse(entry.expiresAt)<=Date.now();
-      if (this.running.has(key) || this.paused.has(key) || entry.retryAt > Date.now() || !retiring&&(entry.blocked||!this.allowed(entry))) continue;
+      if (active >= concurrency) break;
+      const key = scopePrefix + entry.conversationId;
+      const retiring = entry.abandoning || !!entry.expiresAt && Date.parse(entry.expiresAt) <= now;
+      if (this.running.has(key) || this.paused.has(key) || entry.retryAt > now || !retiring && (entry.blocked || !this.allowed(entry))) continue;
       this.running.set(key, entry.id);
+      active++;
       const task = this.deliver(entry, this.scope, this.epoch).finally(() => { this.running.delete(key); this.tasks.delete(key); this.wake(); });
       this.tasks.set(key, task);
     }
@@ -232,30 +249,35 @@ export class TextOutboxService {
         await this.mutate(()=>this.retire(entry,scope,epoch)); return;
       }
       await this.sender!(structuredClone(entry));
-      await this.removeConfirmed(entry, scope, epoch);
     } catch (error) {
-      if (epoch !== this.epoch || !this.entries().some(row => row.id === entry.id)) return;
-      // The sender may have durably frozen a scheduled TTL before a failed HTTP attempt.
-      entry = this.entries().find(row => row.id === entry.id)!;
-      const status = Number((error as { status?: number })?.status);
-      const transient = status === 0 || [408, 425, 429, 500, 502, 503, 504].includes(status)
-        || (error as Error)?.name === 'TimeoutError' || (error as { retryable?: boolean })?.retryable === true;
-      const retryAfter = (error as { headers?: { get?(name: string): string | null } })?.headers?.get?.('Retry-After');
-      const hintedDelay = retryAfter ? (/^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now()) : 0;
-      const next = { ...entry, attempts: entry.attempts + 1, blocked: !transient,
-        failureSchema: 1,
-        lastFailure: this.failureKind(error, status),
-        lastStatus: Number.isFinite(status) ? status : 0,
-        retryAt: Date.now() + Math.max(Math.min(300000, Number.isFinite(hintedDelay) ? hintedDelay : 0),
-          this.network.retryDelayMs(entry.attempts, 2000, 60000)) };
-      try {
-        await this.persist(scope, next);
-        if (epoch === this.epoch) this.entries.update(rows => rows.map(row => row.id === entry.id ? next : row));
-      } catch {
-        if (epoch === this.epoch) {
-          this.storageError.set('No se pudo guardar el estado de la cola. Los mensajes originales se conservaron.');
-          this.entries.update(rows => rows.map(row => row.id === entry.id ? { ...row, blocked: true } : row));
-        }
+      await this.mutate(() => this.recordFailure(entry.id, scope, epoch, error));
+      return;
+    }
+    await this.acknowledge(entry, scope, epoch);
+  }
+  private async recordFailure(id: string, scope: string, epoch: number, error: unknown): Promise<void> {
+    if (epoch !== this.epoch || this.acknowledged.has(id)) return;
+    // The sender may have durably frozen a scheduled TTL before a failed HTTP attempt.
+    const entry = this.entries().find(row => row.id === id);
+    if (!entry) return;
+    const status = Number((error as { status?: number })?.status);
+    const transient = status === 0 || [408, 425, 429, 500, 502, 503, 504].includes(status)
+      || (error as Error)?.name === 'TimeoutError' || (error as { retryable?: boolean })?.retryable === true;
+    const retryAfter = (error as { headers?: { get?(name: string): string | null } })?.headers?.get?.('Retry-After');
+    const hintedDelay = retryAfter ? (/^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now()) : 0;
+    const next = { ...entry, attempts: entry.attempts + 1, blocked: !transient,
+      failureSchema: 1,
+      lastFailure: this.failureKind(error, status),
+      lastStatus: Number.isFinite(status) ? status : 0,
+      retryAt: Date.now() + Math.max(Math.min(300000, Number.isFinite(hintedDelay) ? hintedDelay : 0),
+        this.network.retryDelayMs(entry.attempts, 2000, 60000)) };
+    try {
+      await this.persist(scope, next);
+      if (epoch === this.epoch && !this.acknowledged.has(id)) this.entries.update(rows => rows.map(row => row.id === entry.id ? next : row));
+    } catch {
+      if (epoch === this.epoch && !this.acknowledged.has(id)) {
+        this.storageError.set('No se pudo guardar el estado de la cola. Los mensajes originales se conservaron.');
+        this.entries.update(rows => rows.map(row => row.id === entry.id ? { ...row, blocked: true } : row));
       }
     }
   }
@@ -327,9 +349,39 @@ export class TextOutboxService {
     this.entries.update(rows => rows.map(row => !row.blocked && row.lastStatus === 0 ? { ...row, retryAt: 0 } : row));
     this.wake();
   }
+  private acknowledge(entry: QueuedText, scope: string, epoch: number): Promise<void> {
+    if (epoch === this.epoch && !this.entries().some(row => row.id === entry.id)) return Promise.resolve();
+    const active = this.confirming.get(entry.id);
+    if (active) return active;
+    if (scope === this.scope) this.acknowledged.add(entry.id);
+    const operation = this.mutate(async () => {
+      try {
+        // The server may accept an in-flight send while the owning view or session is closing.
+        await this.history.removeMessage(scope, entry.conversationId, entry.id);
+        if (scope === this.scope) {
+          await this.restoring;
+          if (scope === this.scope) this.forgetEntry(entry.id);
+        }
+      } catch {
+        if (scope === this.scope) {
+          this.acknowledged.add(entry.id);
+          this.entries.update(rows => rows.map(row => row.id === entry.id && !row.blocked ? { ...row, blocked: true } : row));
+        }
+      }
+    }).finally(() => {
+      this.confirming.delete(entry.id);
+      this.wake();
+    });
+    this.confirming.set(entry.id, operation);
+    return operation;
+  }
   private async removeConfirmed(entry: QueuedText, scope: string, epoch: number): Promise<void> {
     await this.history.removeMessage(scope, entry.conversationId, entry.id);
-    if (epoch === this.epoch) this.entries.update(rows => rows.filter(row => row.id !== entry.id));
+    if (epoch === this.epoch) this.forgetEntry(entry.id);
+  }
+  private forgetEntry(id: string): void {
+    this.acknowledged.delete(id);
+    this.entries.update(rows => rows.filter(row => row.id !== id));
   }
   private assertScope(scope:string,epoch:number):void{
     if(scope!==this.scope||epoch!==this.epoch||this.sessionGeneration!==this.auth.sessionGeneration?.()||this.appLock.isContentLocked())throw Error('La cuenta cambió durante la cancelación.');

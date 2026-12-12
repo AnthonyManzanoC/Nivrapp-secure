@@ -16,9 +16,11 @@ public static class CallPushOutbox
     /// <summary>Call creation and these rows are saved by the caller's existing database transaction.</summary>
     public static void Enqueue(NivraDbContext db, CallSession call)
     {
-        foreach (var userId in call.ParticipantUserIds.Where(userId => userId != call.InitiatorUserId).Distinct(StringComparer.Ordinal))
+        var queued = db.CallPushOutbox.Local.Where(row => row.CallId == call.Id)
+            .Select(row => row.RecipientUserId).ToHashSet(StringComparer.Ordinal);
+        foreach (var userId in call.ParticipantUserIds)
         {
-            if (db.CallPushOutbox.Local.Any(item => item.CallId == call.Id && item.RecipientUserId == userId)) continue;
+            if (userId == call.InitiatorUserId || !queued.Add(userId)) continue;
             db.CallPushOutbox.Add(new CallPushOutboxItem
             {
                 CallId = call.Id, RecipientUserId = userId, CreatedAt = call.StartedAt,

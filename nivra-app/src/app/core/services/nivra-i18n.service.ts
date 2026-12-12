@@ -6,6 +6,8 @@ const SUPPORTED_LANGUAGES = new Set(['es', 'en', 'zh-Hans', 'hi', 'ar', 'pt', 'r
 
 const TRANSLATIONS: TranslationDictionary = {
   es: {
+    'CHAT.LOAD_OLDER_MESSAGES': 'Cargar mensajes anteriores',
+    'CHAT.OLDER_MESSAGES_UNAVAILABLE': 'No pudimos cargar los mensajes anteriores.',
     'settings.chat.title': 'Ajustes de chats',
     'settings.chat.previewName': 'Anthony Manzano',
     'settings.chat.previewIncoming': 'Asi se veran tus mensajes con el ajuste actual.',
@@ -58,6 +60,8 @@ const TRANSLATIONS: TranslationDictionary = {
     'settings.notice.languageApplied': 'Idioma aplicado en tiempo real.',
   },
   en: {
+    'CHAT.LOAD_OLDER_MESSAGES': 'Load earlier messages',
+    'CHAT.OLDER_MESSAGES_UNAVAILABLE': 'Earlier messages could not be loaded.',
     'settings.chat.title': 'Chat settings',
     'settings.chat.previewName': 'Anthony Manzano',
     'settings.chat.previewIncoming': 'This is how your messages will look with the current setting.',

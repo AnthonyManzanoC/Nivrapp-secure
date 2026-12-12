@@ -2,7 +2,8 @@ import { Injectable, OnDestroy, signal } from '@angular/core';
 import type { Room, RemoteParticipant } from 'livekit-client';
 // SDK event names are stable wire values; keep this transport independent of media SDK loading.
 const RoomEvent = { DataReceived: 'dataReceived', ParticipantConnected: 'participantConnected',
-  ParticipantDisconnected: 'participantDisconnected', Connected: 'connected' } as const;
+  ParticipantDisconnected: 'participantDisconnected', Connected: 'connected', Reconnecting: 'reconnecting',
+  Reconnected: 'reconnected', Disconnected: 'disconnected' } as const;
 import { Subject } from 'rxjs';
 
 export interface CallGamePacket { senderUserId: string; body: Record<string, unknown>; }
@@ -25,14 +26,14 @@ export class CallGameTransportService implements OnDestroy {
   private allowedUsers = new Set<string>();
   private readonly encoder = new TextEncoder();
   private readonly decoder = new TextDecoder('utf-8', { fatal: true });
-  private groupQueue: Promise<void> = Promise.resolve();
-  private queuedGroupPackets = 0;
+  private groupQueue = { tail: Promise.resolve(), pending: 0 };
 
   configure(callId: string, participants: string[]): void {
     if (this.callId && this.callId !== callId) { this.reset(); }
     this.callId = callId;
     this.allowedUsers = new Set(participants);
-    this.connectedPeers.update(peers => peers.filter(id => this.allowedUsers.has(id)));
+    if (this.room) this.updateRoomPeers();
+    else this.updateDirectPeers();
   }
 
   attachDirect(userId: string, connection: RTCPeerConnection, createChannel: boolean): void {
@@ -51,8 +52,10 @@ export class CallGameTransportService implements OnDestroy {
 
   attachRoom(room: Room): void {
     this.roomCleanup?.();
+    if (this.room !== room) this.groupQueue = { tail: Promise.resolve(), pending: 0 };
     this.room = room;
-    const update = () => this.connectedPeers.set([...room.remoteParticipants.keys()].filter((id) => this.allowedUsers.has(id)));
+    const update = () => this.updateRoomPeers();
+    const suspend = () => this.connectedPeers.set([]);
     const receive = (payload: Uint8Array, participant?: RemoteParticipant, _kind?: unknown, topic?: string) => {
       if (topic === TOPIC && participant?.identity) { this.receive(participant.identity, payload); }
     };
@@ -60,11 +63,17 @@ export class CallGameTransportService implements OnDestroy {
     room.on(RoomEvent.ParticipantConnected as import('livekit-client').RoomEvent.ParticipantConnected, update);
     room.on(RoomEvent.ParticipantDisconnected as import('livekit-client').RoomEvent.ParticipantDisconnected, update);
     room.on(RoomEvent.Connected as import('livekit-client').RoomEvent.Connected, update);
+    room.on(RoomEvent.Reconnected as import('livekit-client').RoomEvent.Reconnected, update);
+    room.on(RoomEvent.Reconnecting as import('livekit-client').RoomEvent.Reconnecting, suspend);
+    room.on(RoomEvent.Disconnected as import('livekit-client').RoomEvent.Disconnected, suspend);
     this.roomCleanup = () => {
       room.off(RoomEvent.DataReceived as import('livekit-client').RoomEvent.DataReceived, receive);
       room.off(RoomEvent.ParticipantConnected as import('livekit-client').RoomEvent.ParticipantConnected, update);
       room.off(RoomEvent.ParticipantDisconnected as import('livekit-client').RoomEvent.ParticipantDisconnected, update);
       room.off(RoomEvent.Connected as import('livekit-client').RoomEvent.Connected, update);
+      room.off(RoomEvent.Reconnected as import('livekit-client').RoomEvent.Reconnected, update);
+      room.off(RoomEvent.Reconnecting as import('livekit-client').RoomEvent.Reconnecting, suspend);
+      room.off(RoomEvent.Disconnected as import('livekit-client').RoomEvent.Disconnected, suspend);
     };
     update();
   }
@@ -72,19 +81,21 @@ export class CallGameTransportService implements OnDestroy {
   async send(body: Record<string, unknown>, recipients = this.connectedPeers()): Promise<void> {
     const bytes = this.encoder.encode(JSON.stringify({ v: 1, callId: this.callId, body }));
     if (!this.callId || bytes.byteLength > MAX_BYTES) { throw new Error('El mensaje del juego supera el límite permitido.'); }
-    const targets = [...new Set(recipients)].filter((id) => this.allowedUsers.has(id));
+    const targets = [...new Set(recipients)].filter((id) => this.allowedUsers.has(id) && this.connectedPeers().includes(id));
     if (!targets.length) { throw new Error('Espera a que otro participante se conecte al juego.'); }
     if (this.room) {
-      if (this.queuedGroupPackets >= 16) { throw new Error('El juego está esperando a la red. Intenta en un momento.'); }
+      const queue = this.groupQueue;
+      if (queue.pending >= 16) { throw new Error('El juego está esperando a la red. Intenta en un momento.'); }
       const room = this.room;
       const callId = this.callId;
-      this.queuedGroupPackets++;
-      const pending = this.groupQueue.catch(() => undefined).then(async () => {
+      queue.pending++;
+      const pending = queue.tail.catch(() => undefined).then(async () => {
         if (this.room !== room || this.callId !== callId) throw new Error('La partida ya se cerró.');
+        if (room.state !== 'connected') throw new Error('El canal del juego está reconectando. Vuelve a intentar.');
         await room.localParticipant.publishData(bytes, { reliable: true, topic: TOPIC, destinationIdentities: targets });
       });
-      this.groupQueue = pending;
-      try { await pending; } finally { this.queuedGroupPackets--; }
+      queue.tail = pending;
+      try { await pending; } finally { queue.pending--; }
       return;
     }
     const outputs = targets.map((id) => this.channels.get(id));
@@ -113,6 +124,7 @@ export class CallGameTransportService implements OnDestroy {
     this.roomCleanup?.();
     this.roomCleanup = null;
     this.room = null;
+    this.groupQueue = { tail: Promise.resolve(), pending: 0 };
     for (const id of [...this.peerCleanup.keys(), ...this.channels.keys()]) { this.detachPeer(id); }
     this.receivedAt.clear();
     this.allowedUsers.clear();
@@ -139,8 +151,13 @@ export class CallGameTransportService implements OnDestroy {
 
   private updateDirectPeers(): void {
     if (!this.room) {
-      this.connectedPeers.set([...this.channels].filter(([, channel]) => channel.readyState === 'open').map(([id]) => id));
+      this.connectedPeers.set([...this.channels].filter(([id, channel]) => this.allowedUsers.has(id) && channel.readyState === 'open').map(([id]) => id));
     }
+  }
+
+  private updateRoomPeers(): void {
+    this.connectedPeers.set(this.room?.state === 'connected'
+      ? [...this.room.remoteParticipants.keys()].filter(id => this.allowedUsers.has(id)) : []);
   }
 
   private receive(senderUserId: string, bytes: Uint8Array): void {

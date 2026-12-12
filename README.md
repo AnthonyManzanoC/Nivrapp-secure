@@ -1,6 +1,6 @@
 # Nivra Private Messenger
 
-Código actual **10.2.1**, Android **build 65**. Revisión del 24 de noviembre de 2026.
+Código actual **10.2.2**, Android **build 66**. Revisión del 6 de diciembre de 2026.
 
 Nivra es un mensajero con chats privados y grupales, contactos, comunidades, historias, listas de difusión, bóveda y llamadas. Comparte una interfaz Angular/Ionic entre Web, Android (Capacitor) y Windows (Electron); la API .NET usa PostgreSQL y SignalR.
 
@@ -16,7 +16,7 @@ La guía incluye dieciséis áreas funcionales con accesos directos, buscador y 
 
 ## Matriz del estado real
 
-La [nota de la versión 10.2.1](docs/release-10.2.1.md) recoge los cambios y el alcance de las pruebas.
+La [nota de la versión 10.2.2](docs/release-10.2.2.md) recoge los cambios y el alcance de las pruebas.
 
 | Área | Estado en código | Dependencias y límites |
 | --- | --- | --- |
@@ -46,7 +46,7 @@ La [nota de la versión 10.2.1](docs/release-10.2.1.md) recoge los cambios y el 
 ## Arquitectura y carga inicial
 
 - nivra-app: Angular/Ionic; rutas de pantallas con carga diferida.
-- Nivra.Api: API .NET 9, PostgreSQL/Entity Framework y SignalR.
+- Nivra.Api: API .NET 10 LTS, PostgreSQL/Entity Framework y SignalR.
 - android: integración Capacitor y funciones nativas.
 - Nivra.Desktop: Electron, almacenamiento protegido y actualización.
 - crypto: motor común Rust/WASM, pruebas y laboratorios históricos.
@@ -58,7 +58,7 @@ La medición de compilación local pasa de 3,23 MB iniciales a aproximadamente 2
 
 ## Ejecutar en desarrollo
 
-Requisitos: .NET 9, PostgreSQL, Node y npm compatibles con Angular 20; JDK 21 y Android SDK para Android. Usar secretos por variables de entorno o gestor del proveedor.
+Requisitos: .NET 10 LTS, PostgreSQL, Node y npm compatibles con Angular 20; JDK 21 y Android SDK para Android. Usar secretos por variables de entorno o gestor del proveedor.
 
 ~~~powershell
 npm ci
@@ -96,6 +96,8 @@ Android: tools/build-android-production.ps1 exige la llave existente y sus contr
 Configurar como mínimo: conexión PostgreSQL; Security__TokenSigningKey estable y secreto; almacenamiento cifrado local o S3; CORS; push FCM/WebPush según plataforma; URL/credenciales LiveKit para salas; TURN para redes restrictivas. No exponer claves de servicio en clientes ni repositorios.
 
 Las opciones de ratchet de producción son Ratchet__Enabled=true, Ratchet__RequireHybrid=true y laboratorios desactivados. /health informa vida; /health/ready permite comprobar preparación efectiva. Los valores del proveedor pueden sustituir los del repositorio.
+
+Las llamadas directas aceptan credenciales TURN temporales. En ambos nodos API, configura `WebRtc__Turn__Urls__0` para TURN/UDP, `WebRtc__Turn__Urls__1` para TURN/TLS y `WebRtc__Turn__SharedSecret` con el secreto de al menos 32 caracteres configurado en coturn (`use-auth-secret`). `WebRtc__RelayOnly=true` exige que las llamadas directas usen el relé. `/health/ready` informa por separado `webrtcRelayConfigured` y `groupCallsConfigured`. Comprueba el audio y video desde redes distintas después de desplegar. [coturn](https://github.com/coturn/coturn/blob/master/examples/etc/turnserver.conf) · [LiveKit](https://docs.livekit.io/transport/self-hosting/deployment/)
 
 Consultar [preparación de seguridad](nivra-app/docs/security-production-readiness.md), [identidad y recuperación](docs/account-identity-recovery-9.1.0.md) y [límites de remitente sellado](docs/sealed-sender-deployment-gates.md).
 

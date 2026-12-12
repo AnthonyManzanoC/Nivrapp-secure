@@ -318,6 +318,67 @@ describe('durable text outbox', () => {
     service.reconcile([{ ...first, id: 'server', status: 'enviado' }]); await settle();
     expect(service.entries().map(row => row.id)).toEqual([second.id]); expect(disk.size).toBe(1);
   });
+  it('keeps the queue entry when an acknowledgement belongs to another device or conversation', async () => {
+    const service = open();
+    online.and.returnValue(false);
+    service.configure(jasmine.createSpy(), () => true);
+    const entry = await service.enqueue({ id: 'chat' } as any, 'Conservar');
+    const confirmation = { ...entry, id: 'server', status: 'enviado' };
+    service.reconcile([
+      { ...confirmation, senderDeviceId: 'other-device' },
+      { ...confirmation, conversationId: 'other-chat' },
+      { ...confirmation, decryptError: true },
+    ]);
+    await settle();
+    expect(service.entries()).toEqual([entry]);
+    expect(disk.size).toBe(1);
+    service.reconcile([confirmation]);
+    await settle();
+    expect(disk.size).toBe(0);
+  });
+  it('does not resurrect a confirmed message when an HTTP failure write is already in progress', async () => {
+    const service = open();
+    const send = jasmine.createSpy().and.rejectWith({ status: 0 });
+    const history = TestBed.inject(LocalHistoryService);
+    const put = history.putMessages.bind(history);
+    let finishWrite!: () => void;
+    const pendingWrite = new Promise<void>(resolve => finishWrite = resolve);
+    let onWriteStarted!: () => void;
+    const writeStarted = new Promise<void>(resolve => onWriteStarted = resolve);
+    spyOn(history, 'putMessages').and.callFake(async (scope, rows, isCurrent) => {
+      if ((rows[0] as { attempts?: number }).attempts) {
+        onWriteStarted();
+        await pendingWrite;
+      }
+      await put(scope, rows, isCurrent);
+    });
+    service.configure(send, () => true);
+    const entry = await service.enqueue({ id: 'chat' } as any, 'Confirma en tiempo real');
+    await writeStarted;
+    service.reconcile([{ ...entry, id: 'server', status: 'enviado' }]);
+    await settle();
+    finishWrite();
+    await settle();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(service.entries()).toEqual([]);
+    expect(disk.size).toBe(0);
+  });
+  it('cleans up an accepted message after a disk error without sending it again', async () => {
+    const service = open(), send = jasmine.createSpy().and.resolveTo({});
+    const history = TestBed.inject(LocalHistoryService);
+    const remove = history.removeMessage.bind(history);
+    const cleanup = spyOn(history, 'removeMessage').and.rejectWith(Error('Local storage unavailable'));
+    service.configure(send, () => true);
+    const entry = await service.enqueue({ id: 'chat' } as any, 'Aceptado');
+    await settle();
+    expect(service.failureMessage(entry)).toContain('El servidor recibió este mensaje');
+    expect(disk.size).toBe(1);
+    cleanup.and.callFake(remove);
+    await service.retry(entry.id);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(service.entries()).toEqual([]);
+    expect(disk.size).toBe(0);
+  });
   it('durably retains cancellation if ratchet cleanup fails and never sends it after restarting',async()=>{
     let service=open();const send=jasmine.createSpy().and.resolveTo({}),abandon=jasmine.createSpy().and.rejectWith(Error('disk unavailable'));
     online.and.returnValue(false);service.configure(send,()=>true,undefined,abandon);await settle();

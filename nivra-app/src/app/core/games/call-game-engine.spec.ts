@@ -117,6 +117,20 @@ describe('authoritative call game rules', () => {
     expect(state.scores['guest']).toBe(0);
   });
 
+  it('accepts concurrent answers to the same question without accepting old rounds or questions', () => {
+    const initial = playing('trivia');
+    const choice = { ...action(initial, { type: 'answer', optionIndex: correctAnswer(initial) }),
+      round: initial.round, questionIndex: initial.questionIndex };
+    const first = applyCallGameAction(initial, 'host', choice);
+    const second = applyCallGameAction(first.state, 'guest', choice);
+    expect(first.accepted).toBeTrue();
+    expect(second.accepted).toBeTrue();
+    expect(second.state.scores).toEqual({ host: 10, guest: 10 });
+    expect(second.state.questionIndex).toBe(1);
+    expect(applyCallGameAction(second.state, 'host', { ...choice, expectedRevision: second.state.revision }).accepted).toBeFalse();
+    expect(applyCallGameAction({ ...initial, round: 2 }, 'host', choice).accepted).toBeFalse();
+  });
+
   it('handles a departing player without leaving trivia or a board waiting forever', () => {
     let state = playing('trivia', ['third']);
     const correct = correctAnswer(state);
@@ -143,6 +157,38 @@ describe('authoritative call game rules', () => {
 });
 
 describe('additional multiplayer boards', () => {
+  it('converts two bordering markers in Islas de luz and leaves diagonal or wrapped cells alone', () => {
+    const setup = moves(playing('light-islands'), [0, 1, 15, 4]);
+    const result = moves(setup, [5]);
+    expect(result.scores).toEqual({ host: 5, guest: 0 });
+    expect(result.board[1]).toBe('host');
+    expect(result.board[4]).toBe('host');
+    expect(setup.board[1]).toBe('guest');
+    const edge = moves(playing('light-islands'), [7, 0, 14, 4, 3]);
+    expect(edge.scores).toEqual({ host: 3, guest: 2 });
+  });
+
+  it('scores each adjacent rival in Cruce de ecos without diagonal or wraparound points', () => {
+    const result = moves(playing('echo-crossing'), [0, 1, 4, 5, 13, 15, 8, 9]);
+    expect(result.scores).toEqual({ host: 0, guest: 4 });
+    expect(moves(playing('echo-crossing'), [3, 4]).scores).toEqual({ host: 0, guest: 0 });
+  });
+
+  it('completes both new games, checks the actual score, and resets a rematch', () => {
+    for (const kind of ['light-islands', 'echo-crossing'] as const) {
+      const finished = moves(playing(kind), Array.from({ length: 16 }, (_, index) => index));
+      expect(finished.status).toBe('finished');
+      const { host, guest } = finished.scores;
+      expect(finished.winnerId).toBe(host === guest ? null : host > guest ? 'host' : 'guest');
+      expect(finished.draw).toBe(host === guest);
+      expect(applyCallGameAction(finished, 'host', action(finished, { type: 'move', index: 1 })).accepted).toBeFalse();
+      const rematch = accepted(finished, 'host', { type: 'rematch' });
+      expect(rematch.board).toEqual(Array(16).fill(null));
+      expect(rematch.scores).toEqual({ host: 0, guest: 0 });
+      expect(accepted(rematch, 'host', { type: 'start' }).turnUserId).toBe('guest');
+    }
+  });
+
   it('wins gomoku diagonally without wrapping rows', () => {
     const state = moves(playing('gomoku'), [0,1,9,2,18,3,27,4,36]);
     expect(state.winnerId).toBe('host'); expect(state.status).toBe('finished');

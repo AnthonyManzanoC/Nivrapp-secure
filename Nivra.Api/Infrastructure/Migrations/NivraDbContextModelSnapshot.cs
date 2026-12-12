@@ -1056,6 +1056,14 @@ namespace Nivra.Api.Infrastructure.Migrations
                     b.HasIndex("SenderUserId", "ClientMessageId")
                         .IsUnique();
 
+                    b.HasIndex(new[] { "ConversationId", "ServerReceivedAt", "Id" }, "IX_messages_history_cursor");
+
+                    NpgsqlIndexBuilderExtensions.UseCollation(b.HasIndex(new[] { "ConversationId", "ServerReceivedAt", "Id" }, "IX_messages_history_cursor"), new[] { null, null, "C" });
+
+                    b.HasIndex(new[] { "ServerReceivedAt", "Id" }, "IX_messages_sync_cursor");
+
+                    NpgsqlIndexBuilderExtensions.UseCollation(b.HasIndex(new[] { "ServerReceivedAt", "Id" }, "IX_messages_sync_cursor"), new[] { null, "C" });
+
                     b.ToTable("messages", "public");
                 });
 

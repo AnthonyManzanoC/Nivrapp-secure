@@ -19,6 +19,8 @@ import androidx.core.app.NotificationManagerCompat;
 
 import com.google.firebase.messaging.RemoteMessage;
 
+import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 
 import io.capawesome.capacitorjs.plugins.firebase.messaging.MessagingService;
@@ -29,8 +31,8 @@ public class NivraMessagingService extends MessagingService {
 
     @Override
     public void onNewToken(@NonNull String token) {
-        super.onNewToken(token);
         NivraNativePushRegistration.tokenChanged(this, token);
+        super.onNewToken(token);
     }
 
     @Override
@@ -50,10 +52,6 @@ public class NivraMessagingService extends MessagingService {
 
     private void handleCurrentMessage(RemoteMessage remoteMessage, Map<String, String> data) {
 
-        String receivedType = normalizeType(data.get("type"));
-        if ((receivedType.equals("incoming-call") || receivedType.equals("incomingcall")) &&
-            NivraNotificationIntentPolicy.callerEcho(data.get("recipientUserId"), firstNonBlank(data.get("callerUserId"), data.get("initiatorUserId"), data.get("callerId"), ""))) return;
-
         if (isForceWipeEvent(data)) {
             try {
                 NivraNativePushRegistration.retireForWipe(this, data);
@@ -64,10 +62,20 @@ public class NivraMessagingService extends MessagingService {
             return;
         }
 
+        String type = normalizeType(data.get("type"));
+        boolean incoming = type.equals("incoming-call") || type.equals("incomingcall");
+        if (incoming) {
+            if (NivraNotificationIntentPolicy.callerEcho(data.get("recipientUserId"),
+                firstNonBlank(data.get("callerUserId"), data.get("initiatorUserId"), data.get("callerId"), ""))) return;
+            long deadline = NivraCallPushPolicy.currentRingDeadline(this, data, remoteMessage.getSentTime(), System.currentTimeMillis());
+            if (deadline == 0) return;
+            data = new HashMap<>(data);
+            data.put("expiresAt", Long.toString(deadline));
+        }
+
         super.onMessageReceived(remoteMessage);
 
         ensureNotificationChannels();
-        String type = normalizeType(data.get("type"));
         String callId = stringValue(data, "callId");
         if (type.equals("call-answered-elsewhere")) {
             String winner = stringValue(data, "answeredByDeviceId");
@@ -78,7 +86,7 @@ public class NivraMessagingService extends MessagingService {
             }
             return;
         }
-        if (type.equals("end-call") || type.equals("call-ended") || type.equals("call-rejected") || type.equals("missed-call")) {
+        if (NivraCallPushPolicy.endsCall(type)) {
             NivraCallPushPolicy.markEnded(this, data, callId);
             cancelNotification(data, notificationId(callId.isEmpty() ? stringValue(data, "tag") : callId));
             NivraNativePlugin.clearIncomingCallNotification(this, callId, stringValue(data, "recipientUserId"), stringValue(data, "recipientDeviceId"));
@@ -91,8 +99,7 @@ public class NivraMessagingService extends MessagingService {
         boolean active = NivraNativePushRegistration.isActive(this, data);
         if (active && isAppInForeground()) return;
 
-        if (type.equals("incoming-call") || type.equals("incomingcall")) {
-            if (!NivraCallPushPolicy.isCurrent(this, data, remoteMessage.getSentTime(), System.currentTimeMillis())) return;
+        if (incoming) {
             if (active) NivraNativePlugin.showIncomingCallNotification(this, data);
             else showNotification(remoteMessage, data, type);
             return;
@@ -268,7 +275,7 @@ public class NivraMessagingService extends MessagingService {
     }
 
     private String normalizeType(String type) {
-        return type == null ? "" : type.replace('_', '-').toLowerCase();
+        return type == null ? "" : type.replace('_', '-').toLowerCase(Locale.ROOT);
     }
 
     private boolean isForceWipeEvent(Map<String, String> data) {
@@ -284,7 +291,7 @@ public class NivraMessagingService extends MessagingService {
         if (value == null) {
             return false;
         }
-        String normalized = value.trim().replace('_', '-').toLowerCase();
+        String normalized = value.trim().replace('_', '-').toLowerCase(Locale.ROOT);
         return normalized.equals("force-wipe") ||
             normalized.equals("device-revoked") ||
             normalized.equals("device.revoked") ||

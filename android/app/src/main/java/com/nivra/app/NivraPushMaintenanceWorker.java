@@ -6,7 +6,6 @@ import androidx.work.Worker;
 import androidx.work.WorkerParameters;
 import com.google.android.gms.tasks.Tasks;
 import com.google.firebase.messaging.FirebaseMessaging;
-import org.json.JSONObject;
 import java.util.concurrent.TimeUnit;
 
 /** Reconciles the FCM routing token using the existing authenticated device. */
@@ -17,8 +16,9 @@ public final class NivraPushMaintenanceWorker extends Worker {
 
     @NonNull @Override public Result doWork() {
         Context context = getApplicationContext();
-        if (NivraNativePushRegistration.readAll(context).isEmpty() || isStopped()) return Result.success();
         try {
+            if (isStopped() || NivraNativePushRegistration.readAll(context).isEmpty()) return Result.success();
+            long observation = NivraNativePushRegistration.beginTokenLookup();
             String token = Tasks.await(FirebaseMessaging.getInstance().getToken(), 20, TimeUnit.SECONDS);
             synchronized (NivraNativePushRegistration.class) {
                 // Never revive an account that logged out or changed while
@@ -26,7 +26,7 @@ public final class NivraPushMaintenanceWorker extends Worker {
                 if (isStopped() || NivraNativePushRegistration.readAll(context).isEmpty()) {
                     return Result.success();
                 }
-                NivraNativePushRegistration.tokenChanged(context, token);
+                NivraNativePushRegistration.reconcileObservedToken(context, token, observation);
             }
             return Result.success();
         } catch (InterruptedException interrupted) {

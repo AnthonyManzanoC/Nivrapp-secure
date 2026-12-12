@@ -3,19 +3,24 @@ import { CallGamePanelComponent } from './call-game-panel.component';
 import { applyCallGameAction, createCallGame } from '../core/games/call-game-engine';
 
 describe('CallGamePanelComponent', () => {
-  it('offers eight real games and emits a selected game only after connection', async () => {
+  it('offers ten games and enables the extended boards only with compatible peers', async () => {
     await TestBed.configureTestingModule({ imports: [CallGamePanelComponent] }).compileComponents();
     const fixture = TestBed.createComponent(CallGamePanelComponent);
     const component = fixture.componentInstance;
     const created = spyOn(component.create, 'emit');
     fixture.detectChanges();
     const choices = fixture.nativeElement.querySelectorAll('.game-choice') as NodeListOf<HTMLButtonElement>;
-    expect(choices.length).toBe(8);
+    expect(choices.length).toBe(10);
     expect(choices[0].disabled).toBeTrue();
     component.transportReady = true;
     fixture.detectChanges();
     choices[1].click();
     expect(created).toHaveBeenCalledOnceWith('connect-four');
+    expect(choices[8].disabled).toBeTrue();
+    component.extendedBoardsReady = true;
+    fixture.detectChanges();
+    choices[9].click();
+    expect(created).toHaveBeenCalledWith('echo-crossing');
   });
 
   it('sends versioned moves only for the current player', () => {

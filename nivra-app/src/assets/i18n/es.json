@@ -1461,6 +1461,8 @@
   "NOTIFY.CHATS_SETTINGS_ERROR": "No pudimos abrir los avisos. Puedes revisarlos desde Cuenta → Notificaciones.",
   "NOTIFY.INTRO": "Revisa estos pasos si no recibes mensajes o llamadas. Comprobar no solicita permisos; actívalos cuando tú decidas.",
   "NOTIFY.PERMISSION": "1. Permiso del dispositivo",
+  "NOTIFY.MESSAGES_BLOCKED": "Android tiene desactivados los avisos de mensajes.",
+  "NOTIFY.CALLS_BLOCKED": "Android tiene desactivados los avisos de llamadas entrantes.",
   "NOTIFY.CONNECTION": "2. Conexión con Nivra",
   "NOTIFY.SERVICE": "3. Servicio de avisos",
   "NOTIFY.REGISTRATION": "4. Registro de este dispositivo",

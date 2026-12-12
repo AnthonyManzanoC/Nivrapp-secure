@@ -1,0 +1,99 @@
+package com.nivra.app;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.os.SystemClock;
+import androidx.test.ext.junit.runners.AndroidJUnit4;
+import androidx.test.platform.app.InstrumentationRegistry;
+import androidx.work.BackoffPolicy;
+import androidx.work.ListenableWorker;
+import androidx.work.OneTimeWorkRequest;
+import androidx.work.WorkInfo;
+import androidx.work.WorkManager;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import static org.junit.Assert.*;
+
+@RunWith(AndroidJUnit4.class)
+public class NativePushRecoveryInstrumentedTest {
+    private Context context;
+    private SharedPreferences preferences;
+    private String previousCiphertext, previousIv;
+    private final List<UUID> workIds = new ArrayList<>();
+
+    @Before public void openLabRegistry() {
+        context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        assertEquals("com.nivra.app.experiencelab", context.getPackageName());
+        preferences = context.getSharedPreferences("nivra_native_push", Context.MODE_PRIVATE);
+        previousCiphertext = preferences.getString("ciphertext", null);
+        previousIv = preferences.getString("iv", null);
+    }
+
+    @After public void restoreLabRegistry() throws Exception {
+        if (preferences == null) return;
+        for (UUID id : workIds) WorkManager.getInstance(context).cancelWorkById(id).getResult().get(10, TimeUnit.SECONDS);
+        assertTrue(preferences.edit().putString("ciphertext", previousCiphertext).putString("iv", previousIv).commit());
+    }
+
+    @Test public void bothWorkersBackOffUntilTheEncryptedStoreIsReadable() throws Exception {
+        // An incomplete encrypted record exercises the same storage-unavailable path
+        // as a transient Android Keystore exception, without exporting any keys.
+        assertTrue(preferences.edit().putString("ciphertext", "temporarily-unreadable").remove("iv").commit());
+        UUID maintenance = enqueue(NivraPushMaintenanceWorker.class);
+        UUID renewal = enqueue(NivraPushRegistrationWorker.class);
+        await(maintenance, WorkInfo.State.ENQUEUED, 1);
+        await(renewal, WorkInfo.State.ENQUEUED, 1);
+        assertEquals("temporarily-unreadable", preferences.getString("ciphertext", null));
+        assertTrue(preferences.edit().remove("ciphertext").remove("iv").commit());
+        // Both jobs recover using their own backoff. A signed-out device never contacts FCM.
+        await(maintenance, WorkInfo.State.SUCCEEDED, 0);
+        await(renewal, WorkInfo.State.SUCCEEDED, 0);
+        assertTrue(NivraNativePushRegistration.readAll(context).isEmpty());
+    }
+
+    @Test public void unchangedHealthyTokenDoesNotRewriteEncryptedPreferences() throws Exception {
+        String token = "synthetic-confirmed-routing-token";
+        JSONObject account = new JSONObject().put("userId", "test-user").put("deviceId", "test-device")
+            .put("registeredToken", token).put("registeredAt", System.currentTimeMillis()).put("fcmReady", true);
+        JSONObject root = new JSONObject().put("version", 2).put("routingToken", token)
+            .put("accounts", new JSONArray().put(account)).put("pendingWipes", new JSONArray());
+        Method write = NivraNativePushRegistration.class.getDeclaredMethod("write", Context.class, JSONObject.class);
+        write.setAccessible(true);
+        write.invoke(null, context, root);
+        String ciphertext = preferences.getString("ciphertext", null);
+        assertNotNull(ciphertext);
+        NivraNativePushRegistration.reconcileToken(context, token);
+        assertEquals(ciphertext, preferences.getString("ciphertext", null));
+        assertEquals("test-user", NivraNativePushRegistration.readAll(context).get(0).getString("userId"));
+    }
+
+    private UUID enqueue(Class<? extends ListenableWorker> type) throws Exception {
+        OneTimeWorkRequest request = new OneTimeWorkRequest.Builder(type)
+            .setBackoffCriteria(BackoffPolicy.LINEAR, 10, TimeUnit.SECONDS).build();
+        workIds.add(request.getId());
+        WorkManager.getInstance(context).enqueue(request).getResult().get(10, TimeUnit.SECONDS);
+        return request.getId();
+    }
+
+    private void await(UUID id, WorkInfo.State state, int minimumAttempts) throws Exception {
+        WorkManager manager = WorkManager.getInstance(context);
+        long deadline = SystemClock.elapsedRealtime() + 45_000;
+        WorkInfo info;
+        do {
+            info = manager.getWorkInfoById(id).get(5, TimeUnit.SECONDS);
+            if (info != null && info.getState() == state && info.getRunAttemptCount() >= minimumAttempts) return;
+            if (info != null && info.getState().isFinished()) break;
+            SystemClock.sleep(100);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        fail("Expected " + state + " after at least " + minimumAttempts + " attempts, observed " + info);
+    }
+}
