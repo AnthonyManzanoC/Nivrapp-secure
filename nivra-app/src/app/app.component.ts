@@ -19,6 +19,7 @@ import { AppSettingsService } from './core/services/app-settings.service';
 import { CallsService } from './core/services/calls.service';
 import { ChatService } from './core/services/chat.service';
 import { LocalHistoryService } from './core/services/local-history.service';
+import { ContactBlockService } from './core/services/contact-block.service';
 import { ContactSyncService } from './core/services/contact-sync.service';
 import { DeviceWipeService } from './core/services/device-wipe.service';
 import { PushService } from './core/services/push.service';
@@ -72,6 +73,7 @@ export class AppComponent {
   private readonly appSettings = inject(AppSettingsService);
   private readonly chat = inject(ChatService);
   private readonly localHistory = inject(LocalHistoryService);
+  private readonly contactBlocks = inject(ContactBlockService);
   private readonly contactSync = inject(ContactSyncService);
   private readonly deviceWipe = inject(DeviceWipeService);
   private readonly push = inject(PushService);
@@ -445,6 +447,8 @@ export class AppComponent {
       return;
     }
     void this.localHistory.retryNativeStorage().catch(() => undefined);
+    void this.contactBlocks.refresh(true).catch(() => undefined);
+    void this.account.refreshPrivacy().catch(() => undefined);
     if (Capacitor.isNativePlatform()) void this.push.resumeNativeRegistration().catch(() => undefined);
     void this.realtime.connect().catch(() => undefined);
     await this.chat.resumeSoftSync().catch(() => undefined);

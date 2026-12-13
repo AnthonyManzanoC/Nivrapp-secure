@@ -143,7 +143,9 @@
       @for (message of messages(); track message.id; let messageIndex = $index) {
         @if (!message.decryptError || !threadLoading()) {
         @if (showMessageDay(messageIndex)) {
-          <div class="message-day" role="separator"><span>{{ message.at | localizedDate:'mediumDate' }}</span></div>
+          <div class="message-day" role="separator" [attr.aria-label]="message.at | localizedDate:'mediumDate'">
+            <time [attr.datetime]="message.at" [title]="message.at | localizedDate:'mediumDate'">{{ message.at | localizedDate:'chatDay' }}</time>
+          </div>
         }
         @if (shouldShowUnreadDivider(message.id)) {
           <div class="system-message unread-divider" role="separator">
@@ -321,40 +323,33 @@
                   }
                 </div>
               } @else if (chat.isImage(file) || chat.isVideo(file)) {
-                <article class="media-message-card" [class.video]="chat.isVideo(file)" [class.sticker]="file.sticker === true && chat.isImage(file)">
-                  <button type="button" class="media-message-preview" (click)="openMediaItem(message)" [attr.aria-label]="('COMMON.OPEN' | translate:'Abrir') + ' ' + chat.fileName(file)">
-                    @if (chat.mediaPreview(file.fileId || file.downloadFile || file.previewFile); as media) {
-                      @if (chat.isImage(file)) {
-                        <img [src]="media.url" [alt]="chat.fileName(file)">
+                @let video = chat.isVideo(file);
+                @let sticker = file.sticker === true && !video;
+                <article class="media-message-card" [class.video]="video" [class.sticker]="sticker">
+                  <div class="media-message-frame">
+                    <button type="button" class="media-message-preview" [disabled]="downloadingId === message.id"
+                      (click)="openMediaItem(message)" [attr.aria-label]="('COMMON.OPEN' | translate:'Abrir') + ' ' + chat.fileName(file)">
+                      @if (chat.mediaPreview(file.fileId || file.downloadFile || file.previewFile); as media) {
+                        @if (video) {
+                          <video [src]="media.url" muted playsinline preload="metadata" aria-hidden="true"></video>
+                          <span class="media-play"><ion-icon name="play-circle-outline" aria-hidden="true"></ion-icon></span>
+                        } @else {
+                          <img [src]="media.url" [alt]="chat.fileName(file)" loading="lazy" decoding="async">
+                        }
                       } @else {
-                        <video [src]="media.url" muted playsinline preload="metadata"></video>
-                        <span class="media-play">
-                          <ion-icon name="play-circle-outline"></ion-icon>
+                        <span class="media-placeholder">
+                          <ion-icon [name]="video ? 'videocam-outline' : 'image-outline'" aria-hidden="true"></ion-icon>
+                          @if (!sticker) { <span>{{ video ? ('COMMON.VIDEO' | translate:'Video') : ('COMMON.IMAGE' | translate:'Imagen') }}</span> }
                         </span>
                       }
-                    } @else {
-                      <span class="media-placeholder">
-                        <ion-icon [name]="chat.isVideo(file) ? 'videocam-outline' : 'image-outline'"></ion-icon>
-                      </span>
-                    }
-                    @if (downloadingId === message.id) {
-                      <span class="media-loading">
-                        <ion-spinner name="crescent"></ion-spinner>
-                      </span>
-                    }
-                  </button>
-                  <div class="media-message-meta">
-                    <span>
-                      <strong>{{ chat.fileName(file) }}</strong>
-                      <small>{{ chat.fileSize(file) }}</small>
-                    </span>
-                    @if (!message.deleteAfterRead && canExportMessage(message)) {
-                      <button type="button" class="media-download" (click)="download(message); $event.stopPropagation()" [disabled]="downloadingId === message.id" [attr.aria-label]="'CHAT.SAVE_DEVICE' | translate:'Guardar en el dispositivo'">
-                        @if (downloadingId === message.id) {
-                          <ion-spinner name="crescent"></ion-spinner>
-                        } @else {
-                          <ion-icon name="download-outline"></ion-icon>
-                        }
+                      @if (downloadingId === message.id) {
+                        <span class="media-loading"><ion-spinner name="crescent"></ion-spinner></span>
+                      }
+                    </button>
+                    @if (!sticker && !message.deleteAfterRead && canExportMessage(message)) {
+                      <button type="button" class="media-download" (click)="download(message); $event.stopPropagation()" [disabled]="downloadingId === message.id"
+                        [attr.aria-label]="'CHAT.SAVE_DEVICE' | translate:'Guardar en el dispositivo'" [title]="'CHAT.SAVE_DEVICE' | translate:'Guardar en el dispositivo'">
+                        <ion-icon name="download-outline" aria-hidden="true"></ion-icon>
                       </button>
                     }
                   </div>
@@ -372,33 +367,23 @@
                 </article>
               } @else {
                 <div class="file-card">
-                  <button type="button" class="file-thumb" (click)="openMediaItem(message)" [attr.aria-label]="('COMMON.OPEN' | translate:'Abrir') + ' ' + chat.fileName(file)">
-                    @if (chat.mediaPreview(file.fileId || file.downloadFile || file.previewFile); as media) {
-                      @if (chat.isImage(file)) {
-                        <img [src]="media.url" [alt]="chat.fileName(file)">
-                      } @else if (chat.isVideo(file)) {
-                        <video [src]="media.url" muted playsinline></video>
-                      } @else {
-                        <ion-icon name="document-attach-outline"></ion-icon>
-                      }
-                    } @else if (chat.isImage(file)) {
-                      <ion-icon name="image-outline"></ion-icon>
-                    } @else {
-                      <ion-icon name="document-attach-outline"></ion-icon>
-                    }
+                  <button type="button" class="file-open" (click)="openMediaItem(message)" [disabled]="downloadingId === message.id"
+                    [attr.aria-label]="('COMMON.OPEN' | translate:'Abrir') + ' ' + chat.fileName(file)">
+                    <span class="file-thumb"><ion-icon name="document-attach-outline" aria-hidden="true"></ion-icon></span>
+                    <span class="file-copy">
+                      <strong [title]="chat.fileName(file)">{{ chat.fileName(file) }}</strong>
+                      <small>{{ chat.fileSize(file) }}</small>
+                    </span>
                   </button>
-                  <div class="file-copy">
-                    <strong>{{ chat.fileName(file) }}</strong>
-                    <span>{{ chat.fileSize(file) }}</span>
-                  </div>
                   @if (canExportMessage(message)) {
-                    <ion-button mode="ios" fill="clear" type="button" (click)="download(message)" [disabled]="downloadingId === message.id" [attr.aria-label]="'CHAT.SAVE_DEVICE' | translate:'Guardar en el dispositivo'">
+                    <button type="button" class="file-save" (click)="download(message)" [disabled]="downloadingId === message.id"
+                      [attr.aria-label]="'CHAT.SAVE_DEVICE' | translate:'Guardar en el dispositivo'" [title]="'CHAT.SAVE_DEVICE' | translate:'Guardar en el dispositivo'">
                       @if (downloadingId === message.id) {
-                        <ion-spinner name="crescent"></ion-spinner>
+                        <ion-spinner name="crescent" aria-hidden="true"></ion-spinner>
                       } @else {
-                        <ion-icon name="download-outline"></ion-icon>
+                        <ion-icon name="download-outline" aria-hidden="true"></ion-icon>
                       }
-                    </ion-button>
+                    </button>
                   }
                 </div>
                 @if (file.text) {
@@ -545,7 +530,7 @@
         <span>{{ 'CHAT.EXPIRATION' | translate:'Caducidad' }}</span>
         <select [(ngModel)]="ttlSeconds" [disabled]="sending || textSaving" name="ttlSeconds">
           @for (option of ttlOptions; track option.value) {
-            <option [ngValue]="option.value">{{ option.labelKey | translate:option.label }}@if (option.value === -1) { · {{ messageDurationLabel(defaultMessageTtl()) }} }</option>
+            <option [ngValue]="option.value">{{ option.labelKey | translate:option.label }}@if (option.value === -1) { · {{ defaultMessageDurationLabel() }} }</option>
           }
         </select>
       </label>
@@ -646,9 +631,9 @@
       }
     </form>
     @if (!editingMessage && !voiceComposerActive()) {
-    <button type="button" class="privacy-summary" [class.custom-policy]="deleteAfterRead || ttlSeconds !== -1 || defaultMessageTtl() > 0" (click)="policyPanelOpen = !policyPanelOpen" [attr.aria-expanded]="policyPanelOpen" [attr.aria-controls]="policyPanelOpen ? 'message-privacy-options' : null">
+    <button type="button" class="privacy-summary" [class.custom-policy]="deleteAfterRead || ttlSeconds !== -1 || (defaultMessageTtl() ?? 0) > 0" (click)="policyPanelOpen = !policyPanelOpen" [attr.aria-expanded]="policyPanelOpen" [attr.aria-controls]="policyPanelOpen ? 'message-privacy-options' : null">
       <ion-icon name="shield-checkmark-outline" aria-hidden="true"></ion-icon>
-      <span>{{ 'CHAT.MESSAGE_PRIVACY' | translate:'Privacidad del mensaje' }}@if (deleteAfterRead) { · {{ 'CHAT.VIEW_ONCE' | translate:'Ver una vez' }} }@if (ttlSeconds !== -1 || defaultMessageTtl() > 0) { · {{ messageDurationLabel(ttlSeconds === -1 ? defaultMessageTtl() : ttlSeconds) }} }</span>
+      <span>{{ 'CHAT.MESSAGE_PRIVACY' | translate:'Privacidad del mensaje' }}@if (deleteAfterRead) { · {{ 'CHAT.VIEW_ONCE' | translate:'Ver una vez' }} }· {{ ttlSeconds === -1 ? defaultMessageDurationLabel() : messageDurationLabel(ttlSeconds) }}</span>
       <ion-icon [name]="policyPanelOpen ? 'chevron-up-outline' : 'chevron-down-outline'" aria-hidden="true"></ion-icon>
     </button>
     }
@@ -726,6 +711,7 @@
       <app-attachment-review
         [items]="pendingAttachmentFiles" [(caption)]="pendingAttachmentCaption"
         [busy]="sending || chat.uploading()" [media]="pendingAttachmentMode === 'media'" [error]="attachmentError"
+        [uploadStatus]="chat.uploadStatus()"
         (closed)="cancelPendingAttachments()" (submitted)="sendPendingAttachments()"
         (added)="addPendingAttachments($event)" (removed)="removePendingAttachment($event)"
         (replaced)="replacePendingAttachment($event)">
@@ -1513,38 +1499,14 @@
 
   <ion-modal class="chat-media-viewer-modal" nivraDarkViewer [isOpen]="!!activeMediaPreview" (didDismiss)="closeMediaViewer()">
     <ng-template>
-      @if (activeMediaPreview && activeMediaFile) {
-        <section class="chat-media-viewer">
-          <header>
-            <strong>{{ chat.fileName(activeMediaFile) }}</strong>
-            <div class="viewer-actions">
-              @if (activeMediaMessage && !activeMediaMessage.deleteAfterRead) {
-                <ion-button mode="ios" fill="clear" (click)="downloadActiveMedia()" [disabled]="downloadingId === activeMediaMessage.id" [attr.aria-label]="'CHAT.SAVE_DEVICE' | translate:'Guardar en el dispositivo'">
-                  @if (downloadingId === activeMediaMessage.id) {
-                    <ion-spinner name="crescent"></ion-spinner>
-                  } @else {
-                    <ion-icon name="download-outline"></ion-icon>
-                  }
-                </ion-button>
-              }
-              <ion-button mode="ios" fill="clear" (click)="closeMediaViewer()" [attr.aria-label]="'CHAT.CLOSE_FILE' | translate:'Cerrar archivo'">
-                <ion-icon name="close-outline"></ion-icon>
-              </ion-button>
-            </div>
-          </header>
-          <div
-            class="chat-media-viewer-body"
-            [class.zoomed]="activeMediaZoom > 1"
-            [style.--media-zoom]="activeMediaZoom"
-            (wheel)="onMediaViewerWheel($event)"
-            (dblclick)="toggleMediaZoom()">
-            @if (chat.isImage(activeMediaFile)) {
-              <img [src]="activeMediaPreview.url" [alt]="chat.fileName(activeMediaFile)">
-            } @else if (chat.isVideo(activeMediaFile)) {
-              <video [src]="activeMediaPreview.url" controls playsinline autoplay></video>
-            }
-          </div>
-        </section>
+      @if (activeMediaPreview && activeMediaFile && activeMediaMessage) {
+        <app-chat-media-viewer [url]="activeMediaPreview.url" [image]="chat.isImage(activeMediaFile)"
+          [message]="activeMediaMessage" [name]="chat.fileName(activeMediaFile)" [caption]="activeMediaFile.text || ''"
+          [sender]="activeMediaMessage.mine ? ('COMMON.YOU' | translate:'Tú') : chat.participantDisplayName(activeMediaMessage.senderUserId)"
+          [allowExport]="canExportMessage(activeMediaMessage)" [allowReply]="canReply(activeMediaMessage)"
+          [saving]="downloadingId === activeMediaMessage.id" [error]="attachmentError"
+          (closeViewer)="closeMediaViewer()" (saveFile)="downloadActiveMedia()"
+          (reply)="useActiveMedia('reply')" (forward)="useActiveMedia('forward')" />
       }
     </ng-template>
   </ion-modal>

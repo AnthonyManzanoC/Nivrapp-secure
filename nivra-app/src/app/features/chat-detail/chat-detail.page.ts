@@ -75,6 +75,7 @@ import {
 } from 'ionicons/icons';
 import { Subscription } from 'rxjs';
 import { CallSession, ChatMessageVm, Contact, Conversation, FileChatPayload, GroupSettings, MediaPreview, MessageReaction, Participant, Story } from '../../core/models/nivra.models';
+import { AccountService } from '../../core/services/account.service';
 import { ChatService, MessagePolicyOptions } from '../../core/services/chat.service';
 import { MessagePrivacyBadgeComponent } from './message-privacy-badge.component';
 import { DarkViewerBarsDirective } from '../../shared/dark-viewer-bars.directive';
@@ -98,6 +99,7 @@ import { GroupInviteShareComponent } from './group-invite-share.component';
 import { CommunityService } from '../../core/services/community.service';
 import { internalInvitationRoute } from '../../core/utils/internal-invitation';
 import { IdentityTrustService } from '../../core/services/identity-trust.service';
+import { ChatMediaViewerComponent } from './chat-media-viewer.component';
 import { ChatMediaGalleryComponent } from './chat-media-gallery.component';
 import { ImageCropperComponent } from '../image-cropper/image-cropper.component';
 import { canQuoteMessage, insertComposerEmoji, isReplySwipe, localMessageDay, messageDeliveryState, searchThreadMessages, threadHistoryForDevice } from './chat-thread.helpers';
@@ -182,6 +184,7 @@ interface MessageTextPart {
     StoryViewerComponent, StoryActivityComponent,
     GroupInviteShareComponent,
     ChatMediaGalleryComponent,
+    ChatMediaViewerComponent,
     ImageCropperComponent,
     AttachmentReviewComponent,
     FailedTextSendComponent,
@@ -289,6 +292,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   @ViewChild('micButton', { read: ElementRef }) private micButton?: ElementRef<HTMLElement>;
   @ViewChild('draftInput') private draftInput?: IonTextarea;
   readonly chat = inject(ChatService);
+  private readonly account = inject(AccountService);
   readonly textOutbox = inject(TextOutboxService);
   readonly appSettings = inject(AppSettingsService);
   readonly realtime = inject(SignalrService);
@@ -379,7 +383,6 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   activeMediaPreview: MediaPreview | null = null;
   activeMediaFile: FileChatPayload | null = null;
   activeMediaMessage: ChatMessageVm | null = null;
-  activeMediaZoom = 1;
   activeViewOnceTextMessage: ChatMessageVm | null = null;
   groupNameDraft = '';
   groupAvatarDraft: string | null = null;
@@ -776,12 +779,11 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     const session = this.auth.session();
     if (!session) return;
     const text = this.draft;
-    const policy = this.currentPolicy();
     const generation = this.composerGeneration;
     const reply = this.replyingMessage;
     this.textSaving = true;
     try {
-      await this.textOutbox.enqueue(conversation, text, policy, scheduleAt);
+      await this.textOutbox.enqueue(conversation, text, this.currentPolicy(), scheduleAt);
       if (!this.composerContextCurrent(conversation.id, session.user.id, session.device.id, generation)) return;
       if (this.draft === text) this.draft = '';
       if (this.replyingMessage === reply) this.replyingMessage = null;
@@ -979,13 +981,13 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     const caption = this.pendingAttachmentCaption.trim();
     const draftSeed = this.pendingAttachmentDraftSeed;
     const mode = this.pendingAttachmentMode === 'media' ? 'media' : 'document';
-    const policy = this.currentPolicy();
     const current = () => this.composerContextCurrent(conversation.id, session.user.id, session.device.id, generation);
     this.attachmentError = '';
     this.sending = true;
     let lastError = '';
     let sent = 0;
     try {
+      const policy = this.currentPolicy();
       for (const item of items) {
         if (!current() || this.isBlocked() || !this.canSendMessages()) break;
         try {
@@ -1229,7 +1231,6 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     this.activeMediaPreview = null;
     this.activeMediaFile = null;
     this.activeMediaMessage = null;
-    this.activeMediaZoom = 1;
     this.clearMessageViewerTracking();
     if (message && shouldMark) {
       await this.chat.markMessageOpened(message).catch(() => undefined);
@@ -1237,9 +1238,19 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   }
 
   async downloadActiveMedia(): Promise<void> {
-    if (this.activeMediaMessage) {
-      await this.download(this.activeMediaMessage);
-    }
+    const message = this.activeMediaMessage;
+    if (message && this.canOpenMessageViewer(message) && this.canExportMessage(message)) await this.download(message);
+  }
+
+  async useActiveMedia(action: 'reply' | 'forward'): Promise<void> {
+    const message = this.activeMediaMessage;
+    if (!message || message.deleteAfterRead || !this.canOpenMessageViewer(message)) return;
+    if (action === 'reply' ? !this.canReply(message) : !this.canForward(message)) return;
+    const scope = this.messageViewerScope();
+    await this.closeMediaViewer();
+    if (scope !== this.messageViewerScope() || !this.canOpenMessageViewer(message)) return;
+    if (action === 'reply' && this.canReply(message)) this.beginReply(message);
+    if (action === 'forward' && this.canForward(message)) this.openForward(message);
   }
 
   async markMessageOpened(message: ChatMessageVm): Promise<void> {
@@ -1261,22 +1272,6 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     }
     audio.pause();
     this.markAudioPaused(message);
-  }
-
-  onMediaViewerWheel(event: WheelEvent): void {
-    if (!this.activeMediaFile || !this.chat.isImage(this.activeMediaFile)) {
-      return;
-    }
-    event.preventDefault();
-    const direction = event.deltaY > 0 ? -0.16 : 0.16;
-    this.activeMediaZoom = Math.max(1, Math.min(4, Number((this.activeMediaZoom + direction).toFixed(2))));
-  }
-
-  toggleMediaZoom(): void {
-    if (!this.activeMediaFile || !this.chat.isImage(this.activeMediaFile)) {
-      return;
-    }
-    this.activeMediaZoom = this.activeMediaZoom > 1 ? 1 : 2.2;
   }
 
   markAudioPlaying(message: ChatMessageVm, audio: HTMLAudioElement): void {
@@ -2579,7 +2574,13 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
 
   showMessageDay(index: number): boolean {
     const messages = this.messages();
-    return index === 0 || localMessageDay(messages[index]?.at || '') !== localMessageDay(messages[index - 1]?.at || '');
+    const day = localMessageDay(messages[index]?.at || '');
+    if (!day) return false;
+    let previous = index - 1;
+    if (this.threadLoading()) {
+      while (previous >= 0 && messages[previous].decryptError) previous--;
+    }
+    return day !== localMessageDay(messages[previous]?.at || '');
   }
 
   deliveryState(message: ChatMessageVm): 'pending' | 'sent' | 'delivered' | 'read' {
@@ -3534,7 +3535,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   private discardMessageViewers(): void {
     for(const message of [this.activeMediaMessage,this.activeAudioMessage])if(message?.deleteAfterRead)this.chat.releaseViewOncePreview?.(message);
     this.activeViewOnceTextMessage = null;
-    this.activeMediaMessage = null; this.activeMediaPreview = null; this.activeMediaFile = null; this.activeMediaZoom = 1;
+    this.activeMediaMessage = null; this.activeMediaPreview = null; this.activeMediaFile = null;
     this.activeAudioMessage = null; this.activeAudioPreview = null; this.activeAudioName = ''; this.activeAudioStarted = false;
     this.downloadingId = null;
     this.clearMessageViewerTracking();
@@ -4074,9 +4075,16 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     await toast.present();
   }
 
-  defaultMessageTtl(): number {
-    const value = Number(this.auth.session()?.user.privacySettings?.defaultMessageTtlSeconds ?? 0);
-    return Number.isFinite(value) && value > 0 ? value : 0;
+  defaultMessageTtl(): number | null {
+    const privacy = this.account?.effectivePrivacy() ?? this.auth.session()?.user.privacySettings;
+    const value = privacy?.defaultMessageTtlSeconds;
+    if (value === null) return 0;
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+  }
+
+  defaultMessageDurationLabel(): string {
+    const ttl = this.defaultMessageTtl();
+    return ttl === null ? this.tr('CHAT.TTL_PENDING_SYNC', 'Por sincronizar') : this.messageDurationLabel(ttl);
   }
 
   messageDurationLabel(seconds: number): string {
@@ -4096,6 +4104,10 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
 
   private currentPolicy(): MessagePolicyOptions {
     const ttlSeconds = this.ttlSeconds < 0 ? this.defaultMessageTtl() : this.ttlSeconds;
+    if (ttlSeconds === null) {
+      void this.account?.refreshPrivacy().catch(() => undefined);
+      throw new Error(this.tr('CHAT.TTL_SYNC_REQUIRED', 'Sincroniza los ajustes de la cuenta o elige una caducidad para este mensaje.'));
+    }
     return {
       deleteAfterRead: this.deleteAfterRead,
       ttlSeconds: ttlSeconds > 0 ? ttlSeconds : null,

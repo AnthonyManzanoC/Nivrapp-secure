@@ -27,6 +27,7 @@ export class AttachmentReviewComponent implements OnChanges, OnDestroy {
   @Input() busy = false;
   @Input() media = false;
   @Input() error = '';
+  @Input() uploadStatus = '';
   @Output() captionChange = new EventEmitter<string>();
   @Output() closed = new EventEmitter<void>();
   @Output() submitted = new EventEmitter<void>();

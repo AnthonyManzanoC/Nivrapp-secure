@@ -1,6 +1,6 @@
 import { TransientNoticeDirective } from '../../shared/transient-notice.directive';
 import { CommonModule } from '@angular/common';
-import { AfterViewInit, Component, ElementRef, NgZone, OnDestroy, OnInit, ViewChild, effect, inject } from '@angular/core';
+import { AfterViewInit, Component, ElementRef, NgZone, OnDestroy, OnInit, ViewChild, computed, effect, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { NotificationCheckComponent } from '../guide/notification-check.component';
 import { ACCOUNT_SEARCH_SECTIONS } from './account-navigation.component';
@@ -67,6 +67,13 @@ export class AccountPage implements OnInit, AfterViewInit, OnDestroy {
   @ViewChild('accountSurface') private accountSurface?: ElementRef<HTMLElement>;
   readonly auth = inject(AuthService);
   readonly account = inject(AccountService);
+  private readonly privacyDraft = signal<{ scope: string; generation?: number; patch: PrivacySettings } | null>(null);
+  readonly privacyForm = computed(() => {
+    const saved = this.account.privacy();
+    const draft = this.currentPrivacyDraft();
+    return saved && draft ? { ...saved, ...draft.patch } : saved;
+  });
+  readonly hasPrivacyChanges = computed(() => this.currentPrivacyDraft() !== null);
   readonly deviceAuthority = inject(DeviceAuthorityService);
   readonly appLock = inject(AppLockService);
   readonly appSettings = inject(AppSettingsService);
@@ -218,6 +225,8 @@ export class AccountPage implements OnInit, AfterViewInit, OnDestroy {
     addIcons({ backspaceOutline, cameraOutline, checkmarkCircleOutline, checkmarkOutline, chevronForwardOutline, closeOutline, copyOutline, createOutline, fingerPrintOutline, imageOutline, keypadOutline, lockClosedOutline, logOutOutline, moonOutline, notificationsOffOutline, notificationsOutline, personAddOutline, phonePortraitOutline, qrCodeOutline, refreshOutline, scanOutline, shareSocialOutline, shieldCheckmarkOutline, sunnyOutline, trashOutline, warningOutline });
     effect(() => {
       const scope = this.currentScope();
+      const draft = this.privacyDraft();
+      if (draft && (draft.scope !== scope || draft.generation !== this.auth.sessionGeneration?.())) this.privacyDraft.set(null);
       if (this.profileOwnerScope && scope !== this.profileOwnerScope) {
         this.aliasRevision += 1;
         this.profileBaseline = null;
@@ -509,50 +518,52 @@ export class AccountPage implements OnInit, AfterViewInit, OnDestroy {
   }
 
   async savePrivacy(): Promise<void> {
-    const privacy = this.account.privacy();
-    if (!privacy) {
-      return;
-    }
+    const draft = this.currentPrivacyDraft();
+    if (!draft) return;
     await this.run(async () => {
-      // This form saves a complete snapshot. The API treats null as an omitted
-      // TTL patch and zero as explicitly disabling expiration.
-      await this.account.updatePrivacy({ ...privacy, defaultMessageTtlSeconds: privacy.defaultMessageTtlSeconds ?? 0 });
+      const patch = { ...draft.patch };
+      if (Object.hasOwn(patch, 'defaultMessageTtlSeconds')) {
+        patch.defaultMessageTtlSeconds ??= 0;
+      }
+      await this.account.updatePrivacy(patch);
+      if (this.privacyDraft() === draft) this.privacyDraft.set(null);
       this.notice = this.t('ACCOUNT.PRIVACY_UPDATED', 'Privacidad actualizada.');
     });
   }
 
   async setProfilePhotoVisibility(value: string): Promise<void> {
     const visibility = this.normalizeVisibility(value);
-    const privacy = this.account.privacy();
-    if (!privacy || privacy.profilePhotoVisibility === visibility) {
-      return;
-    }
+    if (!this.account.privacy() || this.account.privacy()?.profilePhotoVisibility === visibility) return;
     await this.run(async () => {
-      await this.account.updatePrivacy({
-        ...privacy,
-        profilePhotoVisibility: visibility,
-      });
+      await this.account.updatePrivacy({ profilePhotoVisibility: visibility });
       this.appSettings.set('profilePhotoVisibility', visibility);
       this.notice = this.t('ACCOUNT.PHOTO_PRIVACY_UPDATED', 'Privacidad de la foto actualizada en todos tus dispositivos.');
     });
   }
 
   patchPrivacy(key: keyof PrivacySettings, value: boolean | number | string | null): void {
-    this.account.privacy.update((privacy) => privacy ? { ...privacy, [key]: value } : privacy);
-    const current = this.auth.session();
-    if (current) {
-      this.auth.updateUser({
-        ...current.user,
-        privacySettings: {
-          ...(current.user.privacySettings ?? {}),
-          [key]: value,
-        },
-      });
-    }
+    this.patchPrivacyDraft({ [key]: value });
   }
 
   patchPrivacyTtl(value: string): void {
-    this.patchPrivacy('defaultMessageTtlSeconds', Number(value || 0));
+    const seconds = Number(value);
+    if (this.defaultTtlOptions.some(option => option.value === seconds)) {
+      this.patchPrivacy('defaultMessageTtlSeconds', seconds);
+    }
+  }
+
+  private currentPrivacyDraft() {
+    const draft = this.privacyDraft();
+    return draft && draft.scope === this.currentScope() && draft.generation === this.auth.sessionGeneration?.() ? draft : null;
+  }
+
+  private patchPrivacyDraft(patch: PrivacySettings): void {
+    const scope = this.currentScope();
+    if (!scope || !this.account.privacy() || this.saving) return;
+    this.privacyDraft.set({
+      scope, generation: this.auth.sessionGeneration?.(),
+      patch: { ...this.currentPrivacyDraft()?.patch, ...patch },
+    });
   }
 
   async setSecureMode(enabled: boolean): Promise<void> {
@@ -796,18 +807,7 @@ export class AccountPage implements OnInit, AfterViewInit, OnDestroy {
         profilePhotoVisibility: 'everyone',
       },
     };
-    const patch = patches[value] ?? patches['balanced'];
-    this.account.privacy.update((privacy) => privacy ? { ...privacy, ...patch } : privacy);
-    const current = this.auth.session();
-    if (current) {
-      this.auth.updateUser({
-        ...current.user,
-        privacySettings: {
-          ...(current.user.privacySettings ?? {}),
-          ...patch,
-        },
-      });
-    }
+    this.patchPrivacyDraft(patches[value] ?? patches['balanced']);
     this.notice = this.t('ACCOUNT.PRESET_READY', 'Preset listo. Guarda privacidad para sincronizarlo.');
   }
 

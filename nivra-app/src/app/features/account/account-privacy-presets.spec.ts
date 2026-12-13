@@ -25,14 +25,14 @@ describe('Account privacy preset persistence', () => {
   let page: AccountPage;
   let account: AccountService;
   let session: ReturnType<typeof signal<any>>;
-  let api: { patch: jasmine.Spy };
+  let api: { get: jasmine.Spy; patch: jasmine.Spy };
   let persisted: PrivacySettings;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     persisted = { defaultMessageTtlSeconds: null, privacyPreset: 'balanced', hideNotificationContent: true,
       allowForwarding: true, allowScreenshots: false, readReceipts: true, profilePhotoVisibility: 'contacts' };
     session = signal<any>({ user: { id: 'privacy-fixture', alias: 'fixture', privacySettings: { ...persisted } }, device: { id: 'phone' } });
-    api = { patch: jasmine.createSpy('patch').and.callFake((_path: string, request: PrivacySettings) => {
+    api = { get: jasmine.createSpy('get').and.callFake(() => of({ ...persisted })), patch: jasmine.createSpy('patch').and.callFake((_path: string, request: PrivacySettings) => {
       // PATCH /privacy uses a nullable integer: null leaves the stored value
       // untouched; an explicit zero disables the existing TTL.
       const previousTtl = persisted.defaultMessageTtlSeconds;
@@ -57,7 +57,7 @@ describe('Account privacy preset persistence', () => {
     account = TestBed.inject(AccountService);
     page = TestBed.runInInjectionContext(() => new AccountPage());
     TestBed.flushEffects();
-    account.privacy.set({ ...persisted });
+    await account.refreshPrivacy();
   });
 
   afterEach(() => { page.ngOnDestroy(); TestBed.resetTestingModule(); });
@@ -69,7 +69,8 @@ describe('Account privacy preset persistence', () => {
       expect(persisted.defaultMessageTtlSeconds).toBe(86400);
 
       page.applyPrivacyPreset(preset);
-      expect(account.privacy()?.defaultMessageTtlSeconds).toBeNull();
+      expect(page.privacyForm()?.defaultMessageTtlSeconds).toBeNull();
+      expect(account.effectivePrivacy()?.defaultMessageTtlSeconds).toBe(86400);
       await page.savePrivacy();
 
       expect(api.patch.calls.mostRecent().args[0]).toBe('/privacy');
@@ -83,14 +84,24 @@ describe('Account privacy preset persistence', () => {
     });
   }
 
-  it('keeps an explicit expiration and the remaining privacy choices during a full save', async () => {
-    account.privacy.set({ ...persisted, defaultMessageTtlSeconds: 604800, allowForwarding: false,
-      readReceipts: false, profilePhotoVisibility: 'nobody' });
+  it('saves only edited fields and preserves expiration saved on another device', async () => {
+    page.patchPrivacy('allowForwarding', false);
+    persisted = { ...persisted, defaultMessageTtlSeconds: 604800 };
+    await account.refreshPrivacy(true);
     await page.savePrivacy();
+    expect(api.patch).toHaveBeenCalledWith('/privacy', { allowForwarding: false });
     expect(persisted.defaultMessageTtlSeconds).toBe(604800);
     expect(persisted.allowForwarding).toBeFalse();
-    expect(persisted.readReceipts).toBeFalse();
-    expect(persisted.profilePhotoVisibility).toBe('nobody');
     expect(session().user.privacySettings).toEqual(persisted);
+    expect(page.hasPrivacyChanges()).toBeFalse();
+  });
+
+  it('keeps a draft on the form until saving and discards it on an account switch', () => {
+    page.patchPrivacyTtl('3600');
+    expect(page.privacyForm()?.defaultMessageTtlSeconds).toBe(3600);
+    expect(account.effectivePrivacy()?.defaultMessageTtlSeconds).toBeNull();
+    session.set({ user: { id: 'other', privacySettings: { defaultMessageTtlSeconds: null } }, device: { id: 'phone' } });
+    expect(page.hasPrivacyChanges()).toBeFalse();
+    expect(account.effectivePrivacy()?.defaultMessageTtlSeconds).toBeNull();
   });
 });

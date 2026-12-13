@@ -76,9 +76,12 @@ describe('AppComponent', () => {
 
   it('resumes HTTP chat updates without waiting for the biometric bridge or realtime handshake', async () => {
     const sync = jasmine.createSpy('sync').and.resolveTo();
+    const privacy = jasmine.createSpy('privacy').and.returnValue(new Promise(() => undefined));
+    const blocks = jasmine.createSpy('blocks').and.returnValue(new Promise(() => undefined));
     const biometry = jasmine.createSpy('biometry').and.returnValue(new Promise(() => undefined));
     const app: any = Object.assign(Object.create(AppComponent.prototype), {
       appLock: { refreshBiometryAvailability: biometry },
+      account: { refreshPrivacy: privacy }, contactBlocks: { refresh: blocks },
       auth: { isAuthenticated: () => true, sessionGeneration: () => 1 },
       destroyRef: { destroyed: false }, foreground: () => true,
       localHistory: { retryNativeStorage: jasmine.createSpy('open').and.resolveTo(true) },
@@ -87,6 +90,8 @@ describe('AppComponent', () => {
     });
     await app.handleAppResume();
     expect(biometry).toHaveBeenCalledTimes(1);
+    expect(privacy).toHaveBeenCalledTimes(1);
+    expect(blocks).toHaveBeenCalledOnceWith(true);
     expect(sync).toHaveBeenCalledTimes(1);
   });
 

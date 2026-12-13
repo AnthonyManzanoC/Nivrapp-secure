@@ -1916,8 +1916,13 @@ export class ChatService implements OnDestroy {
     const self = this.auth.session()?.user.id;
     const peer = conversation && !this.isGroupConversation(conversation)
       ? conversation.participants.find(person => person.userId !== self && !person.removedAt)?.userId : null;
-    return Boolean(peer && this.contactBlocks?.isBlocked(peer)) || Boolean(conversation?.blockedAt)
-      || this.readConversationFlag('blocked').has(conversationId);
+    if (peer && this.contactBlocks) {
+      if (this.contactBlocks.isBlocked(peer)) return true;
+      // A complete account snapshot, including an empty list, supersedes old
+      // device-only direct-chat flags left by earlier releases.
+      if (this.contactBlocks.hasAccountSnapshot()) return false;
+    }
+    return Boolean(conversation?.blockedAt) || this.readConversationFlag('blocked').has(conversationId);
   }
 
   async setConversationBlocked(conversation: Conversation, blocked: boolean): Promise<void> {

@@ -1,0 +1,67 @@
+<section class="media-viewer" (keydown)="handleKey($event)" [attr.aria-label]="'CHAT.MEDIA_VIEWER' | translate:'Visor de archivos'">
+  <header class="media-toolbar">
+    <button type="button" class="media-back" (click)="closeViewer.emit()" [attr.aria-label]="'CHAT.CLOSE_FILE' | translate:'Cerrar archivo'">
+      <ion-icon name="arrow-back-outline" aria-hidden="true" />
+    </button>
+    <div class="media-identity">
+      <strong>{{ sender() }}</strong>
+      <time [attr.datetime]="message().at">{{ message().at | localizedDate:'medium' }}</time>
+    </div>
+    <div class="media-controls">
+      @if (image() && !mediaFailed()) {
+        <button type="button" (click)="toggleZoom()" [attr.aria-pressed]="zoom() > 1" [attr.aria-label]="(zoom() > 1 ? 'CHAT.MEDIA_FIT' : 'CHAT.MEDIA_ZOOM') | translate:(zoom() > 1 ? 'Ajustar imagen' : 'Ampliar imagen')">
+          <ion-icon [name]="zoom() > 1 ? 'contract-outline' : 'expand-outline'" aria-hidden="true" />
+        </button>
+      }
+      @if (canExport()) {
+        <button type="button" class="media-save" (click)="saveFile.emit()" [disabled]="saving() || mediaFailed()" [attr.aria-label]="'CHAT.SAVE_DEVICE' | translate:'Guardar en el dispositivo'">
+          @if (saving()) { <ion-spinner name="crescent" aria-hidden="true" /> }
+          @else { <ion-icon name="download-outline" aria-hidden="true" /> }
+        </button>
+      }
+    </div>
+  </header>
+
+  <div #stage class="media-stage" [class.zoomed]="zoom() > 1" [style.--media-zoom]="zoom()"
+    tabindex="0" [attr.aria-label]="name()" (wheel)="handleWheel($event)"
+    (touchstart)="beginPinch($event)" (touchmove)="movePinch($event)" (touchend)="endPinch()" (touchcancel)="endPinch()"
+    (contextmenu)="!canExport() && $event.preventDefault()">
+    <div class="media-frame">
+      @if (mediaFailed()) {
+        <p class="media-unavailable" role="alert">
+          <ion-icon [name]="image() ? 'image-outline' : 'videocam-outline'" aria-hidden="true" />
+          {{ 'CHAT.ERROR_PREVIEW_ATTACHMENT' | translate:'No se pudo previsualizar el adjunto.' }}
+        </p>
+      } @else if (image()) {
+        <img [src]="url()" [alt]="name()" draggable="false" (dblclick)="toggleZoom()" (error)="mediaFailed.set(true)">
+      } @else {
+        <video [src]="url()" [attr.aria-label]="name()" [attr.controlslist]="canExport() ? 'noremoteplayback' : 'nodownload noremoteplayback'"
+          controls playsinline autoplay disablepictureinpicture disableremoteplayback (error)="mediaFailed.set(true)"></video>
+      }
+    </div>
+  </div>
+
+  <footer class="media-footer">
+    @if (error()) { <p class="media-error" role="alert">{{ error() }}</p> }
+    @if (caption()) { <p class="media-caption" tabindex="0">{{ caption() }}</p> }
+    @if (canReply() || canExport() || message().deleteAfterRead || message().expiresAt) {
+      <div class="media-footer-content">
+        <app-message-privacy-badge [message]="message()" />
+        <div class="media-actions">
+          @if (canReply()) {
+            <button type="button" class="media-reply" (click)="reply.emit()">
+              <ion-icon name="return-down-back-outline" aria-hidden="true" />
+              <span>{{ 'CHAT.REPLY' | translate:'Responder' }}</span>
+            </button>
+          }
+          @if (canExport()) {
+            <button type="button" class="media-forward" (click)="forward.emit()" [disabled]="saving() || mediaFailed()">
+              <ion-icon name="arrow-redo-outline" aria-hidden="true" />
+              <span>{{ 'CHAT.FORWARD' | translate:'Reenviar' }}</span>
+            </button>
+          }
+        </div>
+      </div>
+    }
+  </footer>
+</section>

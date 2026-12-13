@@ -438,73 +438,64 @@ ion-popover.attachment-popover::part(content) {
 }
 
 .file-card {
-  min-width: min(72vw, 280px);
   display: grid;
-  grid-template-columns: 48px minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  width: min(68vw, 330px);
+  max-width: 100%;
+  gap: 4px;
+}
+
+.file-open,
+.file-save {
+  min-height: 44px;
+  border: 0;
+  border-radius: 12px;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+
+.file-open {
+  display: flex;
   align-items: center;
   gap: 10px;
+  padding: 0;
+  min-width: 0;
+  text-align: start;
 }
 
 .file-thumb {
-  width: 48px;
-  height: 48px;
-  border: 0;
-  border-radius: 8px;
   display: grid;
+  flex: 0 0 44px;
+  height: 44px;
   place-items: center;
-  overflow: hidden;
-  color: var(--nivra-text);
-  background: rgba(255, 255, 255, .09);
+  border: 1px solid var(--nivra-line);
+  border-radius: 12px;
+  background: var(--nivra-selection);
+  color: var(--nivra-brand-2);
+  font-size: 21px;
 }
 
-.file-thumb ion-icon {
-  font-size: 23px;
-}
-
-.file-thumb img,
-.file-thumb video {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-
-.file-copy {
-  min-width: 0;
-  display: grid;
-  gap: 2px;
-}
-
-.file-copy strong,
-.file-copy span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.file-copy strong {
-  font-size: 14px;
-}
-
-.file-copy span {
-  color: var(--nivra-muted);
-  font-size: 12px;
-}
-
-.file-card ion-button {
-  --border-radius: 999px;
-  width: 36px;
-  min-height: 36px;
-}
-
-.file-card ion-spinner {
-  width: 18px;
-  height: 18px;
-}
+.file-copy { min-width: 0; display: grid; gap: 3px; }
+.file-copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.file-copy small { color: var(--nivra-muted); font-size: 11px; }
+.file-save { display: grid; width: 44px; padding: 0; place-items: center; color: var(--nivra-brand-2); }
+.file-save :is(ion-icon, ion-spinner) { width: 19px; height: 19px; }
+.file-save:hover { background: var(--nivra-selection); }
 
 .media-message-card {
-  width: min(72vw, 310px);
   display: grid;
-  gap: 6px;
+  width: min(73vw, 360px);
+  max-width: 100%;
+  gap: 0;
+}
+
+.message:has(> .media-message-card:not(.sticker)) { padding: 5px; }
+.message:has(> .media-message-card:not(.sticker)) > :is(.message-sender, .forwarded-chip, .reply-quote, footer) { margin-inline: 6px; }
+.message:has(> .media-message-card:not(.sticker)) > .message-more {
+  z-index: 1;
+  background: var(--nivra-panel-solid);
 }
 
 .view-once-gate {
@@ -566,103 +557,93 @@ ion-popover.attachment-popover::part(content) {
   min-height: 70px;
 }
 
+.media-message-frame { position: relative; min-width: 0; }
+
 .media-message-preview {
+  display: grid;
   width: 100%;
-  aspect-ratio: 4 / 3;
+  padding: 0;
+  place-items: center;
+  overflow: hidden;
+  position: relative;
   border: 0;
   border-radius: 12px;
-  padding: 0;
-  position: relative;
-  overflow: hidden;
-  display: grid;
-  place-items: center;
-  color: #fff;
-  background: rgba(0, 0, 0, .24);
+  color: var(--nivra-text);
+  background: var(--nivra-bg-3);
+  cursor: pointer;
 }
 
-.media-message-card.video .media-message-preview {
-  aspect-ratio: 16 / 9;
+.media-message-preview img {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: min(48dvh, 430px);
+  aspect-ratio: auto 4 / 3;
+  object-fit: contain;
 }
 
-.media-message-preview img,
+.media-message-card.video .media-message-preview,
+.media-message-preview:has(.media-placeholder) { aspect-ratio: 16 / 10; }
+
 .media-message-preview video {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
-  display: block;
-  object-fit: cover;
-}
-
-.media-placeholder,
-.media-play,
-.media-loading,
-.media-download {
-  border-radius: 999px;
-  display: grid;
-  place-items: center;
-  background: rgba(0, 0, 0, .48);
-  backdrop-filter: blur(12px);
+  object-fit: contain;
 }
 
 .media-placeholder {
-  width: 58px;
-  height: 58px;
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  color: var(--nivra-muted);
+  font-size: 12px;
 }
 
-.media-placeholder ion-icon,
-.media-play ion-icon {
-  font-size: 28px;
+.media-placeholder ion-icon { font-size: 27px; color: var(--nivra-brand-2); }
+
+.media-play,
+.media-loading,
+.media-download {
+  display: grid;
+  place-items: center;
+  border: 1px solid #ffffff35;
+  border-radius: 12px;
+  background: #102520de;
+  color: #fff;
 }
 
 .media-play,
 .media-loading {
   position: absolute;
   inset: 50% auto auto 50%;
-  width: 52px;
-  height: 52px;
+  width: 44px;
+  height: 44px;
   transform: translate(-50%, -50%);
 }
 
-.media-message-meta {
-  min-width: 0;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 8px;
-}
-
-.media-message-meta span,
-.media-message-meta strong,
-.media-message-meta small {
-  min-width: 0;
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.media-message-meta small {
-  color: var(--nivra-muted);
-  font-size: 11px;
-}
-
 .media-download {
-  width: 34px;
-  height: 34px;
-  border: 1px solid rgba(255, 255, 255, .12);
-  color: var(--nivra-text);
+  position: absolute;
+  inset: 7px auto auto 7px;
+  width: 42px;
+  height: 42px;
+  padding: 0;
+  cursor: pointer;
 }
 
-.media-download:disabled {
-  opacity: .7;
+.media-download:disabled { visibility: hidden; }
+.media-download ion-icon, .media-play ion-icon { font-size: 20px; }
+.media-loading ion-spinner { width: 22px; height: 22px; }
+
+:is(.file-open, .file-save, .media-message-preview, .media-download):focus-visible {
+  outline: 2px solid var(--nivra-brand);
+  outline-offset: -2px;
 }
 
-.media-download ion-spinner {
-  width: 17px;
-  height: 17px;
-}
-
-.media-caption {
-  margin-top: 0;
+.message .media-caption {
+  padding: 8px 8px 2px;
+  width: auto;
 }
 
 .voice-load {
@@ -1190,6 +1171,13 @@ ion-popover.attachment-popover::part(content) {
   background: rgba(8, 13, 15, .74);
 }
 
+ion-modal.chat-media-viewer-modal {
+  --width: 100%;
+  --height: 100%;
+  --border-radius: 0;
+  --background: #091313;
+}
+
 ion-modal.profile-photo-viewer-modal {
   --width: 100vw;
   --height: 100dvh;
@@ -1350,7 +1338,6 @@ ion-modal.profile-photo-viewer-modal::part(content) {
   color: #86efd3;
 }
 
-.chat-media-viewer,
 .profile-photo-viewer {
   position: relative;
   height: 100%;
@@ -1360,7 +1347,6 @@ ion-modal.profile-photo-viewer-modal::part(content) {
   background: #030607;
 }
 
-.chat-media-viewer::before,
 .profile-photo-viewer::before,
 .story-viewer::before {
   content: "";
@@ -1372,7 +1358,6 @@ ion-modal.profile-photo-viewer-modal::part(content) {
   background: linear-gradient(180deg, rgba(0, 0, 0, .72), rgba(0, 0, 0, 0));
 }
 
-.chat-media-viewer header,
 .profile-photo-viewer header {
   position: relative;
   z-index: 3;
@@ -1395,7 +1380,6 @@ ion-modal.profile-photo-viewer-modal::part(content) {
   grid-template-columns: auto minmax(0, 1fr);
 }
 
-.chat-media-viewer header strong,
 .profile-photo-viewer header span {
   min-width: 0;
   overflow: hidden;
@@ -1409,7 +1393,6 @@ ion-modal.profile-photo-viewer-modal::part(content) {
   gap: 8px;
 }
 
-.chat-media-viewer ion-button,
 .profile-photo-viewer ion-button,
 .viewer-actions ion-button {
   --border-radius: 999px;
@@ -1421,7 +1404,6 @@ ion-modal.profile-photo-viewer-modal::part(content) {
   min-height: 44px;
 }
 
-.chat-media-viewer-body,
 .profile-photo-stage {
   min-height: 0;
   min-width: 0;
@@ -1435,25 +1417,9 @@ ion-modal.profile-photo-viewer-modal::part(content) {
   touch-action: pan-x pan-y pinch-zoom;
 }
 
-.chat-media-viewer-body {
-  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
-  padding: 14px max(14px, var(--ion-safe-area-right, 0px))
-    max(14px, var(--ion-safe-area-bottom, 0px)) max(14px, var(--ion-safe-area-left, 0px));
-}
-
 .profile-photo-stage {
   border: 0;
   background: transparent;
-}
-
-.chat-media-viewer-body img,
-.chat-media-viewer-body video {
-  width: auto;
-  height: auto;
-  display: block;
-  max-width: 100%;
-  max-height: 100%;
-  object-fit: contain;
 }
 
 .profile-photo-stage img {
@@ -1464,21 +1430,6 @@ ion-modal.profile-photo-viewer-modal::part(content) {
   max-height: calc(100dvh - 112px - var(--ion-safe-area-top, env(safe-area-inset-top, 0px)) - var(--ion-safe-area-bottom, env(safe-area-inset-bottom, 0px)));
   object-fit: contain;
   object-position: center;
-}
-
-.chat-media-viewer-body img {
-  transform: scale(var(--media-zoom, 1));
-  transform-origin: center center;
-  transition: transform .16s ease;
-  cursor: zoom-in;
-}
-
-.chat-media-viewer-body.zoomed {
-  place-items: start center;
-}
-
-.chat-media-viewer-body.zoomed img {
-  cursor: zoom-out;
 }
 
 ion-modal.story-viewer-modal {

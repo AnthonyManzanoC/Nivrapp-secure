@@ -1,4 +1,4 @@
-import { DestroyRef, Injectable, effect, inject, signal } from '@angular/core';
+import { DestroyRef, Injectable, computed, effect, inject, signal } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { firstValueFrom } from 'rxjs';
 import {
@@ -21,23 +21,34 @@ export class AccountService {
   private readonly realtime = inject(SignalrService);
   private readonly destroyRef = inject(DestroyRef);
 
+  private readonly activeScope = computed(() => {
+    const session = this.auth.session();
+    return session?.user.id ? JSON.stringify([session.user.id, session.device?.id, this.auth.sessionGeneration?.()]) : '';
+  });
+  private readonly confirmedPrivacy = signal<{ scope: string; settings: PrivacySettings } | null>(null);
+
   readonly devices = signal<NivraDevice[]>([]);
-  readonly privacy = signal<PrivacySettings | null>(null);
+  readonly privacy = computed(() => {
+    const confirmed = this.confirmedPrivacy();
+    return confirmed?.scope === this.activeScope() ? confirmed.settings : null;
+  });
+  readonly effectivePrivacy = computed(() => this.privacy() ?? this.auth.session()?.user.privacySettings ?? null);
   readonly entitlements = signal<Entitlements | null>(null);
   readonly loading = signal(false);
   private loadInFlight: { scope: string; promise: Promise<void> } | null = null;
+  private privacyInFlight: { scope: string; promise: Promise<void> } | null = null;
   private scopeRevision = 0;
   private privacyRevision = 0;
-  private observedScope = this.currentScope();
+  private observedScope = this.activeScope();
 
   constructor() {
-    effect(() => {
-      this.observeScope(this.currentScope());
-    });
+    effect(() => this.observeScope(this.activeScope()));
     this.realtime.events$
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe((event) => {
-        if (event.type === 'reconnected') void this.refreshPrivacy().catch(() => undefined);
+        if (event.type === 'connected' || event.type === 'reconnected') {
+          void this.refreshPrivacy().catch(() => undefined);
+        }
         if (event.type === 'device.listChanged' && this.auth.isAuthenticated()) {
           void this.load().catch(() => undefined);
         }
@@ -46,13 +57,15 @@ export class AccountService {
           this.auth.isAuthenticated() &&
           String((event.payload as { userId?: unknown })?.userId || '') === this.auth.session()?.user.id
         ) {
+          // A pending read can have started before the server saved this change.
+          void this.refreshPrivacy(true).catch(() => undefined);
           void this.load().catch(() => undefined);
         }
       });
   }
 
   load(): Promise<void> {
-    const scope = this.currentScope();
+    const scope = this.activeScope();
     this.observeScope(scope);
     if (!scope || !this.auth.isAuthenticated()) return Promise.resolve();
     if (this.loadInFlight?.scope === scope) return this.loadInFlight.promise;
@@ -66,21 +79,18 @@ export class AccountService {
   }
 
   private async loadForScope(scope: string, revision: number): Promise<void> {
-    const privacyRevision = this.privacyRevision;
     this.loading.set(true);
     try {
-      const [me, devices, privacy, entitlements] = await Promise.all([
+      const [me, devices, , entitlements] = await Promise.all([
         firstValueFrom(this.api.get<NivraUser>('/me')),
         firstValueFrom(this.api.get<NivraDevice[]>('/devices')),
-        firstValueFrom(this.api.get<PrivacySettings>('/privacy')),
+        this.refreshPrivacy(false, false),
         firstValueFrom(this.api.get<Entitlements>('/monetization/entitlements')).catch(() => null),
       ]);
       const current = this.auth.session();
       if (!this.isCurrent(scope, revision) || !current || me.id !== current.user.id) return;
-      const privacyCurrent = privacyRevision === this.privacyRevision;
-      this.auth.updateUser(privacyCurrent ? me : { ...me, privacySettings: current.user.privacySettings });
+      this.auth.updateUser({ ...me, privacySettings: this.effectivePrivacy() ?? me.privacySettings });
       this.devices.set(devices ?? []);
-      if (privacyCurrent) this.privacy.set(privacy);
       this.entitlements.set(entitlements);
     } finally {
       if (this.isCurrent(scope, revision)) this.loading.set(false);
@@ -89,7 +99,7 @@ export class AccountService {
 
   async updateProfile(patch: PatchProfileRequest): Promise<NivraUser> {
     const current = this.auth.session();
-    const scope = this.currentScope();
+    const scope = this.activeScope();
     this.observeScope(scope);
     const revision = this.scopeRevision;
     this.requireCurrent(scope, revision);
@@ -116,8 +126,9 @@ export class AccountService {
       );
     }
     this.requireCurrent(scope, revision);
-    this.auth.updateUser(user);
-    return user;
+    const profile = { ...user, privacySettings: this.privacy() ?? user.privacySettings };
+    this.auth.updateUser(profile);
+    return profile;
   }
 
   async checkAliasAvailable(alias: string): Promise<boolean> {
@@ -129,37 +140,49 @@ export class AccountService {
   }
 
   async updatePrivacy(patch: PrivacySettings): Promise<PrivacySettings> {
-    const scope = this.currentScope();
+    const scope = this.activeScope();
     this.observeScope(scope);
     const revision = this.scopeRevision;
     this.requireCurrent(scope, revision);
     const privacy = await firstValueFrom(this.api.patch<PrivacySettings>('/privacy', patch));
     this.requireCurrent(scope, revision);
     ++this.privacyRevision;
-    this.privacy.set(privacy);
-    const current = this.auth.session();
-    if (current) {
-      this.auth.updateUser({ ...current.user, privacySettings: privacy });
-    }
+    this.publishPrivacy(scope, privacy);
     return privacy;
   }
 
-  async refreshPrivacy(): Promise<void> {
-    const scope = this.currentScope();
+  refreshPrivacy(replaceInFlight = false, persistToSession = true): Promise<void> {
+    const scope = this.activeScope();
     this.observeScope(scope);
-    if (!scope || !this.auth.isAuthenticated()) return;
+    if (!scope || !this.auth.isAuthenticated()) return Promise.resolve();
+    if (!replaceInFlight && this.privacyInFlight?.scope === scope) return this.privacyInFlight.promise;
     const revision = this.scopeRevision;
     const privacyRevision = this.privacyRevision;
-    const privacy = await firstValueFrom(this.api.get<PrivacySettings>('/privacy'));
+    const promise = firstValueFrom(this.api.get<PrivacySettings>('/privacy'))
+      .then(settings => {
+        if (this.privacyInFlight?.promise !== promise || !this.isCurrent(scope, revision)
+          || privacyRevision !== this.privacyRevision) return;
+        this.publishPrivacy(scope, settings, persistToSession);
+      })
+      .finally(() => {
+        if (this.privacyInFlight?.promise === promise) this.privacyInFlight = null;
+      });
+    this.privacyInFlight = { scope, promise };
+    return promise;
+  }
+
+  private publishPrivacy(scope: string, settings: PrivacySettings, persistToSession = true): void {
     const current = this.auth.session();
-    if (!current || !this.isCurrent(scope, revision) || privacyRevision !== this.privacyRevision) return;
-    this.auth.updateUser({ ...current.user, privacySettings: privacy });
-    // The account screen owns its editable form; refreshing the effective
-    // policy must not discard a draft on that screen.
+    if (!current || !settings) return;
+    this.confirmedPrivacy.set({ scope, settings });
+    // Save the confirmed settings for a later offline session.
+    if (persistToSession && JSON.stringify(current.user.privacySettings) !== JSON.stringify(settings)) {
+      this.auth.updateUser({ ...current.user, privacySettings: settings });
+    }
   }
 
   async revokeDevice(deviceId: string): Promise<void> {
-    const scope = this.currentScope();
+    const scope = this.activeScope();
     this.observeScope(scope);
     const revision = this.scopeRevision;
     this.requireCurrent(scope, revision);
@@ -176,23 +199,18 @@ export class AccountService {
     return String(value || '').trim().replace(/^@/, '').toLowerCase();
   }
 
-  private currentScope(): string {
-    const session = this.auth.session();
-    return session?.user.id ? `${session.user.id}:${session.device?.id ?? ''}` : '';
-  }
-
   private observeScope(scope: string): void {
     if (scope === this.observedScope) return;
     this.observedScope = scope;
     this.scopeRevision += 1;
     this.devices.set([]);
-    this.privacy.set(null);
+    this.confirmedPrivacy.set(null);
     this.entitlements.set(null);
     this.loading.set(false);
   }
 
   private isCurrent(scope: string, revision: number): boolean {
-    return !!scope && scope === this.currentScope() && revision === this.scopeRevision;
+    return !!scope && scope === this.activeScope() && revision === this.scopeRevision;
   }
 
   private requireCurrent(scope: string, revision: number): void {

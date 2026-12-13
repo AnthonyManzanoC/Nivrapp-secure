@@ -31,7 +31,15 @@ builder.Services.AddHttpClient(); builder.Services.AddDataProtection(); builder.
 builder.Services.AddSingleton<PushNotificationService>();
 builder.Services.AddSingleton(new CallNotificationDispatch(NullLogger<CallNotificationDispatch>.Instance));
 await using var app = builder.Build();
-app.Use(async (http, next) => { if (http.Request.Headers.TryGetValue("X-Fixture-Account", out var account)) http.Items["__nivra_current_user"] = new CurrentUser(account.ToString(), "fixture-device", "fixture-session"); await next(http); });
+app.Use(async (http, next) =>
+{
+    if (http.Request.Headers.TryGetValue("X-Fixture-Account", out var account))
+    {
+        var device = http.Request.Headers["X-Fixture-Device"].FirstOrDefault() ?? "fixture-desktop";
+        http.Items["__nivra_current_user"] = new CurrentUser(account.ToString(), device, device + "-session");
+    }
+    await next(http);
+});
 app.MapContactBlockEndpoints();
 foreach (var method in new[] { "MapConversationAndMessageEndpoints", "MapCallEndpoints" })
     typeof(EndpointExtensions).GetMethod(method, BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, [app]);
@@ -59,9 +67,10 @@ await using (var scope = app.Services.CreateAsyncScope())
 }
 await app.StartAsync();
 using var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
-async Task<HttpResponseMessage> Request(HttpMethod method, string path, string? owner, object? body = null)
+async Task<HttpResponseMessage> Request(HttpMethod method, string path, string? owner, object? body = null, string? device = null)
 {
     using var request = new HttpRequestMessage(method, path); if (owner is not null) request.Headers.Add("X-Fixture-Account", owner);
+    if (device is not null) request.Headers.Add("X-Fixture-Device", device);
     if (body is not null) request.Content = JsonContent.Create(body);
     return await client.SendAsync(request);
 }
@@ -84,7 +93,10 @@ await using (var scope = app.Services.CreateAsyncScope())
     Check((await db.CallPushOutbox.Where(row => row.CallId == "old-group" || row.CallId == "unrelated").ToListAsync()).All(row => row.CompletedAt is null), "blocking does not clear another conversation's pending invitations");
 }
 await Request(HttpMethod.Put, "/contacts/bob/block", "alice", new { blocked = true });
-Check((await (await Request(HttpMethod.Get, "/contacts/blocks", "alice")).Content.ReadFromJsonAsync<string[]>())!.SequenceEqual(["bob"]), "idempotent repeated blocking persists exactly one private row");
+using var phoneBlocks = await Request(HttpMethod.Get, "/contacts/blocks", "alice", device: "fixture-phone");
+Check(phoneBlocks.Headers.CacheControl?.NoStore == true &&
+    (await phoneBlocks.Content.ReadFromJsonAsync<string[]>())!.SequenceEqual(["bob"]),
+    "a second device reads the same authoritative private block without caching or duplicate rows");
 Check((await (await Request(HttpMethod.Get, "/contacts/blocks?owner=alice", "bob")).Content.ReadFromJsonAsync<string[]>())!.Length == 0, "query parameters cannot expose another account's private list");
 await Request(HttpMethod.Put, "/contacts/alice/block", "bob", new { blocked = false });
 Check((await (await Request(HttpMethod.Get, "/contacts/blocks", "alice")).Content.ReadFromJsonAsync<string[]>())!.Length == 1, "counterpart cannot remove the owner's block");
@@ -127,7 +139,7 @@ await using (var scope = app.Services.CreateAsyncScope())
         catch (HubException error) { Check(error.Message == "No se puede iniciar esta llamada.", "SignalR CallUser independently enforces direct block for " + actor); }
     }
 }
-await Request(HttpMethod.Put, "/contacts/bob/block", "alice", new { blocked = false });
+await Request(HttpMethod.Put, "/contacts/bob/block", "alice", new { blocked = false }, device: "fixture-phone");
 Check((await (await Request(HttpMethod.Get, "/contacts/blocks", "alice")).Content.ReadFromJsonAsync<string[]>())!.Length == 0, "unblock from another session of the owner is synchronized through the same HTTP state");
 Check((await Request(HttpMethod.Post, "/conversations/direct/messages", "bob", invalidMessage)).StatusCode == HttpStatusCode.BadRequest, "unblock restores normal direct message validation instead of retaining the block gate");
 await using (var scope = app.Services.CreateAsyncScope())

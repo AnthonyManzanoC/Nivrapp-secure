@@ -1,0 +1,173 @@
+:host {
+  display: block;
+  block-size: 100%;
+  min-block-size: 0;
+}
+
+.media-viewer {
+  --viewer-inline-left: max(clamp(10px, 3vw, 28px), var(--ion-safe-area-left, env(safe-area-inset-left, 0px)));
+  --viewer-inline-right: max(clamp(10px, 3vw, 28px), var(--ion-safe-area-right, env(safe-area-inset-right, 0px)));
+  --viewer-bottom: var(--ion-safe-area-bottom, env(safe-area-inset-bottom, 0px));
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  block-size: 100%;
+  min-inline-size: 0;
+  overflow: hidden;
+  color: #effbf6;
+  background: #091313;
+  color-scheme: dark;
+}
+
+.media-toolbar {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: clamp(6px, 2vw, 14px);
+  padding-block: calc(8px + var(--ion-safe-area-top, env(safe-area-inset-top, 0px))) 8px;
+  padding-inline: var(--viewer-inline-left) var(--viewer-inline-right);
+  border-block-end: 1px solid #29413f;
+  background: #142423;
+}
+
+.media-identity {
+  display: grid;
+  min-inline-size: 0;
+  gap: 3px;
+
+  strong, time {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  strong { font-size: .98rem; }
+  time { color: #b6ccc4; font-size: .75rem; }
+}
+
+.media-controls,
+.media-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-inline-size: 44px;
+  min-block-size: 44px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 13px;
+  background: #263b38;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  touch-action: manipulation;
+
+  &:disabled { opacity: .52; cursor: default; }
+  &:focus-visible { outline: 2px solid #8ce1c5; outline-offset: -2px; }
+  ion-icon { font-size: 1.23rem; }
+  ion-spinner { inline-size: 20px; block-size: 20px; }
+}
+
+@media (hover: hover) {
+  button:hover:not(:disabled) { background: #35514c; }
+}
+
+.media-stage {
+  min-block-size: 0;
+  min-inline-size: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-x pan-y;
+  margin-inline: var(--viewer-inline-left) var(--viewer-inline-right);
+  background: radial-gradient(ellipse at center, #152523 0, #091313 76%);
+
+  &:focus-visible { outline: 2px solid #8ce1c5; outline-offset: -2px; }
+}
+
+.media-frame {
+  inline-size: calc(100% * var(--media-zoom, 1));
+  block-size: calc(100% * var(--media-zoom, 1));
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+
+  img, video {
+    display: block;
+    inline-size: 100%;
+    block-size: 100%;
+    max-inline-size: 100%;
+    max-block-size: 100%;
+    object-fit: contain;
+  }
+
+  img { cursor: zoom-in; -webkit-touch-callout: none; }
+  video { max-inline-size: 1120px; }
+}
+
+.zoomed img { cursor: zoom-out; }
+
+.media-footer {
+  min-inline-size: 0;
+  padding-block-end: var(--viewer-bottom);
+  padding-inline: var(--viewer-inline-left) var(--viewer-inline-right);
+  background: #142423;
+
+  &:has(> *) { padding-block: 9px calc(9px + var(--viewer-bottom)); border-block-start: 1px solid #29413f; }
+}
+
+.media-caption, .media-error {
+  max-inline-size: 68ch;
+  margin: 4px auto 9px;
+  overflow-wrap: anywhere;
+  font-size: .94rem;
+  line-height: 1.45;
+}
+
+.media-caption {
+  max-block-size: min(23dvh, 10rem);
+  overflow: auto;
+  white-space: pre-wrap;
+  overscroll-behavior: contain;
+  &:focus-visible { outline: 2px solid #8ce1c5; outline-offset: 3px; }
+}
+
+.media-error { color: #ffbfaf; }
+
+.media-footer-content {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  max-inline-size: 70ch;
+  margin-inline: auto;
+}
+
+app-message-privacy-badge { color: #b6ded1; }
+
+.media-actions {
+  margin-inline-start: auto;
+  button { padding-inline: 12px; font-size: .82rem; }
+  .media-reply { background: #235647; }
+}
+
+.media-unavailable {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  padding: 16px;
+  text-align: center;
+  color: #b6ccc4;
+  ion-icon { font-size: 2rem; }
+}
+
+@media (max-height: 420px) {
+  .media-toolbar { padding-block: calc(4px + var(--ion-safe-area-top, env(safe-area-inset-top, 0px))) 4px; }
+  .media-footer:has(> *) { padding-block: 4px calc(4px + var(--viewer-bottom)); }
+  .media-caption { max-block-size: 3.2em; }
+}

@@ -216,4 +216,16 @@ describe('Attachment review renderer', () => {
     expect(fixture.nativeElement.querySelector('.send-button').disabled).toBeTrue();
     fixture.destroy(); URL.revokeObjectURL(video.url!);
   });
+  it('shows the encrypted upload phase in the dialog and prevents a duplicate submit', () => {
+    const fixture = TestBed.createComponent(AttachmentReviewComponent);
+    const photo = item(1);
+    fixture.componentRef.setInput('items', [photo]);
+    fixture.componentRef.setInput('busy', true);
+    fixture.componentRef.setInput('uploadStatus', 'Subiendo archivo cifrado');
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[role="status"]').textContent).toContain('Subiendo archivo cifrado');
+    expect(fixture.nativeElement.querySelector('button.send-button').disabled).toBeTrue();
+    fixture.destroy();
+    URL.revokeObjectURL(photo.url!);
+  });
 });

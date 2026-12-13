@@ -474,7 +474,7 @@
         <summary>{{ 'ACCOUNT.PRIVACY' | translate:'Privacidad' }}</summary>
         <div class="account-section-body">
 
-        @if (account.privacy(); as privacy) {
+        @if (privacyForm(); as privacy) {
           <div class="privacy-preset-grid">
             <label>
               <span>{{ 'ACCOUNT.PRESET' | translate:'Perfil de privacidad' }}</span>
@@ -511,7 +511,7 @@
               <ion-toggle mode="ios" [checked]="privacy.readReceipts" (ionChange)="patchPrivacy('readReceipts', $event.detail.checked)"></ion-toggle>
             </label>
           </div>
-          <ion-button mode="ios" fill="outline" (click)="savePrivacy()" [disabled]="saving">{{ 'ACCOUNT.SAVE_PRIVACY' | translate:'Guardar privacidad' }}</ion-button>
+          <ion-button mode="ios" fill="outline" (click)="savePrivacy()" [disabled]="saving || !hasPrivacyChanges()">{{ 'ACCOUNT.SAVE_PRIVACY' | translate:'Guardar privacidad' }}</ion-button>
         }
         <div class="panic-pin-box">
           <div class="panic-pin-heading">

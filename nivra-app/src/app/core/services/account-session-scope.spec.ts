@@ -111,4 +111,15 @@ describe('Account request isolation and refresh cost', () => {
     expect(session().user.id).toBe('owner-a');
     expect(updateUser).not.toHaveBeenCalled();
   });
+  it('keeps the latest authoritative expiration when an older read resolves last', async () => {
+    const old = service.refreshPrivacy();
+    const current = service.refreshPrivacy(true);
+    requests[1].response.next({ defaultMessageTtlSeconds: null });
+    await current;
+    requests[0].response.next({ defaultMessageTtlSeconds: 3600 });
+    await old;
+    expect(service.effectivePrivacy()?.defaultMessageTtlSeconds).toBeNull();
+    expect(session().user.privacySettings.defaultMessageTtlSeconds).toBeNull();
+    expect(updateUser).toHaveBeenCalledTimes(1);
+  });
 });
