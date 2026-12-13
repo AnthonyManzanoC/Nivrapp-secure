@@ -2,6 +2,7 @@ package com.nivra.app;
 
 import android.app.Activity;
 import android.app.ActivityManager;
+import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -112,7 +113,9 @@ public class NivraNativePlugin extends Plugin {
     private static final int GCM_TAG_LENGTH_BITS = 128;
     private static final Object SECURE_SECRET_LOCK = new Object();
     private static final int MAX_DEVICE_CONTACTS = 5000;
-    private static WeakReference<NivraNativePlugin> activePlugin = new WeakReference<>(null);
+    private static final String EVENT_FOREGROUND_PUSH = "nativeForegroundPush";
+    private static final String EVENT_PUSH_MESSAGES_DELETED = "nativePushMessagesDeleted";
+    private static volatile WeakReference<NivraNativePlugin> activePlugin = new WeakReference<>(null);
     private static final List<JSObject> pendingCallActions = new ArrayList<>();
     private static final List<JSObject> pendingShareIntents = new ArrayList<>();
     private static final Set<String> knownSharedUris = new HashSet<>();
@@ -130,8 +133,36 @@ public class NivraNativePlugin extends Plugin {
     private NativeAppUpdateManager appUpdateManager;
 
     public static boolean isActivityVisible() {
-        NivraNativePlugin plugin = activePlugin == null ? null : activePlugin.get();
+        NivraNativePlugin plugin = activePlugin.get();
         return plugin != null && plugin.activityResumed;
+    }
+
+    static boolean deliverForegroundPush(Context context, Map<String, String> data) {
+        JSObject payload = new JSObject();
+        for (Map.Entry<String, String> entry : data.entrySet()) payload.put(entry.getKey(), entry.getValue());
+        return publishForegroundPush(context, EVENT_FOREGROUND_PUSH, new JSObject().put("data", payload));
+    }
+
+    static void publishPushMessagesDeleted(Context context) {
+        publishForegroundPush(context, EVENT_PUSH_MESSAGES_DELETED, new JSObject());
+    }
+
+    private static boolean publishForegroundPush(Context context, String event, JSObject payload) {
+        NivraNativePlugin plugin = activePlugin.get();
+        if (plugin == null || !plugin.activityResumed) return false;
+        Activity activity = plugin.getActivity();
+        if (!(activity instanceof MainActivity)) return false;
+        PowerManager power = context.getSystemService(PowerManager.class);
+        KeyguardManager keyguard = context.getSystemService(KeyguardManager.class);
+        synchronized (plugin) {
+            if (!NivraPushDisplayPolicy.canUseForeground(
+                plugin.activityResumed, ((MainActivity) activity).isNivraWindowFocused(),
+                power != null && power.isInteractive(), keyguard == null || keyguard.isKeyguardLocked(),
+                plugin.hasListeners(event))) return false;
+            // Background deliveries belong to Android. Never replay them when the WebView binds later.
+            plugin.notifyListeners(event, payload);
+            return true;
+        }
     }
     private boolean raiseTalkEnabled;
     private boolean phoneNear;
@@ -189,8 +220,27 @@ public class NivraNativePlugin extends Plugin {
     @Override
     @PluginMethod(returnType = PluginMethod.RETURN_NONE)
     public void addListener(PluginCall call) {
-        super.addListener(call);
+        synchronized (this) {
+            super.addListener(call);
+        }
         if ("nativeCallAction".equals(call.getString("eventName"))) flushPendingCallActions();
+    }
+
+    @Override
+    @PluginMethod(returnType = PluginMethod.RETURN_NONE)
+    public synchronized void removeListener(PluginCall call) {
+        super.removeListener(call);
+    }
+
+    @Override
+    @PluginMethod(returnType = PluginMethod.RETURN_PROMISE)
+    public synchronized void removeAllListeners(PluginCall call) {
+        super.removeAllListeners(call);
+    }
+
+    @Override
+    public synchronized void removeAllListeners() {
+        super.removeAllListeners();
     }
 
     @Override

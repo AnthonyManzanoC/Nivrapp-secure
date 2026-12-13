@@ -31,14 +31,22 @@ test('renewal enumerates both encrypted accounts and checks each account generat
   assert.match(registry, /enqueueRegistration\(context, ExistingWorkPolicy\.REPLACE\)/);
 });
 
-test('inactive delivery offers only explicit scoped actions and never opens a full-screen UI on receipt', () => {
+test('inactive delivery stays in Android while the focused active account can use a live listener', () => {
   const messaging = read('NivraMessagingService');
-  assert.match(messaging, /if \(active && isAppInForeground\(\)\) return/);
-  assert.match(messaging, /if \(active\) NivraNativePlugin\.showIncomingCallNotification\(this, data\);\s*else showNotification/);
+  assert.match(messaging, /if \(active && NivraNativePlugin\.deliverForegroundPush\(this, data\)\) return/);
+  assert.match(messaging, /if \(incoming && active\) NivraNativePlugin\.showIncomingCallNotification\(this, data\);\s*else showNotification/);
+  assert.match(messaging, /retireForWipe\(this, data\);\s*super\.onMessageReceived\(remoteMessage\)/);
+  assert.equal(messaging.match(/super\.onMessageReceived\(remoteMessage\)/g)?.length, 1);
   assert.match(messaging, /NivraOngoingCallService\.stopScopeCall/);
   assert.match(messaging, /openIntent\(remoteMessage, data, "accept", id\)/);
   assert.match(messaging, /openIntent\(remoteMessage, data, "decline", id\)/);
   const plugin = read('NivraNativePlugin');
+  const foreground = plugin.slice(plugin.indexOf('private static boolean publishForegroundPush'), plugin.indexOf('private boolean raiseTalkEnabled'));
+  assert.match(foreground, /isNivraWindowFocused\(\)/);
+  assert.match(foreground, /power\.isInteractive\(\)/);
+  assert.match(foreground, /keyguard\.isKeyguardLocked\(\)/);
+  assert.match(foreground, /plugin\.hasListeners\(event\)/);
+  assert.match(foreground, /plugin\.notifyListeners\(event, payload\)/);
   const handler = plugin.slice(plugin.indexOf('public static boolean handleCallIntent(Context'), plugin.indexOf('public static boolean handleShareIntent'));
   assert.doesNotMatch(handler, /mappedAction = "open";\s*JSObject route/);
   assert.doesNotMatch(handler, /notifyListeners\("nativeCallAction"/);
@@ -63,6 +71,9 @@ test('cold and live push taps use a durable recipient-scoped metadata-only recor
   assert.match(route, /route\.put\("nivraIntentId", intentId\)/);
   assert.match(route, /notifyListeners\("nativePushIntent", event, true\)/);
   assert.match(read('MainActivity'), /handleCallIntent\(this, getIntent\(\)\)/);
+  const push = fs.readFileSync(path.join(__dirname, '..', 'nivra-app', 'src', 'app', 'core', 'services', 'push.service.ts'), 'utf8');
+  assert.match(push, /nativeDevice\.addPushIntentListener\(/);
+  assert.match(push, /if \(Capacitor\.getPlatform\(\) !== 'android'\) \{\s*await FirebaseMessaging\.addListener\('notificationActionPerformed'/);
   for (const method of ['syncPushRegistrations', 'getPendingPushAccountWipes', 'acknowledgePushAccountWipe', 'getPendingPushIntent', 'clearPendingPushIntent']) {
     assert.match(plugin, new RegExp(`public void ${method}\\(PluginCall call\\)`));
   }

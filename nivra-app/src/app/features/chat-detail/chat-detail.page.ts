@@ -747,7 +747,10 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     const session = this.auth.session();
     return JSON.stringify([session?.user.id, session?.device.id, this.auth.sessionGeneration?.(), this.conversation()?.id, this.composerGeneration]);
   }
-  scheduledTexts() { return this.textOutbox.forConversation(this.conversation()?.id ?? '').filter(entry => entry.scheduledFor && !entry.scheduleStartedAt); }
+  scheduledTexts() {
+    return this.textOutbox.forConversation(this.conversation()?.id ?? '')
+      .filter(entry => entry.scheduledFor && !entry.scheduleStartedAt && !this.textOutbox.isRetiring(entry));
+  }
   async scheduleText(at: number): Promise<void> { if (this.canScheduleText()) await this.send(at); }
   async cancelScheduledText(id: string): Promise<void> {
     if (this.privateChatLocked() || !this.scheduledTexts().some(entry => entry.id === id)) return;
@@ -800,7 +803,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   failedTextAttempt(): TextSendAttempt | null {
     const session = this.auth.session(); const conversation = this.conversation();
     if (!session || !conversation || this.privateChatLocked()) return null;
-    const entry = this.textOutbox.forConversation(conversation.id).find(row => row.blocked
+    const entry = this.textOutbox.forConversation(conversation.id).find(row => row.blocked && !this.textOutbox.isRetiring(row)
       && row.senderUserId === session.user.id && row.senderDeviceId === session.device.id);
     return entry ? { message: entry, text: entry.payload.text || '', policy: {}, userId: session.user.id,
       deviceId: session.device.id, generation: this.composerGeneration } : null;
@@ -810,21 +813,33 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     const conversation = this.conversation();
     if (!conversation || this.privateChatLocked()) return '';
     const entry = this.textOutbox.forConversation(conversation.id).find(row => !row.scheduledFor || row.scheduleStartedAt);
-    return entry && !entry.blocked ? this.textOutbox.failureMessage(entry) : '';
+    return entry && (!entry.blocked || this.textOutbox.isRetiring(entry)) ? this.textOutbox.failureMessage(entry) : '';
   }
 
   async retryFailedText(): Promise<void> {
     const attempt = this.failedTextAttempt();
     const conversation = this.conversation();
     if (!attempt || !conversation || this.sending || this.isBlocked() || !this.canSendMessages()) return;
+    this.textQueueError = '';
     try { await this.textOutbox.retry(attempt.message.id); }
-    catch { this.textQueueError = 'No se pudo reintentar el mensaje pendiente.'; }
+    catch (error) {
+      if (this.composerContextCurrent(conversation.id, attempt.userId, attempt.deviceId, attempt.generation)) {
+        this.textQueueError = error instanceof Error ? error.message : 'No se pudo reintentar el mensaje pendiente.';
+      }
+    }
   }
 
-  discardFailedText(): void {
+  async discardFailedText(): Promise<void> {
     if (this.sending) return;
     const attempt = this.failedTextAttempt();
-    if (attempt) void this.textOutbox.discard(attempt.message.id).catch(() => { this.textQueueError = 'No se pudo eliminar el mensaje pendiente.'; });
+    if (!attempt) return;
+    this.textQueueError = '';
+    try { await this.textOutbox.discard(attempt.message.id); }
+    catch (error) {
+      if (this.composerContextCurrent(attempt.message.conversationId, attempt.userId, attempt.deviceId, attempt.generation)) {
+        this.textQueueError = error instanceof Error ? error.message : 'No se pudo eliminar el mensaje pendiente.';
+      }
+    }
   }
 
   private displayedMessages(): ChatMessageVm[] {
@@ -834,8 +849,8 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     const queued = this.textOutbox.forConversation(conversation.id);
     if (!queued.length) return confirmed;
     const confirmedIds = new Set(this.chat.selectedMessages().filter(message => message.mine).map(message => message.clientMessageId));
-    const pending = queued.filter(row => (!row.scheduledFor || row.scheduleStartedAt) && row.senderUserId === session.user.id
-      && row.senderDeviceId === session.device.id && !confirmedIds.has(row.clientMessageId));
+    const pending = queued.filter(row => (!row.scheduledFor || row.scheduleStartedAt) && !this.textOutbox.isRetiring(row)
+      && row.senderUserId === session.user.id && row.senderDeviceId === session.device.id && !confirmedIds.has(row.clientMessageId));
     return pending.length ? [...confirmed, ...pending] : confirmed;
   }
 

@@ -94,6 +94,17 @@ describe('encrypted browser history transaction boundaries', () => {
     expect(await db.getAll('messages')).toEqual([]);
     expect(await db.getAll('localVaultKeys')).toEqual([]);
   });
+  it('verifies an encrypted cancellation after expiry without exposing the message in ordinary history', async () => {
+    const scope = 'alice:text-outbox:v1:phone';
+    const expired = { ...message('1', 'retained until cleanup'), expiresAt: new Date(Date.now() - 10_000).toISOString(), abandoning: true };
+    await service.putMessages(scope, [expired]);
+    expect(await service.messageById(scope, 'conversation', expired.id)).toBeNull();
+    expect(await service.outboxMessageById(scope, 'conversation', expired.id)).toEqual(jasmine.objectContaining(expired));
+    expect(await service.outboxMessageById('bob:text-outbox:v1:phone', 'conversation', expired.id)).toBeNull();
+    await expectAsync(service.outboxMessageById('alice', 'conversation', expired.id)).toBeRejected();
+    expect(JSON.stringify(await db.getAll('messages'))).not.toContain('retained until cleanup');
+  });
+
   it('restores only the requested encrypted outbox scope without exposing queued text in IndexedDB', async () => {
     const scope = 'alice:text-outbox:v1:phone';
     const other = 'bob:text-outbox:v1:phone';

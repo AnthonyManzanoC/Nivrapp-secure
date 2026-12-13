@@ -1,6 +1,7 @@
 package com.nivra.app;
 
 import android.Manifest;
+import android.app.Notification;
 import android.app.NotificationManager;
 import android.content.Context;
 import android.content.Intent;
@@ -17,6 +18,7 @@ import androidx.test.core.app.ActivityScenario;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 import com.google.firebase.messaging.RemoteMessage;
+import io.capawesome.capacitorjs.plugins.firebase.messaging.FirebaseMessagingPlugin;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Before;
@@ -145,6 +147,61 @@ public class IncomingCallExperienceInstrumentedTest {
         } finally {
             NivraNativePlugin.clearIncomingCallNotification(context, callId, user, device);
         }
+    }
+
+    @Test public void closedAppPostsOnlyFreshScopedMessageAndDoesNotRetainItForWebView() throws Exception {
+        incoming("Voice", false); // Seed an encrypted registration last confirmed four days ago.
+        assertFalse(NivraNativePlugin.isActivityVisible());
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            InstrumentationRegistry.getInstrumentation().getUiAutomation().grantRuntimePermission(
+                context.getPackageName(), Manifest.permission.POST_NOTIFICATIONS);
+        }
+
+        class AttachedMessagingService extends NivraMessagingService {
+            void attach(Context application) { attachBaseContext(application); }
+        }
+        AttachedMessagingService receiver = new AttachedMessagingService();
+        receiver.attach(context);
+        NotificationManager notifications = context.getSystemService(NotificationManager.class);
+        String tag = NivraPushScopePolicy.notificationTag(user, device);
+        String messageTag = "fixture-" + java.util.UUID.randomUUID();
+        int id = Math.abs(messageTag.hashCode());
+        long now = System.currentTimeMillis();
+        RemoteMessage retained = FirebaseMessagingPlugin.lastRemoteMessage;
+        FirebaseMessagingPlugin.lastRemoteMessage = null;
+        try {
+            receiver.onMessageReceived(message(messageTag, "another-device", now + 60_000));
+            receiver.onMessageReceived(message(messageTag, device, now - 1));
+            SystemClock.sleep(150);
+            assertFalse(java.util.Arrays.stream(notifications.getActiveNotifications()).anyMatch(item -> item.getId() == id));
+
+            receiver.onMessageReceived(message(messageTag, device, now + 60_000));
+            long deadline = SystemClock.elapsedRealtime() + 8_000;
+            do {
+                for (android.service.notification.StatusBarNotification item : notifications.getActiveNotifications()) {
+                    if (!tag.equals(item.getTag()) || item.getId() != id) continue;
+                    assertEquals("Nuevo mensaje privado", item.getNotification().extras.getCharSequence(Notification.EXTRA_TEXT).toString());
+                    assertNull(FirebaseMessagingPlugin.lastRemoteMessage);
+                    return;
+                }
+                SystemClock.sleep(100);
+            } while (SystemClock.elapsedRealtime() < deadline);
+            fail("The system did not post the private message notification");
+        } finally {
+            notifications.cancel(tag, id);
+            FirebaseMessagingPlugin.lastRemoteMessage = retained;
+        }
+    }
+
+    private RemoteMessage message(String tag, String recipientDevice, long expiry) {
+        return new RemoteMessage.Builder("synthetic-recipient")
+            .addData("type", "message")
+            .addData("tag", tag)
+            .addData("recipientUserId", user)
+            .addData("recipientDeviceId", recipientDevice)
+            .addData("body", "Contenido que Android no debe mostrar")
+            .addData("expiresAt", Long.toString(expiry))
+            .build();
     }
 
     @Test public void videoScreenHasItsOwnAnswerActionAndPrivacyRedactsCaller() throws Exception {

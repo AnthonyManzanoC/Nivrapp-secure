@@ -11,7 +11,7 @@ describe('durable text outbox', () => {
   let generation: ReturnType<typeof signal<number>>;
   let online:jasmine.Spy;
   const key = (scope: string, id: string) => scope + '/' + id;
-  const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+  const settle = async () => { for (let i = 0; i < 32; i++) await Promise.resolve(); };
   function open() {
     TestBed.configureTestingModule({ providers: [
       { provide: AuthService, useValue: { session, sessionGeneration: generation } },
@@ -19,7 +19,7 @@ describe('durable text outbox', () => {
       { provide: LocalHistoryService, useValue: {
         outboxMessages: async (scope: string) => [...disk].filter(([id]) => id.startsWith(scope + '/')).map(([, row]) => structuredClone(row)),
         putMessages: async (scope: string, rows: any[]) => rows.forEach(row => disk.set(key(scope, row.id), structuredClone(row))),
-        messageById: async (scope: string, _chat: string, id: string) => structuredClone(disk.get(key(scope, id))),
+        outboxMessageById: async (scope: string, _chat: string, id: string) => structuredClone(disk.get(key(scope, id)) ?? null),
         removeMessage: async (scope: string, _chat: string, id: string) => { disk.delete(key(scope, id)); },
         removeConversationMessages: async (scope: string, chat: string) => {
           for (const [id, row] of disk) if (id.startsWith(scope + '/') && row.conversationId === chat) disk.delete(id);
@@ -288,6 +288,42 @@ describe('durable text outbox', () => {
     session.set({ user: { id: 'bob' }, device: { id: 'phone-b' } }); TestBed.flushEffects(); await settle();
     expect(service.entries()).toEqual([]); expect(disk.size).toBe(1);
   });
+  it('recovers a retry-metadata storage failure without blocking another chat', async () => {
+    const service = open();
+    const send = jasmine.createSpy().and.rejectWith({ status: 0 });
+    const history = TestBed.inject(LocalHistoryService);
+    const write = history.putMessages.bind(history);
+    const unreliable = spyOn(history, 'putMessages').and.callFake(async (scope, rows, isCurrent) => {
+      if (rows[0].payload.text === 'Primero' && (rows[0] as { attempts?: number }).attempts) throw Error('Temporary storage error');
+      await write(scope, rows, isCurrent);
+    });
+    service.configure(send, () => true); await settle();
+    const original = await service.enqueue({ id: 'chat' } as any, 'Primero'); await settle();
+    expect(service.entries()[0].lastFailure).toBe('storage');
+    expect(service.storageError()).toBe('');
+    expect(disk.size).toBe(1);
+    send.and.resolveTo({});
+    await service.enqueue({ id: 'other' } as any, 'Otro chat'); await settle();
+    expect(service.entries().map(row => row.id)).toEqual([original.id]);
+    unreliable.and.callFake(write);
+    await service.retry(original.id); await settle();
+    expect(send.calls.mostRecent().args[0].clientMessageId).toBe(original.clientMessageId);
+    expect(service.entries()).toEqual([]);
+    expect(disk.size).toBe(0);
+  });
+
+  it('does not discard the encryption packet until the cancellation marker is durably stored', async () => {
+    const service = open(), abandon = jasmine.createSpy().and.resolveTo();
+    online.and.returnValue(false);
+    service.configure(jasmine.createSpy(), () => true, undefined, abandon); await settle();
+    const original = await service.enqueue({ id: 'chat' } as any, 'Conservar al fallar guardado');
+    spyOn(TestBed.inject(LocalHistoryService), 'putMessages').and.resolveTo();
+    await expectAsync(service.discard(original.id)).toBeRejected();
+    expect(abandon).not.toHaveBeenCalled();
+    expect(service.entries()[0].abandoning).toBeUndefined();
+    expect(disk.size).toBe(1);
+  });
+
   it('never reports local acceptance if storage silently failed to save the text', async () => {
     const service = open(); service.configure(() => new Promise(() => undefined), () => true); await settle();
     const history = TestBed.inject(LocalHistoryService); spyOn(history, 'putMessages').and.resolveTo();
@@ -394,7 +430,7 @@ describe('durable text outbox', () => {
     online.and.returnValue(false);service.configure(send,()=>true,undefined,abandon);await settle();
     const expired=await service.enqueue({id:'chat'} as any,'Caduca',{ttlSeconds:1});
     const retained=await service.enqueue({id:'other-chat'} as any,'Conservar');now+=2000;
-    service.configure(send,()=>false,undefined,abandon);online.and.returnValue(true);service.wake();await settle();
+    service.configure(send,()=>false,undefined,abandon);service.wake();await settle();
     expect(abandon.calls.mostRecent().args[0].clientMessageId).toBe(expired.clientMessageId);expect(send).not.toHaveBeenCalled();
     expect(service.entries().map(row=>row.id)).toEqual([retained.id]);
   });

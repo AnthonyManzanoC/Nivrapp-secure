@@ -18,7 +18,7 @@ export interface QueuedText extends ChatMessageVm {
   queueOrder: number;
   lastStatus?: number;
   failureSchema?: number;
-  lastFailure?: 'recipient-keys' | 'encryption' | 'protocol' | 'queue-full' | 'identity' | 'network' | 'server' | 'rate-limit' | 'authorization' | 'unknown';
+  lastFailure?: 'recipient-keys' | 'encryption' | 'protocol' | 'queue-full' | 'identity' | 'network' | 'server' | 'rate-limit' | 'authorization' | 'storage' | 'cleanup' | 'unknown';
 }
 @Injectable({ providedIn: 'root' })
 export class TextOutboxService {
@@ -115,6 +115,10 @@ export class TextOutboxService {
     });
   }
   forConversation(id: string): QueuedText[] { return this.entries().filter(entry => entry.conversationId === id); }
+
+  isRetiring(entry: QueuedText, now = Date.now()): boolean {
+    return Boolean(entry.abandoning || (entry.expiresAt && Date.parse(entry.expiresAt) <= now));
+  }
   /** Freeze the relative TTL only after encryption is ready, immediately before its first HTTP send. */
   startScheduledDelivery(id: string): Promise<string | null> {
     const scope = this.scope, epoch = this.epoch, generation = this.auth.sessionGeneration?.();
@@ -162,14 +166,19 @@ export class TextOutboxService {
     }
   }
   async retry(id: string): Promise<void> {
+    const scope = this.scope, epoch = this.epoch;
     const confirmed = this.entries().find(row => row.id === id && this.acknowledged.has(id));
-    if (confirmed) return this.acknowledge(confirmed, this.scope, this.epoch);
+    if (confirmed) return this.acknowledge(confirmed, scope, epoch);
     await this.mutate(async () => {
-      const entry = this.entries().find(row => row.id === id); if (!entry) return;
-      if (this.acknowledged.has(id)) return;
-      const epoch = this.epoch;
+      this.assertScope(scope, epoch);
+      const entry = this.entries().find(row => row.id === id);
+      if (!entry || this.acknowledged.has(id)) return;
+      if (this.isRetiring(entry)) {
+        if (this.running.get(scope + ':' + entry.conversationId) !== id) await this.retire(entry, scope, epoch);
+        return;
+      }
       const next = { ...entry, blocked: false, retryAt: 0, lastFailure: undefined };
-      await this.persist(this.scope, next);
+      await this.persist(scope, next);
       if (epoch === this.epoch) this.entries.update(rows => rows.map(row => row.id === id ? next : row));
     });
     this.wake();
@@ -201,7 +210,10 @@ export class TextOutboxService {
     const queued = this.entries().find(row => row.id === entry.id);
     if (!queued) return '';
     if (this.acknowledged.has(queued.id)) return 'El servidor recibió este mensaje. Falta limpiar su copia en la cola de este equipo.';
-    if(queued.abandoning)return 'Cancelando este mensaje en el almacenamiento cifrado. No se volverá a enviar desde esta cola.';
+    if (this.isRetiring(queued)) return queued.abandoning
+      ? 'Cancelación pendiente de limpieza en el almacenamiento cifrado.'
+      : 'El mensaje caducó. Nivra lo está retirando de la cola cifrada.';
+    if (queued.lastFailure === 'storage') return 'El mensaje sigue guardado. Vuelve a intentar cuando el almacenamiento cifrado esté disponible.';
     if (queued.scheduledFor && !queued.scheduleStartedAt) return Date.parse(queued.scheduledFor) > Date.now()
       ? 'Programado en este dispositivo. Se enviará con esta cuenta abierta, desbloqueada y con conexión.'
       : 'Hora programada alcanzada. Esperando que esta cuenta y el chat estén abiertos y desbloqueados, con conexión y el cifrado preparado.';
@@ -220,7 +232,8 @@ export class TextOutboxService {
     }
   }
   wake(): void {
-    if (!this.sender || !this.scope || this.sessionGeneration !== this.auth.sessionGeneration?.() || this.appLock.isContentLocked() || navigator.onLine === false || document.visibilityState === 'hidden') return;
+    if (!this.sender || !this.scope || this.sessionGeneration !== this.auth.sessionGeneration?.() || this.appLock.isContentLocked() || document.visibilityState === 'hidden') return;
+    const online = navigator.onLine !== false;
     const heads = new Map<string, QueuedText>();
     const now = Date.now();
     for (const entry of this.entries()) {
@@ -235,8 +248,9 @@ export class TextOutboxService {
     for (const entry of heads.values()) {
       if (active >= concurrency) break;
       const key = scopePrefix + entry.conversationId;
-      const retiring = entry.abandoning || !!entry.expiresAt && Date.parse(entry.expiresAt) <= now;
-      if (this.running.has(key) || this.paused.has(key) || entry.retryAt > now || !retiring && (entry.blocked || !this.allowed(entry))) continue;
+      const retiring = this.isRetiring(entry, now);
+      const waiting = entry.retryAt > now && (!retiring || entry.lastFailure === 'cleanup');
+      if (this.running.has(key) || this.paused.has(key) || waiting || (!retiring && (!online || entry.blocked || !this.allowed(entry)))) continue;
       this.running.set(key, entry.id);
       active++;
       const task = this.deliver(entry, this.scope, this.epoch).finally(() => { this.running.delete(key); this.tasks.delete(key); this.wake(); });
@@ -244,10 +258,21 @@ export class TextOutboxService {
     }
   }
   private async deliver(entry: QueuedText, scope: string, epoch: number): Promise<void> {
+    if (this.isRetiring(entry)) {
+      await this.mutate(async () => {
+        try {
+          await this.retire(entry, scope, epoch);
+        } catch {
+          if (epoch !== this.epoch || this.acknowledged.has(entry.id)) return;
+          this.entries.update(rows => rows.map(row => row.id === entry.id ? {
+            ...row, blocked: true, lastFailure: 'cleanup', attempts: row.attempts + 1,
+            retryAt: Date.now() + this.network.retryDelayMs(row.attempts, 2000, 60000),
+          } : row));
+        }
+      });
+      return;
+    }
     try {
-      if (entry.abandoning||entry.expiresAt && Date.parse(entry.expiresAt) <= Date.now()) {
-        await this.mutate(()=>this.retire(entry,scope,epoch)); return;
-      }
       await this.sender!(structuredClone(entry));
     } catch (error) {
       await this.mutate(() => this.recordFailure(entry.id, scope, epoch, error));
@@ -276,8 +301,7 @@ export class TextOutboxService {
       if (epoch === this.epoch && !this.acknowledged.has(id)) this.entries.update(rows => rows.map(row => row.id === entry.id ? next : row));
     } catch {
       if (epoch === this.epoch && !this.acknowledged.has(id)) {
-        this.storageError.set('No se pudo guardar el estado de la cola. Los mensajes originales se conservaron.');
-        this.entries.update(rows => rows.map(row => row.id === entry.id ? { ...row, blocked: true } : row));
+        this.entries.update(rows => rows.map(row => row.id === entry.id ? { ...next, blocked: true, lastFailure: 'storage' } : row));
       }
     }
   }
@@ -325,8 +349,13 @@ export class TextOutboxService {
   }
   private async persist(scope: string, entry: QueuedText): Promise<void> {
     await this.history.putMessages(scope, [entry]);
-    const saved = await this.history.messageById(scope, entry.conversationId, entry.id);
-    if (!saved || saved.decryptError || JSON.stringify(saved.payload) !== JSON.stringify(entry.payload)) throw new Error('No se pudo confirmar el guardado local cifrado.');
+    const saved = await this.history.outboxMessageById(scope, entry.conversationId, entry.id) as QueuedText | null;
+    if (!saved || saved.decryptError || saved.attempts !== entry.attempts || saved.retryAt !== entry.retryAt ||
+        saved.blocked !== entry.blocked || saved.abandoning !== entry.abandoning || saved.lastStatus !== entry.lastStatus ||
+        saved.lastFailure !== entry.lastFailure || saved.failureSchema !== entry.failureSchema ||
+        JSON.stringify(saved.payload) !== JSON.stringify(entry.payload)) {
+      throw new Error('No se pudo confirmar el guardado local cifrado.');
+    }
   }
   private binding(entry: QueuedText): string {
     const fields = [entry.scheduledFor ? 2 : 1, entry.senderUserId, entry.senderDeviceId, entry.id, entry.clientMessageId,
@@ -345,8 +374,10 @@ export class TextOutboxService {
       && entry.expiresAt === (entry.scheduledTtlSeconds ? new Date(Date.parse(entry.scheduleStartedAt) + entry.scheduledTtlSeconds * 1000).toISOString() : null);
   }
   private resumeNetwork(): void {
-    if (navigator.onLine === false || document.visibilityState === 'hidden') return;
-    this.entries.update(rows => rows.map(row => !row.blocked && row.lastStatus === 0 ? { ...row, retryAt: 0 } : row));
+    if (document.visibilityState === 'hidden') return;
+    if (navigator.onLine !== false) {
+      this.entries.update(rows => rows.map(row => !row.blocked && row.lastStatus === 0 ? { ...row, retryAt: 0 } : row));
+    }
     this.wake();
   }
   private acknowledge(entry: QueuedText, scope: string, epoch: number): Promise<void> {
@@ -357,7 +388,7 @@ export class TextOutboxService {
     const operation = this.mutate(async () => {
       try {
         // The server may accept an in-flight send while the owning view or session is closing.
-        await this.history.removeMessage(scope, entry.conversationId, entry.id);
+        await this.removeStoredEntry(entry, scope);
         if (scope === this.scope) {
           await this.restoring;
           if (scope === this.scope) this.forgetEntry(entry.id);
@@ -375,16 +406,18 @@ export class TextOutboxService {
     this.confirming.set(entry.id, operation);
     return operation;
   }
-  private async removeConfirmed(entry: QueuedText, scope: string, epoch: number): Promise<void> {
+  private async removeStoredEntry(entry: QueuedText, scope: string): Promise<void> {
     await this.history.removeMessage(scope, entry.conversationId, entry.id);
-    if (epoch === this.epoch) this.forgetEntry(entry.id);
+    if (await this.history.outboxMessageById(scope, entry.conversationId, entry.id)) {
+      throw new Error('No se pudo confirmar la limpieza de la cola cifrada.');
+    }
   }
   private forgetEntry(id: string): void {
     this.acknowledged.delete(id);
     this.entries.update(rows => rows.filter(row => row.id !== id));
   }
   private assertScope(scope:string,epoch:number):void{
-    if(scope!==this.scope||epoch!==this.epoch||this.sessionGeneration!==this.auth.sessionGeneration?.()||this.appLock.isContentLocked())throw Error('La cuenta cambió durante la cancelación.');
+    if(scope!==this.scope||epoch!==this.epoch||this.sessionGeneration!==this.auth.sessionGeneration?.()||this.appLock.isContentLocked())throw Error('La cuenta cambió o se bloqueó durante la operación.');
   }
   private async retire(entry:QueuedText,scope:string,epoch:number):Promise<void>{
     this.assertScope(scope,epoch);
@@ -392,7 +425,8 @@ export class TextOutboxService {
     const next=entry.abandoning?entry:{...entry,abandoning:true,blocked:true};
     if(!entry.abandoning){await this.persist(scope,next);this.assertScope(scope,epoch);this.entries.update(rows=>rows.map(row=>row.id===entry.id?next:row));}
     await this.abandonEntry?.(structuredClone(next));this.assertScope(scope,epoch);
-    await this.removeConfirmed(next,scope,epoch);
+    await this.removeStoredEntry(next, scope);
+    if (epoch === this.epoch) this.forgetEntry(next.id);
   }
   private mutate<T>(action: () => Promise<T>): Promise<T> {
     const operation = this.serial.then(action); this.serial = operation.catch(() => undefined); return operation;

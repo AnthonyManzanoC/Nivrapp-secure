@@ -2,6 +2,7 @@ import { signal } from '@angular/core';
 import { fakeAsync, tick, flushMicrotasks } from '@angular/core/testing';
 import { ChatDetailPage } from './chat-detail.page';
 import { ChatService } from '../../core/services/chat.service';
+import { TextOutboxService } from '../../core/services/text-outbox.service';
 import { threadHistoryForDevice } from './chat-thread.helpers';
 
 describe('Nonblocking durable text composer', () => {
@@ -19,7 +20,8 @@ describe('Nonblocking durable text composer', () => {
     Object.assign(page, { auth: { session }, conversation: () => ({ id: 'chat', participants: [] }),
       chat: { selectedMessages: confirmed, sendTyping: jasmine.createSpy().and.resolveTo() },
       threadHistory: () => threadHistoryForDevice(confirmed(), session().device.createdAt),
-      textOutbox: { enqueue, forConversation: () => pending(), retry: jasmine.createSpy().and.resolveTo(), discard: jasmine.createSpy().and.resolveTo() },
+      textOutbox: { enqueue, forConversation: () => pending(), retry: jasmine.createSpy().and.resolveTo(), discard: jasmine.createSpy().and.resolveTo(),
+        isRetiring: TextOutboxService.prototype.isRetiring, failureMessage: () => 'Caducado' },
       privateChatLocked: locked, composerGeneration: 0, destroyed: false, sending: false, textSaving: false, textQueueError: '', draft: ' Hola ', attachmentError: '',
       canSendMessages: () => true, isBlocked: () => false, currentPolicy: () => ({ ttlSeconds: null }),
       scrollBottom: jasmine.createSpy(), tr: (_key: string, fallback: string) => fallback,
@@ -88,6 +90,17 @@ describe('Nonblocking durable text composer', () => {
     expect(h.page.failedTextAttempt()?.text).toBe('Hola');
     h.page.draft = 'Siguiente'; await h.page.send(); expect(h.enqueue).toHaveBeenCalledTimes(2);
     await h.page.retryFailedText(); expect(h.page.textOutbox.retry).toHaveBeenCalledWith(h.pending()[0].id);
+  });
+  it('hides expired text and its resend actions while keeping the draft available', async () => {
+    const h = harness(); await h.page.send();
+    h.pending.update(rows => rows.map(row => ({ ...row, blocked: true, expiresAt: new Date(Date.now() - 1000).toISOString() })));
+    h.page.draft = 'Siguiente';
+    expect(h.page.displayedMessages()).toEqual([]);
+    expect(h.page.failedTextAttempt()).toBeNull();
+    expect(h.page.pendingTextStatus()).toBe('Caducado');
+    await h.page.retryFailedText();
+    expect(h.page.textOutbox.retry).not.toHaveBeenCalled();
+    expect(h.page.draft).toBe('Siguiente');
   });
   it('closes the chat view through the menu without deleting chat data or pending sends', async () => {
     const h = harness(); h.page.chatMenuOpen = true;

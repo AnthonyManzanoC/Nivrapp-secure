@@ -125,6 +125,13 @@ export class PushService {
         if (this.isCurrentRecipient(event.data!)) await this.nativeDevice.clearPendingPushIntent(event.data?.['nivraIntentId']);
       }).catch(() => undefined);
     }).catch(() => undefined);
+    void this.nativeDevice.addForegroundPushListener?.(event => {
+      void this.handlePushData(event.data, 'native-fcm').catch(() => undefined);
+    }).then(async handle => {
+      if (!handle) return;
+      if (this.destroyRef.destroyed) await handle.remove();
+      else this.destroyRef.onDestroy(() => void handle.remove());
+    }).catch(() => undefined);
     effect(() => {
       const session = this.auth.session();
       const pushScope = this.pushScope();
@@ -819,9 +826,12 @@ export class PushService {
     await FirebaseMessaging.addListener('notificationReceived', (event) => {
       void this.handleNativeNotification(event.notification).catch(() => undefined);
     });
-    await FirebaseMessaging.addListener('notificationActionPerformed', (event) => {
-      void this.handleNativeNotification(event.notification, event.actionId || 'tap').catch(() => undefined);
-    });
+    // Android validates and persists notification intents in NivraNative before routing.
+    if (Capacitor.getPlatform() !== 'android') {
+      await FirebaseMessaging.addListener('notificationActionPerformed', (event) => {
+        void this.handleNativeNotification(event.notification, event.actionId || 'tap').catch(() => undefined);
+      });
+    }
     this.nativeBound = true;
   }
 

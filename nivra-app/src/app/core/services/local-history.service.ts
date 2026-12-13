@@ -339,30 +339,34 @@ export class LocalHistoryService {
   }
 
   async messageById(accountKey: string, conversationId: string, messageId: string): Promise<ChatMessageVm | null> {
-    if (!accountKey || !conversationId || !messageId) {
-      return null;
-    }
+    const record = await this.readMessageRecord(accountKey, conversationId, messageId);
+    return record && !this.isExpired(record, Date.now()) ? this.toChatMessage(accountKey, record) : null;
+  }
+
+  async outboxMessageById(accountKey: string, conversationId: string, messageId: string): Promise<ChatMessageVm | null> {
+    if (!accountKey.includes(':text-outbox:v1:')) throw new Error('Invalid outbox scope');
+    // The queue must verify its cancellation marker even after the message expires.
+    const record = await this.readMessageRecord(accountKey, conversationId, messageId, true);
+    return record ? this.toChatMessage(accountKey, record) : null;
+  }
+
+  private async readMessageRecord(accountKey: string, conversationId: string, messageId: string, requireStorage = false): Promise<StoredChatMessage | null> {
+    if (!accountKey || !conversationId || !messageId) return null;
     const key = this.messageStorageKey(accountKey, conversationId, messageId);
     const sqlite = await this.openNativeSqlite();
     if (sqlite) {
       const rows = await sqlite.query('SELECT record_json FROM local_messages WHERE key = ? LIMIT 1', [key]);
       const record = this.parseSqliteRecord<StoredChatMessage>(rows.values?.[0]);
-      if (!record || this.isExpired(record, Date.now())) {
-        return null;
-      }
-      return this.toChatMessage(accountKey, record);
+      if (requireStorage && rows.values?.length && !record) throw new Error('No se pudo leer la cola local cifrada.');
+      return record;
     }
     const db = await this.open();
     if (!db) {
+      if (requireStorage) throw new Error('No se pudo abrir la cola local cifrada.');
       return null;
     }
-    const record = await db.transaction(LOCAL_MESSAGE_STORE, 'readonly')
-      .objectStore(LOCAL_MESSAGE_STORE)
-      .get(key) as StoredChatMessage | undefined;
-    if (!record || this.isExpired(record, Date.now())) {
-      return null;
-    }
-    return this.toChatMessage(accountKey, record);
+    const record = await db.transaction(LOCAL_MESSAGE_STORE, 'readonly').objectStore(LOCAL_MESSAGE_STORE).get(key) as StoredChatMessage | undefined;
+    return record ?? null;
   }
 
   async accountKeysForUser(userId: string): Promise<string[]> {

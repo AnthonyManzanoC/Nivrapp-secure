@@ -155,6 +155,8 @@ export interface NivraNativePlugin {
   getDeviceContacts(options: { requestPermission?: boolean; limit?: number }): Promise<DeviceContactsResponse>;
   addListener(eventName: 'raiseGesture', listener: (event: RaiseGestureEvent) => void): Promise<PluginListenerHandle>;
   addListener(eventName: 'nativeCallAction', listener: (event: NativeCallActionEvent) => void): Promise<PluginListenerHandle>;
+  addListener(eventName: 'nativeForegroundPush', listener: (event: { data: Record<string, string> }) => void): Promise<PluginListenerHandle>;
+  addListener(eventName: 'nativePushMessagesDeleted', listener: () => void): Promise<PluginListenerHandle>;
   addListener(eventName: 'nativePushIntent', listener: (event: { data?: Record<string, string> }) => void): Promise<PluginListenerHandle>;
   addListener(eventName: 'nativeShareIntent', listener: (event: NativeShareIntent) => void): Promise<PluginListenerHandle>;
   addListener(eventName: 'nativeAppUpdateState', listener: (event: NativeAppUpdateState) => void): Promise<PluginListenerHandle>;
@@ -194,6 +196,12 @@ export class NativeDeviceService {
   }
   async addPushIntentListener(listener: (event: { data?: Record<string, string> }) => void): Promise<PluginListenerHandle | null> {
     return Capacitor.getPlatform() === 'android' ? NivraNative.addListener('nativePushIntent', listener) : null;
+  }
+  async addForegroundPushListener(listener: (event: { data: Record<string, string> }) => void): Promise<PluginListenerHandle | null> {
+    return Capacitor.getPlatform() === 'android' ? NivraNative.addListener('nativeForegroundPush', listener) : null;
+  }
+  async addPushMessagesDeletedListener(listener: () => void): Promise<PluginListenerHandle | null> {
+    return Capacitor.getPlatform() === 'android' ? NivraNative.addListener('nativePushMessagesDeleted', listener) : null;
   }
   async openNotificationSettings(section: 'app' | 'calls' | 'full-screen' = 'app'): Promise<void> {
     if (Capacitor.getPlatform() === 'android') await NivraNative.openNotificationSettings({ section });

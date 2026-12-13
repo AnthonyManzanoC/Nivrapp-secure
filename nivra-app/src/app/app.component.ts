@@ -407,6 +407,13 @@ export class AppComponent {
       window.removeEventListener('pageshow', restorePage);
     });
     if (Capacitor.isNativePlatform()) {
+      void this.nativeDevice.addPushMessagesDeletedListener?.(() => {
+        if (this.foreground() && document.visibilityState !== 'hidden') void this.handleAppResume();
+      }).then(async handle => {
+        if (!handle) return;
+        if (this.destroyRef.destroyed) await handle.remove();
+        else this.destroyRef.onDestroy(() => void handle.remove());
+      }).catch(() => undefined);
       void App.addListener('appStateChange', ({ isActive }) => {
         nativeActive = isActive;
         synchronizeForeground();

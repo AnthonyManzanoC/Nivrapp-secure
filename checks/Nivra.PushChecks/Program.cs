@@ -132,6 +132,14 @@ var dismissal=Message("call_answered_elsewhere");
 var dismissAndroid=(Dictionary<string,object?>)dismissal["android"]!;
 Check(!dismissal.ContainsKey("notification")&&(string)dismissAndroid["ttl"]! == "300s"&&(string)dismissAndroid["priority"]! == "HIGH",
     "a losing device receives a bounded high-priority cancellation without a new visible alert");
+var privateMessage = Message("message");
+var messageAndroid = (Dictionary<string, object?>)privateMessage["android"]!;
+var privateData = (Dictionary<string, string>)privateMessage["data"]!;
+Check(!messageAndroid.ContainsKey("collapse_key") && privateData.ContainsKey("tag"),
+    "chat pushes do not displace other offline chat pushes and still group in the native tray");
+Check((string)messageAndroid["priority"]! == "HIGH" && !privateMessage.ContainsKey("notification") &&
+    !privateData.ContainsKey("title") && !privateData.ContainsKey("body"),
+    "a visible chat alert can wake Android and keeps message content out of the provider payload");
 var sendResult = typeof(PushNotificationService).GetNestedType("FcmSendResult", BindingFlags.NonPublic)!;
 var parseNotFound = sendResult.GetMethod("FromNotFound")!;
 bool RetiresToken(string body) => (bool)sendResult.GetProperty("InvalidToken")!.GetValue(parseNotFound.Invoke(null, [body]))!;

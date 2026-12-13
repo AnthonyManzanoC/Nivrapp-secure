@@ -1,0 +1,10 @@
+:host {
+  display: block;
+  height: 100%;
+  box-sizing: border-box;
+  // Reserve the status bar outside the scroll area, including while tabs are sticky.
+  padding-top: var(--ion-safe-area-top, env(safe-area-inset-top, 0px));
+  background: var(--nivra-bg);
+}
+
+ion-content { --background: var(--nivra-bg); }

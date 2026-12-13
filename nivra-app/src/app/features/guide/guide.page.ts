@@ -8,7 +8,8 @@ import { TranslateService } from '../../core/services/translate.service';
 
 @Component({
   standalone: true, selector: 'app-product-guide', imports: [IonContent, RouterLink, TranslatePipe],
-  templateUrl: './guide.page.html', styleUrl: './guide.page.scss',
+  templateUrl: './guide.page.html',
+  styleUrls: ['./guide-viewport.scss', './guide.page.scss'],
 })
 export class GuidePage implements OnInit {
   readonly guide = inject(ProductGuideService);

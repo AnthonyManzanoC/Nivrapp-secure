@@ -36,6 +36,13 @@ public class NivraMessagingService extends MessagingService {
     }
 
     @Override
+    public void onDeletedMessages() {
+        // FCM does not identify the discarded conversations. Reconcile the active
+        // session now if visible. Standard resume/bootstrap performs the same sync otherwise.
+        NivraNativePlugin.publishPushMessagesDeleted(this);
+    }
+
+    @Override
     public void onMessageReceived(@NonNull RemoteMessage remoteMessage) {
         Map<String, String> data = remoteMessage.getData();
         if (data == null || data.isEmpty()) {
@@ -51,7 +58,6 @@ public class NivraMessagingService extends MessagingService {
     }
 
     private void handleCurrentMessage(RemoteMessage remoteMessage, Map<String, String> data) {
-
         if (isForceWipeEvent(data)) {
             try {
                 NivraNativePushRegistration.retireForWipe(this, data);
@@ -63,6 +69,10 @@ public class NivraMessagingService extends MessagingService {
         }
 
         String type = normalizeType(data.get("type"));
+        long timeout = type.equals("message")
+            ? NivraPushDisplayPolicy.messageTimeoutMillis(data.get("expiresAt"), System.currentTimeMillis()) : 0;
+        if (timeout < 0) return;
+
         boolean incoming = type.equals("incoming-call") || type.equals("incomingcall");
         if (incoming) {
             if (NivraNotificationIntentPolicy.callerEcho(data.get("recipientUserId"),
@@ -73,9 +83,7 @@ public class NivraMessagingService extends MessagingService {
             data.put("expiresAt", Long.toString(deadline));
         }
 
-        super.onMessageReceived(remoteMessage);
-
-        ensureNotificationChannels();
+        boolean active = NivraNativePushRegistration.isActive(this, data);
         String callId = stringValue(data, "callId");
         if (type.equals("call-answered-elsewhere")) {
             String winner = stringValue(data, "answeredByDeviceId");
@@ -83,6 +91,7 @@ public class NivraMessagingService extends MessagingService {
                 NivraCallPushPolicy.markEnded(this, data, callId);
                 cancelNotification(data, notificationId(callId));
                 NivraNativePlugin.clearIncomingCallNotification(this, callId, stringValue(data, "recipientUserId"), stringValue(data, "recipientDeviceId"));
+                if (active) NivraNativePlugin.deliverForegroundPush(this, data);
             }
             return;
         }
@@ -93,26 +102,24 @@ public class NivraMessagingService extends MessagingService {
             if (!callId.isEmpty()) {
                 NivraOngoingCallService.stopScopeCall(this, stringValue(data, "recipientUserId"), stringValue(data, "recipientDeviceId"), callId);
             }
-            if (!type.equals("missed-call")) return;
+            if (!type.equals("missed-call")) {
+                if (active) NivraNativePlugin.deliverForegroundPush(this, data);
+                return;
+            }
         }
 
-        boolean active = NivraNativePushRegistration.isActive(this, data);
-        if (active && isAppInForeground()) return;
+        if (active && NivraNativePlugin.deliverForegroundPush(this, data)) return;
 
-        if (incoming) {
-            if (active) NivraNativePlugin.showIncomingCallNotification(this, data);
-            else showNotification(remoteMessage, data, type);
-            return;
-        }
-
-        showNotification(remoteMessage, data, type);
+        if (incoming && active) NivraNativePlugin.showIncomingCallNotification(this, data);
+        else showNotification(remoteMessage, data, type, timeout);
     }
 
-    private void showNotification(RemoteMessage remoteMessage, Map<String, String> data, String type) {
+    private void showNotification(RemoteMessage remoteMessage, Map<String, String> data, String type, long timeout) {
         if (!canPostNotifications()) {
             return;
         }
 
+        ensureNotificationChannels();
         String callId = stringValue(data, "callId");
         String tag = firstNonBlank(stringValue(data, "tag"), callId, stringValue(data, "messageId"), "nivra-event");
         // The other saved account keeps a private generic call alert. Its
@@ -138,6 +145,8 @@ public class NivraMessagingService extends MessagingService {
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPriority(incomingCall ? NotificationCompat.PRIORITY_MAX : NotificationCompat.PRIORITY_HIGH)
             .setCategory(incomingCall ? NotificationCompat.CATEGORY_CALL : missedCall ? NotificationCompat.CATEGORY_MISSED_CALL : NotificationCompat.CATEGORY_MESSAGE);
+
+        if (timeout > 0) builder.setTimeoutAfter(timeout);
 
         if (missedCall) {
             builder.setSubText("Nivra")
@@ -209,12 +218,6 @@ public class NivraMessagingService extends MessagingService {
     private boolean canPostNotifications() {
         return Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
-    }
-
-    private boolean isAppInForeground() {
-        // FCM can temporarily raise process importance while delivering a push.
-        // Only an actually resumed activity can rely on the foreground UI.
-        return NivraNativePlugin.isActivityVisible();
     }
 
     private void ensureNotificationChannels() {

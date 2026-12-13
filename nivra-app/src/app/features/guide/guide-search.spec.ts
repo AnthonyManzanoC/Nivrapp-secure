@@ -1,6 +1,7 @@
 import { signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
+import { componentOnReady } from '@ionic/core/components';
 import { AuthService } from '../../core/services/auth.service';
 import { TranslateService } from '../../core/services/translate.service';
 import { GuidePage } from './guide.page';
@@ -33,6 +34,31 @@ describe('Nivra guide feature search', () => {
   });
 
   afterEach(() => { fixture.destroy(); TestBed.resetTestingModule(); localStorage.removeItem(`nivra.guide.v1.${owner}`); });
+
+  it('keeps the guide and sticky tabs below the Android status bar', async () => {
+    const host = fixture.nativeElement as HTMLElement;
+    host.style.cssText = 'position:fixed;left:0;top:0;width:360px;height:500px;';
+    host.style.setProperty('--safe-area-inset-top', '32px');
+    host.style.setProperty('--ion-safe-area-top', 'var(--safe-area-inset-top)');
+    host.style.setProperty('--ion-safe-area-left', '36px');
+    host.style.setProperty('--ion-safe-area-right', '32px');
+    const content = host.querySelector('ion-content')!;
+    await new Promise<void>(resolve => componentOnReady(content, () => resolve()));
+    const scrollArea = await content.getScrollElement();
+    const shell = host.getBoundingClientRect();
+    const layout = content.getBoundingClientRect();
+    const brand = host.querySelector('.guide-brand')!.getBoundingClientRect();
+    expect(layout.top - shell.top).toBeCloseTo(32, 0);
+    expect(layout.bottom).toBeCloseTo(shell.bottom, 0);
+    expect(brand.left - shell.left).toBeGreaterThanOrEqual(36);
+    expect(shell.right - brand.right).toBeGreaterThanOrEqual(32);
+
+    fixture.componentInstance.view.set('features');
+    fixture.detectChanges();
+    scrollArea.scrollTop = scrollArea.scrollHeight;
+    const tabs = host.querySelector('.guide-tabs')!.getBoundingClientRect();
+    expect(tabs.top).toBeCloseTo(layout.top, 0);
+  });
 
   it('shows one useful step and dismisses the introduction without claiming any task was completed', () => {
     expect(fixture.componentInstance.guide.progress(owner)).toEqual({ introduced: true, completed: [] });

@@ -17,7 +17,7 @@ import com.getcapacitor.BridgeActivity;
 public class MainActivity extends BridgeActivity {
     private boolean screenCaptureAllowed;
     private boolean foreground;
-    private boolean windowFocused;
+    private volatile boolean windowFocused;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -43,6 +43,10 @@ public class MainActivity extends BridgeActivity {
     void setScreenCaptureAllowed(boolean allowed) {
         screenCaptureAllowed = allowed;
         applyScreenPrivacy();
+    }
+
+    boolean isNivraWindowFocused() {
+        return windowFocused;
     }
 
     private void applyScreenPrivacy() {

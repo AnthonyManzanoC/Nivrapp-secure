@@ -657,9 +657,11 @@ public sealed class PushNotificationService(
         var android = new Dictionary<string, object?>
         {
             ["priority"] = "HIGH",
-            ["ttl"] = androidTtl,
-            ["collapse_key"] = tag
+            ["ttl"] = androidTtl
         };
+        // Keep transport delivery independent for chat; FCM retains only four
+        // distinct collapse keys per offline device. The native tray still uses the chat tag.
+        if (normalizedType != "message") android["collapse_key"] = tag;
         var aps = new Dictionary<string, object?>
         {
             ["content-available"] = 1
