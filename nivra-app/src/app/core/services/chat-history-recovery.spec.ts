@@ -57,6 +57,26 @@ describe('chat history recovery and loading continuity', () => {
     recoveryControllers.push(service.historyRecoveryNetwork);
   }
 
+  it('immediately adds archived sibling-device text and photos without reopening or overwriting a live edit', () => {
+    const service = harness();
+    service.conversations.set([{ id: 'chat' }]);
+    const live = { ...message('edited'), payload: { type: 'text', text: 'Texto editado' } };
+    const text = { ...message('text'), mine: true, senderUserId: 'alice', senderDeviceId: 'alice-web' };
+    const photo = { ...message('photo'), mine: true, senderUserId: 'alice', senderDeviceId: 'alice-web',
+      payload: { type: 'file', text: 'Foto', mime: 'image/png', fileId: 'photo_file', fileKey: 'test', fileIv: 'test' } };
+    service.messagesByConversation.set({ chat: [live] });
+    service.removedHistoryMessageIds.add('deleted');
+    service.applyImportedChatHistory({ userId: 'alice', deviceId: 'alice-browser', messages: [
+      text, photo, message('edited'), message('deleted'), { ...message('once'), deleteAfterRead: true },
+    ] });
+    expect(service.messagesByConversation().chat).toEqual([live, text, photo]);
+    service.applyImportedChatHistory({ userId: 'alice', deviceId: 'other-device', messages: [message('wrong')] });
+    service.applyImportedChatHistory({ userId: 'bob', deviceId: 'alice-browser', messages: [message('foreign')] });
+    expect(service.messagesByConversation().chat).toEqual([live, text, photo]);
+    expect(service.loadMessages).not.toHaveBeenCalled();
+    expect(service.persistLocalMessage).not.toHaveBeenCalled();
+  });
+
   it('automatically recovers cache-only history after an HTTP failure with no transfer or other device', fakeAsync(() => {
     const service = harness(); useRealIngestion(service); enableAutomaticRecovery(service);
     service.messagesByConversation.set({ chat: [{ ...message('old'), decryptError: true }] });

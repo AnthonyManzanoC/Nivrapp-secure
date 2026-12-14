@@ -1,6 +1,6 @@
 import { TransientNoticeDirective } from '../../shared/transient-notice.directive';
 import { CommonModule } from '@angular/common';
-import { AfterViewInit, ChangeDetectorRef, Component, ElementRef, HostListener, Injector, OnDestroy, OnInit, ViewChild, computed, effect, inject, signal, untracked } from '@angular/core';
+import { AfterViewInit, ChangeDetectorRef, Component, ElementRef, HostListener, Injector, OnDestroy, OnInit, ViewChild, computed, effect, inject, signal, untracked, viewChildren } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { PrivateChatLockService } from '../../core/services/private-chat-lock.service';
 import { PrivateChatLockComponent } from '../../shared/private-chat-lock.component';
@@ -75,7 +75,7 @@ import {
 } from 'ionicons/icons';
 import { Subscription } from 'rxjs';
 import { CallSession, ChatMessageVm, Contact, Conversation, FileChatPayload, GroupSettings, MediaPreview, MessageReaction, Participant, Story } from '../../core/models/nivra.models';
-import { AccountService } from '../../core/services/account.service';
+import { AccountService, accountMessageDuration } from '../../core/services/account.service';
 import { ChatService, MessagePolicyOptions } from '../../core/services/chat.service';
 import { MessagePrivacyBadgeComponent } from './message-privacy-badge.component';
 import { DarkViewerBarsDirective } from '../../shared/dark-viewer-bars.directive';
@@ -113,6 +113,7 @@ import { AttachmentReviewComponent, AttachmentReviewItem } from './attachment-re
 import { FailedTextSendComponent } from './failed-text-send.component';
 import { MessageInfoContentComponent } from './message-info-content.component';
 
+const IDENTITY_CHANGED_NOTICE = 'La identidad de este contacto ha cambiado. Abre Verificar identidad y compara el código antes de continuar.';
 type AttachmentMode = 'media' | 'document' | 'audio';
 interface MessageSelectionScope { conversationId: string; userId: string; deviceId: string; generation: number; sessionGeneration?: number; }
 
@@ -225,6 +226,33 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   }
   private readonly identityTrust = inject(IdentityTrustService);
   private readonly verificationDraft = inject(ChatVerificationDraftService);
+  private lastContactTrustReview?: { scope: string; startedAt: number };
+
+  private async reviewContactTrust(certifiedUserId?: string): Promise<void> {
+    const session = this.auth.session();
+    const conversation = this.conversation();
+    const peer = conversation?.participants.find(p => !p.removedAt && p.userId !== session?.user.id);
+    if (!session || !conversation || !peer || this.isGroupConversation() || this.destroyed || !this.threadViewActive
+      || this.privateChatLocked() || this.privateChats.appLock.isContentLocked()
+      || (certifiedUserId ? certifiedUserId !== peer.userId : !this.identityPendingDevices() && !this.identityChanged())
+      || document.visibilityState === 'hidden' || navigator.onLine === false) return;
+    const generation = this.auth.sessionGeneration?.();
+    const scope = JSON.stringify([session.user.id, session.device.id, generation, conversation.id, peer.userId]);
+    if (!certifiedUserId && this.lastContactTrustReview?.scope === scope && Date.now() - this.lastContactTrustReview.startedAt < 10_000) return;
+    const review = this.lastContactTrustReview = { scope, startedAt: Date.now() };
+    const current = () => {
+      const live = this.auth.session();
+      return this.lastContactTrustReview === review && !this.destroyed && this.threadViewActive
+        && !this.privateChatLocked() && !this.privateChats.appLock.isContentLocked()
+        && live?.user.id === session.user.id && live.device.id === session.device.id
+        && this.auth.sessionGeneration?.() === generation && this.conversation()?.id === conversation.id;
+    };
+    try {
+      await this.chat.refreshKnownContactIdentity(peer.userId, current);
+      if (current() && !this.identityChanged() && this.attachmentError === IDENTITY_CHANGED_NOTICE) this.attachmentError = '';
+    } catch { /* A failed recheck cannot authorize a device or erase a warning. */ }
+  }
+
   identityChanged(): boolean {
     const current = this.auth.session();
     if (!current || this.isGroupConversation()) return false;
@@ -258,7 +286,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   }
 
   identityErrorIsDuplicated(): boolean {
-    return this.identityChanged() && this.attachmentError === 'La identidad de este contacto ha cambiado. Abre Verificar identidad y compara el código antes de continuar.';
+    return this.identityChanged() && this.attachmentError === IDENTITY_CHANGED_NOTICE;
   }
 
   private restoreVerificationDraft(conversationId: string): void {
@@ -310,7 +338,11 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   private readonly actionSheetController = inject(ActionSheetController);
   private readonly nativeDevice = inject(NativeDeviceService);
   private readonly performanceMode = inject(PerformanceModeService);
+  private readonly inlinePhotoTargets = viewChildren<ElementRef<HTMLButtonElement>>('inlinePhoto');
+  private inlinePhotoWork: Promise<unknown> = Promise.resolve();
   private readonly privacyEnforcement = inject(PrivacyEnforcementService);
+  private readonly captureConversationId = signal<string | null>(null);
+  private readonly captureViewActive = signal(true);
   private routeSub?: Subscription;
   private raiseGestureHandle: PluginListenerHandle | null = null;
   private micGesture?: ReturnType<GestureController['create']>;
@@ -537,11 +569,47 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
 
     effect(() => {
       const conversation = this.conversation();
-      untracked(() => this.privacyEnforcement.setActiveConversation(conversation));
+      const userId = this.auth.session()?.user.id;
+      const captureInChat = this.captureViewActive() && conversation && conversation.id === this.captureConversationId()
+        && conversation.participants.some(participant => !participant.removedAt && participant.userId === userId);
+      untracked(() => this.privacyEnforcement.setActiveConversation(this, captureInChat ? conversation : null));
     });
     effect(() => {
       this.auth.session(); this.conversation();
       untracked(() => { if (this.selectionMode && !this.selectionCurrent()) this.cancelSelection(); });
+    });
+
+    effect(cleanup => {
+      const scope = this.messageViewerScope();
+      const targets = this.inlinePhotoTargets();
+      const enabled = this.captureViewActive() && !this.performanceMode.efficiencyMode() && !this.performanceMode.offline();
+      const connection = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
+      if (!scope || !enabled || !targets.length || typeof IntersectionObserver === 'undefined'
+        || connection?.saveData || ['2g', 'slow-2g'].includes(connection?.effectiveType ?? '')) return;
+      let disposed = false;
+      const observer = new IntersectionObserver(entries => {
+        for (const entry of entries) {
+          const messageId = (entry.target as HTMLButtonElement).dataset['inlinePhoto'];
+          if (!entry.isIntersecting || !messageId) continue;
+          observer.unobserve(entry.target);
+          this.inlinePhotoWork = this.inlinePhotoWork.then(async () => {
+            if (disposed || scope !== this.messageViewerScope() || document.visibilityState !== 'visible') return;
+            const currentPhoto = () => this.messages().slice(-8).find(message => message.id === messageId);
+            const message = currentPhoto();
+            const file = message && this.chat.asFile(message.payload);
+            const mime = file && this.chat.fileMime(file);
+            if (!message || !file || !mime || !['image/jpeg', 'image/png', 'image/webp'].includes(mime.toLowerCase()) || message.deleteAfterRead
+                || !file.size || file.size > 1024 * 1024 || !this.canOpenMessageViewer(message)) return;
+            await this.chat.ensureMediaPreview(message.payload, {
+              current: () => !disposed && scope === this.messageViewerScope() && document.visibilityState === 'visible'
+                && currentPhoto()?.payload === message.payload && this.canOpenMessageViewer(message),
+              maxEncryptedBytes: 1024 * 1024 + 4096,
+            });
+          }).catch(() => undefined);
+        }
+      }, { threshold: .1 });
+      for (const { nativeElement } of targets.slice(-8)) observer.observe(nativeElement);
+      cleanup(() => { disposed = true; observer.disconnect(); });
     });
 
     effect(() => {
@@ -561,6 +629,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   ngOnInit(): void {
     this.routeSub = this.route.paramMap.subscribe((params) => {
       const id = params.get('conversationId');
+      this.captureConversationId.set(id);
       if (id) {
         if (this.composerConversationId && this.composerConversationId !== id) {
           if (!this.editingMessage && !this.textSaving) this.saveComposerDraft(this.composerConversationId);
@@ -590,6 +659,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
           if (this.destroyed || requestId !== this.initialScrollRequestId || !this.threadViewActive) return;
           this.refreshActiveGroupCallBanner(id);
           const conversation = this.conversation();
+          void this.reviewContactTrust();
           void this.refreshConversationStories(conversation);
           this.scheduleInitialScroll(id, { force: true });
           this.openPendingContactInfo();
@@ -601,6 +671,14 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
       this.openPendingContactInfo();
     });
     if (infoSubscription) this.routeSub.add(infoSubscription);
+    this.routeSub.add(this.realtime.events$.subscribe(event => {
+      if (event.type === 'connected' || event.type === 'reconnected') void this.reviewContactTrust();
+      if (event.type !== 'device.listChanged') return;
+      const certified = event.payload as { userId?: unknown; identityCertified?: boolean } | undefined;
+      if (certified?.identityCertified === true && typeof certified.userId === 'string' && certified.userId) {
+        void this.reviewContactTrust(certified.userId);
+      }
+    }));
     void this.bindRaiseGestures();
     queueMicrotask(() => this.cdr.detectChanges());
   }
@@ -615,6 +693,8 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
 
   ionViewDidEnter(): void {
     this.threadViewActive = true;
+    void this.reviewContactTrust();
+    this.captureViewActive.set(true);
     this.stopGroupRoomRefresh();
     this.groupRoomRefreshTimer = window.setInterval(() => {
       if (document.visibilityState === 'visible') this.refreshActiveGroupCallBanner(this.conversation()?.id);
@@ -636,6 +716,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
 
   @HostListener('window:focus')
   handleWindowFocus(): void {
+    void this.reviewContactTrust();
     const conversationId = this.conversation()?.id;
     if (conversationId) {
       void this.chat.markConversationRead(conversationId);
@@ -652,10 +733,13 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   @HostListener('document:visibilitychange')
   cancelHiddenVoiceCapture(): void {
     if (document.visibilityState === 'hidden') this.cancelVoiceOnBlur();
+    else void this.reviewContactTrust();
   }
 
   ionViewWillLeave(): void {
     this.threadViewActive = false;
+    this.lastContactTrustReview = undefined;
+    this.captureViewActive.set(false);
     this.stopInitialScroll();
     ++this.messageScrollRequest;
     void this.closeViewOnceText(); void this.closeAudioPreview(); void this.closeMediaViewer();
@@ -735,7 +819,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     this.cancelAvatarPress();
     this.closeAudioPreview();
     this.closeMediaViewer();
-    this.privacyEnforcement.clearActiveConversation(conversationId);
+    this.privacyEnforcement.clearActiveConversation(this);
     this.clearPendingAttachments(false);
     this.stopVoiceTimer();
     this.stopStoryProgress();
@@ -3499,7 +3583,9 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
       &&!(current.receipts??[]).some(receipt=>receipt.userId===lease.userId&&receipt.deviceId!==lease.deviceId&&!!receipt.deletedAt);
   }
   private async claimMessageViewer(message:ChatMessageVm,request:{current:()=>boolean;contextCurrent:()=>boolean}):Promise<boolean>{
-    if(!message.deleteAfterRead||message.mine)return request.current();
+    if (!message.deleteAfterRead) return request.current();
+    await this.privacyEnforcement?.protectSingleView(this);
+    if (!request.current() || message.mine) return request.current();
     const claim=this.chat.claimViewOnceOpen;
     if(!claim)return request.current(); // Old isolated component fixtures do not own a message store.
     const scope=this.messageViewerScope();
@@ -3524,6 +3610,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
 
   private clearMessageViewerTracking(): void {
     if (this.activeViewOnceTextMessage || this.activeMediaMessage || this.activeAudioMessage) return;
+    this.privacyEnforcement?.releaseSingleView(this);
     this.viewerOnceLease=null;
     const consumed=this.viewerOnceMessage;this.viewerOnceMessage=null;
     if(consumed)this.chat.releaseViewOncePreview?.(consumed);
@@ -4076,10 +4163,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   }
 
   defaultMessageTtl(): number | null {
-    const privacy = this.account?.effectivePrivacy() ?? this.auth.session()?.user.privacySettings;
-    const value = privacy?.defaultMessageTtlSeconds;
-    if (value === null) return 0;
-    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+    return accountMessageDuration(this.account?.effectivePrivacy() ?? this.auth.session()?.user.privacySettings);
   }
 
   defaultMessageDurationLabel(): string {
@@ -4090,6 +4174,15 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   messageDurationLabel(seconds: number): string {
     const option = this.ttlOptions.find(item => item.value === seconds);
     return option ? this.tr(option.labelKey, option.label) : seconds + ' s';
+  }
+
+  captureRestrictionNotice(): string {
+    switch (this.privacyEnforcement.restriction()) {
+      case 'safe-mode': return this.tr('CHAT.CAPTURES_SAFE_MODE', 'Modo Seguro protege las capturas de esta pantalla.');
+      case 'account': return this.tr('CHAT.CAPTURES_ACCOUNT_BLOCKED', 'Las capturas están desactivadas en tu cuenta.');
+      case 'participant': return this.tr('CHAT.CAPTURES_PEER_BLOCKED', 'Un participante de este chat ha desactivado las capturas.');
+      default: return '';
+    }
   }
 
   hasMessagePrivacyOverride(): boolean {

@@ -46,6 +46,36 @@ describe('account root and signed subdevices',()=>{
     await trust.check(scope,f.directory,()=>true,endorsed);
     expect(await trust.continuity(scope,f.directory)).toEqual(jasmine.objectContaining({state:'verified',verifiedAt:prior.verifiedAt}));
   });
+  it('rechecks an established root after reopening without establishing a first-use pin', async () => {
+    const f = await fixture();
+    const scope = crypto.randomUUID();
+    const original = { ...f.directory, devices: [f.phone] };
+    const originalProofs = await checkedAccountDevices(original, f.peers, async () => true);
+    const allProofs = await checkedAccountDevices(f.directory, {}, async () => false);
+    await new IdentityTrustService().checkKnown(scope, f.directory, () => true, allProofs);
+    expect((await new IdentityTrustService().continuity(scope, f.directory)).state).toBe('unknown');
+    await new IdentityTrustService().confirm(scope, original, () => true, originalProofs);
+    const reopened = new IdentityTrustService();
+    await reopened.checkKnown(scope, f.directory, () => true, allProofs);
+    expect((await reopened.continuity(scope, f.directory)).state).toBe('verified');
+    expect(reopened.pendingDeviceCount(scope, 'peer')).toBe(0);
+  });
+
+  it('retains a manual replacement confirmation across reopening and does not carry the old account root', async () => {
+    const before = await fixture(), after = await fixture();
+    const trust = new IdentityTrustService(), scope = crypto.randomUUID();
+    await trust.confirm(scope, before.directory, () => true, await checkedAccountDevices(before.directory, before.peers, async () => true));
+    const rootOnly = { ...before.directory, accountIdentity: after.root };
+    await expectAsync(trust.confirm(scope, rootOnly)).toBeRejected();
+    expect((await trust.continuity(scope, rootOnly)).state).toBe('changed');
+    await trust.confirm(scope, after.directory);
+    const reopened = new IdentityTrustService();
+    expect((await reopened.continuity(scope, after.directory)).state).toBe('verified');
+    await reopened.checkKnown(scope, after.directory, () => true);
+    expect(reopened.isChanged(scope, 'peer')).toBeFalse();
+    expect((await reopened.continuity(scope, before.directory)).state).toBe('changed');
+  });
+
   it('rejects modified certificates and root replacements while preserving fresh-address rules',async()=>{
     const f=await fixture();
     const forged={...f.directory,devices:[{...f.browser,accountCertificate:{...f.browser.accountCertificate!,deviceId:'other'}}]};

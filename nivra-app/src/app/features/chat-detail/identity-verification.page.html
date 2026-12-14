@@ -1,14 +1,14 @@
 <main class="identity-sheet">
   <header class="identity-header">
     <button type="button" class="back-action" (click)="back()"><ion-icon name="arrow-back-outline" aria-hidden="true"></ion-icon>{{ 'IDENTITY.BACK' | translate:'Volver' }}</button>
-    <span class="privacy-label"><ion-icon name="shield-checkmark-outline" aria-hidden="true"></ion-icon>{{ 'IDENTITY.PRIVATE_CHECK' | translate:'Comparación privada' }}</span>
   </header>
   <section class="identity-card" [attr.data-state]="continuity" [attr.aria-busy]="loading || busy" aria-labelledby="identity-title">
     <div class="identity-heading">
       <span class="identity-mark" aria-hidden="true"><ion-icon name="shield-checkmark-outline"></ion-icon></span>
-      <h1 id="identity-title">{{ 'IDENTITY.AUTO_TITLE' | translate:'Comprobación de seguridad' }}</h1>
-      @if (contactAlias) { <span class="contact-alias" dir="ltr">@{{ contactAlias }}</span> }
-      <p>{{ 'IDENTITY.AUTO_COPY' | translate:'Las llaves conocidas se comprueban automáticamente. Puedes comparar el QR para confirmar a tu contacto por otro canal de confianza.' }}</p>
+      <div class="identity-name">
+        <h1 id="identity-title">{{ 'IDENTITY.TITLE' | translate:'Verificar identidad' }}</h1>
+        @if (contactAlias) { <span class="contact-alias" dir="ltr">@{{ contactAlias }}</span> }
+      </div>
     </div>
     @if (loading) {
       <div class="identity-loading" role="status"><ion-spinner name="crescent" aria-hidden="true"></ion-spinner><span>{{ 'IDENTITY.AUTO_CHECKING' | translate:'Comprobando las llaves…' }}</span></div>
@@ -37,9 +37,6 @@
           @if (verifiedAt && continuity === 'verified') { <small>{{ 'IDENTITY.LAST_COMPARED' | translate:'Código comparado' }} · {{ verifiedAt | localizedDate:'mediumDate' }}</small> }
         </div>
       </aside>
-      @if (continuity !== 'changed') {
-        <button type="button" class="confirm-action" (click)="back()">{{ 'IDENTITY.CONTINUE_CHAT' | translate:'Volver al chat' }}</button>
-      }
       <button type="button" class="image-action comparison-toggle" (click)="comparisonExpanded = !comparisonExpanded" [disabled]="busy || scanning || cameraOpen" [attr.aria-expanded]="comparisonExpanded" aria-controls="identity-comparison-panel">@if (continuity === 'changed') { {{ 'CHAT.IDENTITY_VERIFY_ACTION' | translate:'Verificar identidad' }} } @else { {{ 'IDENTITY.COMPARE_AGAIN' | translate:'Comparar el QR de forma opcional' }} }<span aria-hidden="true">{{ comparisonExpanded ? '−' : '+' }}</span></button>
       @if (continuity === 'changed') {
         <button type="button" class="image-action recheck-action" (click)="loadIdentity()" [disabled]="busy || scanning || cameraOpen">{{ 'COMMON.RETRY' | translate:'Reintentar' }}</button>

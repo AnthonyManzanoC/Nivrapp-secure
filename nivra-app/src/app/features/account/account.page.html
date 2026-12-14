@@ -486,9 +486,15 @@
             </label>
             <label>
               <span>{{ 'ACCOUNT.AUTO_DELETE_NEW' | translate:'Caducidad de mensajes nuevos' }}</span>
-              <select class="native-select" [value]="privacy.defaultMessageTtlSeconds ?? 0" (change)="patchPrivacyTtl($any($event.target).value)">
+              @let duration = privacyMessageDuration();
+              <select class="native-select" [ngModel]="duration" (ngModelChange)="patchPrivacyTtl($event)" [disabled]="saving">
+                @if (duration === null) {
+                  <option [ngValue]="null" disabled>{{ 'CHAT.TTL_PENDING_SYNC' | translate:'Por sincronizar' }}</option>
+                } @else if (!hasStandardPrivacyDuration(duration)) {
+                  <option [ngValue]="duration">{{ duration }} s</option>
+                }
                 @for (option of defaultTtlOptions; track option.value) {
-                  <option [value]="option.value">{{ option.labelKey | translate:option.label }}</option>
+                  <option [ngValue]="option.value">{{ option.labelKey | translate:option.label }}</option>
                 }
               </select>
             </label>

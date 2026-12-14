@@ -193,7 +193,7 @@ export class IdentityVerificationPage implements OnInit, OnDestroy {
         this.continuity = continuity.state;
         this.continuitySource = continuity.source;
         this.authorizedDevice = continuity.authorizedDevice === true;
-        this.comparisonExpanded = continuity.state === 'changed' || continuity.state === 'pending-device';
+        this.comparisonExpanded = continuity.state === 'changed';
         this.verified = continuity.state === 'verified';
         this.verifiedAt = continuity.verifiedAt ?? '';
         this.checkedAt = new Date().toISOString();
@@ -278,10 +278,11 @@ export class IdentityVerificationPage implements OnInit, OnDestroy {
         this.continuity = 'changed';
         return;
       }
+      const proofs = await this.ratchet.deviceContinuities(pair[1]);
       const current = this.auth.session();
       if (!active() || !current) return;
       // Recheck scope inside the IDB write callback as well as after every await.
-      await this.trust.confirm(JSON.stringify([current.user.id, current.device.id]), pair[1], active);
+      await this.trust.confirm(JSON.stringify([current.user.id, current.device.id]), pair[1], active, proofs);
       if (active()) {
         this.verified = true;
         this.continuity = 'verified';

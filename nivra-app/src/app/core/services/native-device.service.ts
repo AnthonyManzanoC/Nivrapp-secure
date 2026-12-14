@@ -149,6 +149,7 @@ export interface NivraNativePlugin {
     conversationId?: string;
   }): Promise<void>;
   clearIncomingCall(options: { callId: string; recipientUserId?: string; recipientDeviceId?: string }): Promise<void>;
+  clearConversationNotifications(options: { conversationId: string; userId: string; deviceId: string }): Promise<void>;
   getPendingShareIntent(): Promise<PendingShareResponse>;
   clearPendingShareIntent(options: { id?: string }): Promise<void>;
   readSharedFileChunk(options: { uri: string; offset: number; length: number }): Promise<SharedChunkResponse>;
@@ -312,6 +313,11 @@ export class NativeDeviceService {
       return;
     }
     await NivraNative.clearIncomingCall({ callId, recipientUserId: scope?.userId, recipientDeviceId: scope?.deviceId }).catch(() => undefined);
+  }
+
+  async clearConversationNotifications(scope: { conversationId: string; userId: string; deviceId: string }): Promise<void> {
+    if (Capacitor.getPlatform() !== 'android') return;
+    await NivraNative.clearConversationNotifications(scope).catch(() => undefined);
   }
 
   async onNativeCallAction(listener: (event: NativeCallActionEvent) => void): Promise<PluginListenerHandle | null> {

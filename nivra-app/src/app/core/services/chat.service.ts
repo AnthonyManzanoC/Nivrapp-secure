@@ -40,6 +40,7 @@ import { SignalrService } from './signalr.service';
 import { AppSettingsService } from './app-settings.service';
 import { NativeDeviceService } from './native-device.service';
 import { HistoryDeviceSyncService } from './history-device-sync.service';
+import { HistoryArchiveService, ImportedChatHistory } from './history-archive.service';
 import { NetworkPolicyService } from './network-policy.service';
 import { ForegroundSyncRecovery } from './foreground-sync-recovery';
 import { uniqueCallSummaries, validatedCallSummary } from './call-summary.helpers';
@@ -158,6 +159,7 @@ export class ChatService implements OnDestroy {
   private readonly appSettings = inject(AppSettingsService);
   private readonly nativeDevice = inject(NativeDeviceService);
   readonly deviceHistory = inject(HistoryDeviceSyncService);
+  private readonly historyArchive = inject(HistoryArchiveService);
   private readonly pendingHistoryEnvelopes = new Map<string, MessageResponse>();
   private readonly removedHistoryMessageIds = new Set<string>();
   private readonly conversationHistoryGenerations = new Map<string, number>();
@@ -284,6 +286,9 @@ export class ChatService implements OnDestroy {
     this.deviceHistory.recovered$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(() => {
       void this.retryRecoveredHistory();
     });
+    this.historyArchive.importedMessages$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(event => {
+      this.applyImportedChatHistory(event);
+    });
     effect(() => {
       const pendingChats = new Set(this.textOutbox.entries().map(entry => entry.conversationId));
       if (!pendingChats.size) return;
@@ -302,8 +307,11 @@ export class ChatService implements OnDestroy {
       }
     });
     this.signalr.events$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe((event) => {
-      if (event.type === 'message.received') {
-        void this.ingestMessage(event.payload as MessageResponse, true);
+      if (event.type === 'message.received' && this.auth.session()) {
+        const context = this.captureSendContext();
+        void this.ingestMessage(event.payload as MessageResponse, true).catch(() => {
+          if (this.isSendContextCurrent(context)) this.networkRecovery.wake();
+        });
       }
       if (event.type === 'message.receipt') {
         this.applyReceipt(event.payload);
@@ -1626,23 +1634,25 @@ export class ChatService implements OnDestroy {
     });
   }
 
-  async ensureMediaPreview(payload: ChatPayload): Promise<MediaPreview | null> {
+  async ensureMediaPreview(payload: ChatPayload, inline?: { current: () => boolean; maxEncryptedBytes: number }): Promise<MediaPreview | null> {
     const file = this.asFile(payload);
     const fileId = this.fileId(file);
-    if (!file || !fileId || !file.fileKey || !file.fileIv) {
-      return null;
-    }
+    if (!file || !fileId || !file.fileKey || !file.fileIv || (inline && !inline.current())) return null;
 
-    const cached = this.mediaPreviews()[fileId];
-    if (cached) {
-      return cached;
-    }
+    const cached = this.mediaPreview(fileId);
+    if (cached) return cached;
 
     const context = this.captureSendContext();
-    const encrypted = await this.downloads.file(fileId, () => this.isSendContextCurrent(context));
+    const current = () => this.isSendContextCurrent(context) && (!inline || inline.current());
+    const encrypted = inline
+      ? await this.downloads.file(fileId, current, inline.maxEncryptedBytes)
+      : await this.downloads.file(fileId, current);
+    if (!current()) return null;
     const plain = await this.crypto.decryptAttachment(encrypted, file.fileKey, file.fileIv);
-    if (!this.isSendContextCurrent(context)) return null;
-    return this.rememberMediaPreview(fileId, new Blob([plain], { type: this.fileMime(file) }), this.fileMime(file), this.fileName(file));
+    if (!current()) return null;
+    // Another preview may have opened while this download was decoding.
+    return this.mediaPreview(fileId)
+      ?? this.rememberMediaPreview(fileId, new Blob([plain], { type: this.fileMime(file) }), this.fileMime(file), this.fileName(file));
   }
 
   async downloadAttachment(payload: ChatPayload, conversation?: Conversation | null, saveToDevice = false): Promise<void> {
@@ -2163,6 +2173,22 @@ export class ChatService implements OnDestroy {
     }
     this.assertSendContext(scope);
     await this.removeConversationLocally(conversation.id);
+  }
+
+  private applyImportedChatHistory(event: ImportedChatHistory): void {
+    const session = this.auth.session();
+    if (session?.user.id !== event.userId || session.device.id !== event.deviceId) return;
+    const knownConversations = new Set(this.conversations().map(conversation => conversation.id));
+    let needsConversationIndex = false;
+    for (const message of event.messages) {
+      if (this.discardHistoryEnvelope(message) || message.deleteAfterRead || message.decryptError) continue;
+      const payload = validatedCallSummary(message.clientMessageId, this.stripMessagePadding(message.payload), message.conversationId);
+      if (!payload) continue;
+      this.upsertMessage({ ...message, payload }, { persist: false });
+      needsConversationIndex ||= !knownConversations.has(message.conversationId);
+    }
+    if (needsConversationIndex) void this.resumeSoftSync().catch(() => undefined);
+    this.reconcileHistoryReadability();
   }
 
   private async ingestMessage(message: MessageResponse, markDelivered: boolean, historyGeneration = this.historyGeneration(message.conversationId)): Promise<boolean> {
@@ -5018,6 +5044,20 @@ export class ChatService implements OnDestroy {
       }
     }
     return new Map(uniqueIds.map((id) => [id, this.directories.get(id)]).filter((entry): entry is [string, PublicKeyDirectory] => Boolean(entry[1])));
+  }
+
+  async refreshKnownContactIdentity(userId: string, isActive: () => boolean): Promise<void> {
+    if (!isActive()) return;
+    const context = this.captureSendContext();
+    if (context.userId === userId) return;
+    const current = () => isActive() && this.isSendContextCurrent(context);
+    const directories = await firstValueFrom(this.api.post<PublicKeyDirectory[]>('/keys/batch', { userIds: [userId], aliases: [] })
+      .pipe(timeout(this.chatReadTimeoutMs())));
+    const directory = directories?.find(item => item.userId === userId);
+    if (!directory || !current()) return;
+    const proofs = await this.ratchet.deviceContinuities(directory);
+    if (!current()) return;
+    await this.identityTrust.checkKnown(JSON.stringify([context.userId, context.deviceId]), directory, current, proofs);
   }
 
   private async ownKeyDirectory(): Promise<PublicKeyDirectory | null> {

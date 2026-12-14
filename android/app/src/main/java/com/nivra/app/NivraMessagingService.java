@@ -12,6 +12,7 @@ import android.media.AudioAttributes;
 import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
+import android.service.notification.StatusBarNotification;
 
 import androidx.annotation.NonNull;
 import androidx.core.app.NotificationCompat;
@@ -133,6 +134,7 @@ public class NivraMessagingService extends MessagingService {
         if (openIntent == null) return;
         android.os.Bundle privacyRoute = new android.os.Bundle();
         privacyRoute.putString("nivraConversationId", stringValue(data, "conversationId"));
+        privacyRoute.putString("nivraNotificationType", type);
         NotificationCompat.Builder builder = new NotificationCompat.Builder(this, incomingCall ? CHANNEL_CALLS : CHANNEL_MESSAGES)
             .addExtras(privacyRoute)
             .setSmallIcon(R.mipmap.ic_launcher)
@@ -321,7 +323,34 @@ public class NivraMessagingService extends MessagingService {
         return fallback;
     }
 
-    private int notificationId(String value) {
+    static void clearConversationNotifications(Context context, String conversationId, String userId, String deviceId) {
+        if (conversationId.isEmpty() || conversationId.length() > 128 || userId.isEmpty() || deviceId.isEmpty()) return;
+        synchronized (NivraNativePushRegistration.class) {
+            Map<String, String> scope = new HashMap<>();
+            scope.put("recipientUserId", userId);
+            scope.put("recipientDeviceId", deviceId);
+            if (!NivraNativePushRegistration.isActive(context, scope)) return;
+            NotificationManager manager = context.getSystemService(NotificationManager.class);
+            if (manager == null) return;
+            String tag = NivraPushScopePolicy.notificationTag(userId, deviceId);
+            int legacyMessageId = notificationId("nivra-message-" + conversationId);
+            try {
+                for (StatusBarNotification active : manager.getActiveNotifications()) {
+                    Notification notice = active.getNotification();
+                    if (!tag.equals(active.getTag()) || !Notification.CATEGORY_MESSAGE.equals(notice.category)
+                        || !conversationId.equals(notice.extras.getString("nivraConversationId"))) continue;
+                    String type = notice.extras.getString("nivraNotificationType");
+                    if ("message".equals(type) || (type == null && active.getId() == legacyMessageId)) {
+                        manager.cancel(tag, active.getId());
+                    }
+                }
+            } catch (RuntimeException ignored) {
+                // The system may tear down the notification service during app restore.
+            }
+        }
+    }
+
+    private static int notificationId(String value) {
         String source = value == null || value.isEmpty() ? "nivra" : value;
         int hash = 0;
         for (int index = 0; index < source.length(); index += 1) {

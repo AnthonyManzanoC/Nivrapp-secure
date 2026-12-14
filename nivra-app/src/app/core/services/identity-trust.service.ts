@@ -56,12 +56,18 @@ export class IdentityTrustService {
   async forDelivery(scope:string,directory:PublicKeyDirectory,isCurrent:()=>boolean=()=>true,proofs:CheckedDeviceContinuity[]=[]):Promise<PublicKeyDirectory>{
     return this.reconcile(scope,directory,isCurrent,true,proofs);
   }
-  private async reconcile(scope:string,directory:PublicKeyDirectory,isCurrent:()=>boolean,allowSubset:boolean,proofs:CheckedDeviceContinuity[]=[]):Promise<PublicKeyDirectory>{
+  /** Recheck a previously observed contact without establishing first-use trust just by opening a chat. */
+  async checkKnown(scope:string,directory:PublicKeyDirectory,isCurrent:()=>boolean,proofs:CheckedDeviceContinuity[]=[]):Promise<void>{
+    await this.reconcile(scope,directory,isCurrent,true,proofs,true);
+  }
+
+  private async reconcile(scope:string,directory:PublicKeyDirectory,isCurrent:()=>boolean,allowSubset:boolean,proofs:CheckedDeviceContinuity[]=[],existingOnly=false):Promise<PublicKeyDirectory>{
     const fingerprint=await deriveDirectoryFingerprint(directory);
     if(!isCurrent())throw new Error('La comprobación ya no está activa.');
     let selected=directory,pending=0,authorized=false;
     await this.update(scope,directory.userId,current=>{
       if(!isCurrent())throw new Error('La comprobación ya no está activa.');
+      if (existingOnly && !current) return undefined;
       const acceptedRoot=this.acceptedRoot(current,proofs);
       // An established root can never be replaced by a server-supplied directory.
       if(current?.accountRoot&&directory.accountIdentity?.rootKey&&current.accountRoot!==directory.accountIdentity.rootKey){
@@ -121,12 +127,23 @@ export class IdentityTrustService {
     return pin?.accountRoot ?? proofs.find(proof=>proof.accountRoot&&(!pin||
       proof.rootEndorsed&&pin.devices?.some(device=>device.deviceId===proof.sourceDeviceId&&device.identity===proof.sourceIdentity)))?.accountRoot;
   }
-  async confirm(scope:string,directory:PublicKeyDirectory,isCurrent:()=>boolean=()=>true):Promise<void>{
+  async confirm(scope:string,directory:PublicKeyDirectory,isCurrent:()=>boolean=()=>true,proofs:CheckedDeviceContinuity[]=[]):Promise<void>{
     const fingerprint=await deriveDirectoryFingerprint(directory);
     if(!isCurrent())throw new Error('La comparación ya no está activa.');
     await this.update(scope,directory.userId,current=>{
       if(!isCurrent())throw new Error('La comparación ya no está activa.');
-      return {...(current?.accountRoot?{accountRoot:current.accountRoot}:{}),digest:fingerprint.digest,devices:fingerprint.deviceIdentities,verified:true,verifiedAt:new Date().toISOString()};
+      const verified: Pin = { digest: fingerprint.digest, devices: fingerprint.deviceIdentities, verified: true, verifiedAt: new Date().toISOString() };
+      const suppliedRoot = directory.accountIdentity?.rootKey;
+      const endorsedRoot = this.acceptedRoot(verified, proofs);
+      if (suppliedRoot && endorsedRoot === suppliedRoot) return { ...verified, accountRoot: endorsedRoot };
+      if (!current?.accountRoot) return verified;
+      if (!suppliedRoot || current.accountRoot === suppliedRoot) return { ...verified, accountRoot: current.accountRoot };
+      // A QR compares device keys. An unendorsed root change with exactly those
+      // same device keys cannot be confirmed through the unchanged QR alone.
+      if (current.digest === fingerprint.digest) throw new Error('La nueva identidad de la cuenta todavía no está autorizada.');
+      // The independently compared replacement is a new device pin. Leave its
+      // account root unset until it is endorsed by a known identity.
+      return verified;
     });
     this.clearChanged(scope,directory.userId);
     this.setPending(scope,directory.userId,0);
@@ -267,7 +284,7 @@ export class IdentityTrustService {
       return next;
     });
   }
-  private async update(scope:string,userId:string,change:(pin:Pin|undefined)=>Pin):Promise<void>{
+  private async update(scope:string,userId:string,change:(pin:Pin|undefined)=>Pin|undefined):Promise<void>{
     const db=await this.open();
     await new Promise<void>((resolve,reject)=>{
       const tx=db.transaction('pins','readwrite');const store=tx.objectStore('pins');

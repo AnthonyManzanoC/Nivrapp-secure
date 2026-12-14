@@ -30,12 +30,12 @@ export class EncryptedDownloadService {
   private readonly auth = inject(AuthService);
   private readonly fetch = inject(ENCRYPTED_FETCH);
 
-  file(id: string, isCurrent = () => true): Promise<ArrayBuffer> {
+  file(id: string, isCurrent = () => true, maxPreviewBytes?: number): Promise<ArrayBuffer> {
     const path = `/files/${encodeURIComponent(id)}`;
-    return this.download(`${path}/download-access`, `${path}/blob`, isCurrent);
+    return this.download(`${path}/download-access`, `${path}/blob`, isCurrent, maxPreviewBytes);
   }
 
-  async download(accessPath: string, fallbackPath: string, isCurrent = () => true): Promise<ArrayBuffer> {
+  async download(accessPath: string, fallbackPath: string, isCurrent = () => true, maxPreviewBytes?: number): Promise<ArrayBuffer> {
     const session = this.auth.session();
     const current = () => isCurrent() && this.auth.session()?.user.id === session?.user.id && this.auth.session()?.device.id === session?.device.id;
     const assertCurrent = () => { if (!current()) throw new Error('Download context changed'); };
@@ -46,6 +46,7 @@ export class EncryptedDownloadService {
       assertCurrent();
       if (validEncryptedDownload(access)) {
         expectedSize = access.encryptedSize;
+        if (maxPreviewBytes !== undefined && expectedSize > maxPreviewBytes) throw new Error('Inline image is too large');
         const response = await this.fetch(access.url, {
           credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', cache: 'no-store', signal: AbortSignal.timeout(60000),
         });
@@ -85,6 +86,8 @@ export class EncryptedDownloadService {
       // Older/single-node APIs and storage without browser CORS retain the authorized encrypted proxy.
     }
     assertCurrent();
+    // Inline loads only use the path with an authenticated size and a bounded stream.
+    if (maxPreviewBytes !== undefined) throw new Error('Inline preview unavailable');
     const bytes = await firstValueFrom(this.api.getArrayBuffer(fallbackPath));
     assertCurrent();
     if (!bytes.byteLength || bytes.byteLength > MAX_ENCRYPTED_BYTES || (expectedSize !== null && bytes.byteLength !== expectedSize))

@@ -1,9 +1,11 @@
 using System.Globalization;
 using System.Text.Json;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using Nivra.Api.Domain;
 using Nivra.Api.Infrastructure;
 using Nivra.Api.Security;
+using Nivra.Api.Realtime;
 using Nivra.Api.Services;
 
 namespace Nivra.Api.Endpoints;
@@ -35,7 +37,8 @@ public static partial class EndpointExtensions
     public static void MapAccountHistorySyncEndpoints(this WebApplication app)
     {
         var routes=app.MapGroup("/account/history-sync").RequireRateLimiting("auth");
-        routes.MapPost("/",async Task<IResult>(AccountHistoryUpload request,HttpContext http,NivraDbContext db,TimeProvider clock,IConfiguration configuration,CancellationToken ct)=>{
+        routes.MapPost("/",async Task<IResult>(AccountHistoryUpload request,HttpContext http,NivraDbContext db,TimeProvider clock,IConfiguration configuration,
+            IHubContext<NivraHub> hub,ILoggerFactory loggerFactory,CancellationToken ct)=>{
             var current=http.GetCurrentUser();if(current is null)return Results.Unauthorized();
             http.Response.Headers.CacheControl="no-store";
             if(request.Messages is null||request.Messages.Count is <1 or >8||request.Messages.Select(row=>row?.MessageId).Distinct().Count()!=request.Messages.Count)return Results.BadRequest();
@@ -44,7 +47,8 @@ public static partial class EndpointExtensions
             if(request.Messages.Any(row=>!ValidAccountHistoryEnvelope(current.UserId,root.RootKey,row)))return Results.BadRequest(new{code="invalid_history_signature"});
             var ids=request.Messages.Select(row=>row.MessageId).ToList();
             // Serialize writers per account so concurrent phones cannot replace or duplicate an archive entry.
-            return await CallCoordination.RunAsync(db,async()=>{
+            var committed = false;
+            var result = await CallCoordination.RunAsync(db,async Task<IResult> () => {
                 await using var tx=await CallCoordination.LockAsync(db,"account-history:"+current.UserId,ct);
                 var now=clock.GetUtcNow();
                 var permitted=await ArchivableHistory(db,current.UserId,ids,now)
@@ -71,8 +75,27 @@ public static partial class EndpointExtensions
                     db.AccountHistorySync.AddRange(additions);
                     await db.SaveChangesAsync(ct);
                 }
-                await tx.CommitAsync(ct);return Results.Ok(new{accepted});
+                await tx.CommitAsync(ct);
+                committed = additions.Count > 0;
+                return Results.Ok(new{accepted});
             });
+            if (committed)
+            {
+                // This is only a wake-up hint. All ciphertext is fetched using
+                // the receiving device's own session and current permissions.
+                using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                try
+                {
+                    await hub.Clients.Group(GroupsFor.User(current.UserId)).SendAsync("account.historyUpdated",
+                        new { userId = current.UserId, sourceDeviceId = current.DeviceId }, budget.Token).WaitAsync(budget.Token);
+                }
+                catch (Exception ex)
+                {
+                    loggerFactory.CreateLogger("Nivra.AccountHistorySync").LogWarning(ex,
+                        "Realtime history hint was unavailable after successful archive persistence.");
+                }
+            }
+            return result;
         }).WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(16L * 1024 * 1024));
         routes.MapGet("/",async Task<IResult>(string? after,HttpContext http,NivraDbContext db,TimeProvider clock,CancellationToken ct)=>{
             var current=http.GetCurrentUser();if(current is null)return Results.Unauthorized();

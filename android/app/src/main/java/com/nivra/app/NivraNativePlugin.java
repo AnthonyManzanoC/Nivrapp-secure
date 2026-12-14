@@ -930,6 +930,13 @@ public class NivraNativePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void clearConversationNotifications(PluginCall call) {
+        NivraMessagingService.clearConversationNotifications(getContext(), call.getString("conversationId", ""),
+            call.getString("userId", ""), call.getString("deviceId", ""));
+        call.resolve();
+    }
+
+    @PluginMethod
     public void getPendingShareIntent(PluginCall call) {
         JSObject result = new JSObject();
         synchronized (pendingShareIntents) {

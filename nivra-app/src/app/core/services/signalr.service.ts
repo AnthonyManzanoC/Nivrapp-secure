@@ -296,6 +296,7 @@ export class SignalrService implements OnDestroy {
     const forward = (type: string) => (payload: unknown) => { if (current()) this.events$.next({ type, payload }); };
     [
       'message.received',
+      'account.historyUpdated',
       'message.receipt',
       'sync_read_receipts',
       'conversation.typing',
@@ -376,6 +377,7 @@ export class SignalrService implements OnDestroy {
   private unbind(connection: HubConnection): void {
     [
       'message.received',
+      'account.historyUpdated',
       'message.receipt',
       'sync_read_receipts',
       'conversation.typing',

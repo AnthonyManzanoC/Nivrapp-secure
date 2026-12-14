@@ -26,7 +26,14 @@
         </span>
         <div>
           <h1>{{ conversation() ? chat.conversationTitle(conversation()!) : ('CHAT.TITLE' | translate:'Chat') }}</h1>
-          <p>{{ chat.presenceLabel(conversation()) }}</p>
+          <p>
+            @if (identityPendingDevices() && !identityChanged()) {
+              <ion-icon class="contact-identity-pending" name="time-outline" role="img"
+                [attr.aria-label]="'IDENTITY.STATE_DEVICE_PENDING' | translate:'Dispositivos pendientes'"
+                [title]="'IDENTITY.STATE_DEVICE_PENDING' | translate:'Dispositivos pendientes'"></ion-icon>
+            }
+            {{ chat.presenceLabel(conversation()) }}
+          </p>
         </div>
       </button>
       <ion-buttons slot="end" [style.visibility]="selectionMode ? 'hidden' : null">
@@ -327,7 +334,8 @@
                 @let sticker = file.sticker === true && !video;
                 <article class="media-message-card" [class.video]="video" [class.sticker]="sticker">
                   <div class="media-message-frame">
-                    <button type="button" class="media-message-preview" [disabled]="downloadingId === message.id"
+                    <button #inlinePhoto type="button" class="media-message-preview" [attr.data-inline-photo]="!video && !sticker ? message.id : null"
+                      [disabled]="downloadingId === message.id"
                       (click)="openMediaItem(message)" [attr.aria-label]="('COMMON.OPEN' | translate:'Abrir') + ' ' + chat.fileName(file)">
                       @if (chat.mediaPreview(file.fileId || file.downloadFile || file.previewFile); as media) {
                         @if (video) {
@@ -486,11 +494,6 @@
     }
     @if (identityChanged()) {
       <app-chat-identity-change-notice [disabled]="sending || profileActionBusy" (verify)="verifyIdentity()" />
-    } @else if(identityPendingDevices();as pending) {
-      <div class="identity-device-note" role="status" [appTransientNotice]="pending" [appNoticeDuration]="12000">
-        <span>Los mensajes van a los equipos conocidos. {{pending === 1 ? 'Hay un dispositivo nuevo por comprobar.' : 'Hay dispositivos nuevos por comprobar.'}}</span>
-        <button type="button" (click)="verifyIdentity()">Revisar</button>
-      </div>
     } @else if(identityDeviceAuthorized();as authorized) {
       <div class="identity-device-note" role="status" [appTransientNotice]="authorized" [appNoticeDuration]="6000">
         <span>Tu contacto vinculó otro equipo. Nivra comprobó su llave de forma segura.</span>
@@ -535,6 +538,9 @@
         </select>
       </label>
     </div>
+    @if (captureRestrictionNotice(); as restriction) {
+      <p class="composer-notice">{{ restriction }}</p>
+    }
     }
     @if (emojiPanelOpen) {
       <app-chat-expression-picker [disabled]="sending || chat.uploading() || isBlocked() || !canSendMessages()" [stickersDisabled]="!!editingMessage" (emojiSelected)="appendEmoji($event)" (stickerSelected)="sendSticker($event)" (closed)="emojiPanelOpen = false" />

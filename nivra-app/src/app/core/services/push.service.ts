@@ -74,6 +74,8 @@ export class PushService {
   private readonly browserCallNotifications = new Map<string, Notification>();
   private readonly silencedRings = new Map<string, number>();
   private readonly browserNotifications = new Set<Notification>();
+  private readonly foregroundToasts = new Map<HTMLIonToastElement, Record<string, string>>();
+  private visibleConversation: { conversationId: string; userId: string; deviceId: string } | null = null;
   private pushClickQueue: Promise<void> = Promise.resolve();
   private readonly pushClicks = new Map<string, { at: number; promise: Promise<void> }>();
   private observedPushScope = '';
@@ -117,6 +119,7 @@ export class PushService {
       window.removeEventListener('online', foregroundRepair); window.removeEventListener('focus', foregroundRepair);
       document.removeEventListener('visibilitychange', foregroundRepair);
       for (const notification of this.browserNotifications) notification.close();
+      for (const toast of this.foregroundToasts.keys()) void toast.dismiss(undefined, 'closed').catch(() => undefined);
     });
     void this.deviceWipe.processPendingAccountWipes().catch(() => undefined);
     void this.consumePendingPushIntent().catch(() => undefined);
@@ -137,6 +140,7 @@ export class PushService {
       const pushScope = this.pushScope();
       if (pushScope !== this.observedPushScope) {
         this.observedPushScope = pushScope;
+        for (const toast of this.foregroundToasts.keys()) void toast.dismiss(undefined, 'account-changed').catch(() => undefined);
         this.tokenId.set(null); this.registeredOnServer.set(null); this.serverReady.set(false);
         this.lastNativeSuccessAt = 0; this.lastNativeAttemptAt = 0; this.nativeRepairAttempt = 0;
         this.cancelNativeRepair();
@@ -924,9 +928,9 @@ export class PushService {
     if (type === 'contact-joined' && active()) {
       this.contactSync.markContactJoinedHint();
     }
-    if (type === 'end-call' || type === 'missed-call' || type === 'call-ended' || type === 'call-rejected') {
+    if (['end-call', 'missed-call', 'call-ended', 'call-rejected', 'call-timeout', 'call-failed'].includes(type)) {
       await this.cancelCallNotification(data['callId'], { userId, deviceId });
-      if (source === 'desktop-inactive' && type !== 'missed-call') return;
+      if (type !== 'missed-call') return;
     }
     if (data['action'] === 'decline') {
       await this.cancelCallNotification(data['callId'], { userId, deviceId });
@@ -938,7 +942,7 @@ export class PushService {
     if (source === 'web-fcm' && active() && this.realtime.connected()) {
       return;
     }
-    if (this.shouldSkipVisual(data)) {
+    if (this.isMessageForVisibleConversation(data) || this.shouldSkipVisual(data)) {
       return;
     }
     if (source === 'desktop-inactive') {
@@ -956,7 +960,7 @@ export class PushService {
     const action = data['action'] === 'accept' || data['action'] === 'answer' ? 'answer'
       : data['action'] === 'decline' || data['action'] === 'reject' ? 'reject' : 'open';
     const identity = data['nivraIntentId'] || '';
-    const key = JSON.stringify([userId, deviceId, data['callId'] || data['tag'], action, identity]);
+    const key = JSON.stringify([userId, deviceId, data['callId'] || data['messageId'] || data['tag'], action, identity]);
     const now = Date.now();
     for (const [id, entry] of this.pushClicks) if (now - entry.at > 300_000) this.pushClicks.delete(id);
     const prior = this.pushClicks.get(key);
@@ -1048,14 +1052,47 @@ export class PushService {
     }).catch(() => undefined);
   }
 
+  setVisibleConversation(conversationId: string | null): void {
+    const session = this.auth.session();
+    const previous = this.visibleConversation;
+    const next = session && conversationId && !this.privateChats.isLocked(conversationId)
+      ? { conversationId, userId: session.user.id, deviceId: session.device.id } : null;
+    this.visibleConversation = next;
+    if (!next || (previous?.conversationId === next.conversationId && previous.userId === next.userId
+      && previous.deviceId === next.deviceId)) return;
+    for (const [toast, data] of this.foregroundToasts) {
+      if (this.isMessageForVisibleConversation(data)) void toast.dismiss(undefined, 'conversation-open').catch(() => undefined);
+    }
+    for (const notification of this.browserNotifications) {
+      if (this.isMessageForVisibleConversation(notification.data)) notification.close();
+    }
+    void this.nativeDevice.clearConversationNotifications(next).catch(() => undefined);
+    if ('serviceWorker' in navigator) {
+      void navigator.serviceWorker.getRegistration().then(async registration => {
+        for (const notification of await registration?.getNotifications() ?? []) {
+          if (this.isMessageForVisibleConversation(notification.data)) notification.close();
+        }
+      }).catch(() => undefined);
+    }
+  }
+
+  private isMessageForVisibleConversation(data?: Record<string, string>): boolean {
+    const open = this.visibleConversation;
+    return Boolean(open && data && this.normalizePushType(data['type']) === 'message'
+      && data['conversationId'] === open.conversationId && data['recipientUserId'] === open.userId
+      && data['recipientDeviceId'] === open.deviceId && this.isAppInteractive());
+  }
+
   private async showForegroundToast(data: Record<string, string>): Promise<void> {
     const visual = await this.visualForData(data);
+    if (this.isMessageForVisibleConversation(data) || this.destroyRef.destroyed) return;
     const toast = await this.toastController.create({
       header: visual.title,
       message: visual.body,
       duration: 2500,
       animated: true,
       position: 'top',
+      swipeGesture: 'vertical',
       color: 'dark',
       cssClass: 'nivra-premium-toast nivra-safe-toast',
       buttons: [
@@ -1072,7 +1109,17 @@ export class PushService {
         },
       ],
     });
-    await toast.present();
+    this.foregroundToasts.set(toast, data);
+    void toast.onDidDismiss().then(() => this.foregroundToasts.delete(toast)).catch(() => undefined);
+    try {
+      await toast.present();
+      if (this.isMessageForVisibleConversation(data) || this.destroyRef.destroyed) {
+        await toast.dismiss(undefined, 'conversation-open');
+      }
+    } catch (error) {
+      this.foregroundToasts.delete(toast);
+      throw error;
+    }
   }
 
   private async showBrowserNotification(data: Record<string, string>): Promise<void> {
@@ -1080,6 +1127,7 @@ export class PushService {
       return;
     }
     const visual = await this.visualForData(data);
+    if (this.isMessageForVisibleConversation(data) || this.destroyRef.destroyed) return;
     const options: NotificationOptions = {
       body: visual.body,
       tag: visual.tag,
@@ -1268,6 +1316,11 @@ export class PushService {
 
   private async cancelCallNotification(callId?: string, scope?: { userId: string; deviceId: string }): Promise<void> {
     if (!callId) return;
+    for (const [toast, data] of this.foregroundToasts) {
+      if (data['callId'] === callId && data['recipientUserId'] === scope?.userId && data['recipientDeviceId'] === scope?.deviceId) {
+        void toast.dismiss(undefined, 'call-ended').catch(() => undefined);
+      }
+    }
     if (!Capacitor.isNativePlatform()) {
       const key = JSON.stringify([scope?.userId, scope?.deviceId, callId]);
       this.browserCallNotifications.get(key)?.close(); this.browserCallNotifications.delete(key);

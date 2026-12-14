@@ -154,6 +154,13 @@ describe('actual application Double Ratchet delivery', () => {
     const current=(await new Promise<any>(resolve=>alice.service.api.post('/keys/batch',{userIds:['usr-bob']}).subscribe(resolve)))[0];
     await trust.forDelivery(scope,current,()=>true,await alice.service.deviceContinuities(current));
     const newBob=await client('bob-reinstalled','bob');await newBob.service.pump();await certify(newBob);directory.delete(bob.target.deviceId);
+    const refreshed = (await new Promise<any>(resolve => alice.service.api.post('/keys/batch', { userIds: ['usr-bob'] }).subscribe(resolve)))[0];
+    const openLocal = spyOn(alice.service, 'open').and.rejectWith(new Error('Local key store temporarily unavailable'));
+    const certificateProofs = await alice.service.deviceContinuities(refreshed);
+    expect(certificateProofs).toEqual([jasmine.objectContaining({ targetDeviceId: newBob.target.deviceId, rootEndorsed: false })]);
+    await trust.checkKnown(scope, refreshed, () => true, certificateProofs);
+    expect((await trust.continuity(scope, refreshed)).state).toBe('verified');
+    openLocal.and.callThrough();
     const payload={type:'text',text:'new device, no history'};
     const delivered=await alice.service.encrypt('chat-test','after-reinstall',payload,[newBob.target],null);
     expect((await newBob.service.decrypt(response(alice,delivered,'after-reinstall'),delivered[0])).text).toBe('new device, no history');
@@ -316,7 +323,7 @@ describe('actual application Double Ratchet delivery', () => {
     const transfer = { id: 'transfer_real_archive', userId: source.target.userId, targetDeviceId: linked.target.deviceId, targetIdentityKey: JSON.stringify(linked.keys.publicJwk), expiresAt: new Date(Date.now() + 600000).toISOString() };
     const createArchive = (record: any): any => {
       const archive: any = Object.create(HistoryArchiveService.prototype);
-      Object.assign(archive, { auth: record.service.auth, lock: record.service.appLock, crypto: record.service.crypto, history: record.service.history, api: record.service.api, ratchet: record.service, imported$: new Subject(), running: false, receiving: new Map() });
+      Object.assign(archive, { auth: record.service.auth, lock: record.service.appLock, crypto: record.service.crypto, history: record.service.history, api: record.service.api, ratchet: record.service, imported$: new Subject(), importedMessages$: new Subject(), running: false, receiving: new Map() });
       return archive;
     };
     const sending = createArchive(source), receiving = createArchive(linked);

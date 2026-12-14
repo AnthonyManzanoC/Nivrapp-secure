@@ -161,7 +161,7 @@ describe('Identity verification return and comparison', () => {
     page.code = (await deriveUnverifiedSafetyNumber(own, other)).display;
     page.comparison = `nivra-identity-v1:${page.code.toUpperCase()}`;
     await page.confirm();
-    expect(trust.confirm).toHaveBeenCalledOnceWith(JSON.stringify(['alice', 'phone']), other, jasmine.any(Function));
+    expect(trust.confirm).toHaveBeenCalledOnceWith(JSON.stringify(['alice', 'phone']), other, jasmine.any(Function), []);
     expect(page.verified).toBeTrue();
     expect(page.busy).toBeFalse();
   });
@@ -176,7 +176,7 @@ describe('Identity verification return and comparison', () => {
     expect(page.code).toBe(expected); expect(page.qr).toMatch(/^data:image\/png/);
     expect(trust.confirm).not.toHaveBeenCalled(); expect(page.verified).toBeFalse();
     page.comparison = page.code; await page.confirm();
-    expect(trust.confirm).toHaveBeenCalledOnceWith(JSON.stringify(['alice', 'phone']), other, jasmine.any(Function));
+    expect(trust.confirm).toHaveBeenCalledOnceWith(JSON.stringify(['alice', 'phone']), other, jasmine.any(Function), []);
     expect(page.verified).toBeTrue();
   });
 
@@ -258,7 +258,7 @@ describe('Identity verification return and comparison', () => {
     const confirmation = page.confirm(); await started;
     session.set({ user: { id: 'other-account', alias: 'other-account' }, device: { id: 'other-device' } });
     release(); await confirmation;
-    expect(trust.confirm).toHaveBeenCalledOnceWith(JSON.stringify(['alice', 'phone']), other, jasmine.any(Function));
+    expect(trust.confirm).toHaveBeenCalledOnceWith(JSON.stringify(['alice', 'phone']), other, jasmine.any(Function), []);
     expect(page.verified).toBeFalse(); expect(page.message).toBe('');
   });
 
@@ -339,7 +339,7 @@ describe('Identity verification return and comparison', () => {
     const page = createPage();
     await page.loadIdentity();
     await page.compareQr(`nivra-identity-v1:${page.code}`);
-    expect(trust.confirm).toHaveBeenCalledOnceWith(JSON.stringify(['alice', 'phone']), other, jasmine.any(Function));
+    expect(trust.confirm).toHaveBeenCalledOnceWith(JSON.stringify(['alice', 'phone']), other, jasmine.any(Function), []);
     expect(page.verified).toBeTrue();
   });
 

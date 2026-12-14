@@ -417,7 +417,7 @@ export class AuthService implements OnDestroy {
     return true;
   }
 
-  updateUser(user: NivraUser): void {
+  async updateUser(user: NivraUser): Promise<void> {
     const current = this.session();
     if (!current || user.id !== current.user.id) {
       return;
@@ -426,7 +426,7 @@ export class AuthService implements OnDestroy {
     const intent = this.authIntentEpoch;
     const isCurrent = () => this.authIntentEpoch === intent && this.sessionGeneration() === generation
       && this.session()?.user.id === current.user.id && this.session()?.device.id === current.device.id;
-    void this.accountSessions.updateProfile(user, current.device.id, isCurrent).then(snapshot => {
+    await this.accountSessions.updateProfile(user, current.device.id, isCurrent).then(snapshot => {
       if (!isCurrent()) return;
       const updated = snapshot?.sessions.find(auth => auth.user.id === current.user.id && auth.device.id === current.device.id);
       if (updated) this.adoptSession(updated);

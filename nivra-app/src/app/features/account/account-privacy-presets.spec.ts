@@ -97,7 +97,7 @@ describe('Account privacy preset persistence', () => {
   });
 
   it('keeps a draft on the form until saving and discards it on an account switch', () => {
-    page.patchPrivacyTtl('3600');
+    page.patchPrivacyTtl(3600);
     expect(page.privacyForm()?.defaultMessageTtlSeconds).toBe(3600);
     expect(account.effectivePrivacy()?.defaultMessageTtlSeconds).toBeNull();
     session.set({ user: { id: 'other', privacySettings: { defaultMessageTtlSeconds: null } }, device: { id: 'phone' } });

@@ -105,9 +105,21 @@ export class RatchetMessagingService implements OnDestroy {
     if(!directory.accountIdentity&&!directory.devices.some(device=>device.continuity))return [];
     const owner=this.owner();
     return this.run(async()=>{
-      owner.assert();const engine=await this.open(false);owner.assert();
-      const state=await this.state(engine);
-      const result=[...await checkedDeviceContinuities(directory,state.peers,verifyDeviceContinuity),...await checkedAccountDevices(directory,state.peers,verifyDeviceContinuity)];owner.assert();return result;
+      let peers: ApplicationState['peers'] = {};
+      try {
+        owner.assert();
+        const engine = await this.open(false);
+        owner.assert();
+        peers = (await this.state(engine)).peers;
+      } catch {
+        // Existing root pins can validate account certificates during local
+        // ratchet recovery. No device can endorse a new root without its pin.
+        owner.assert();
+      }
+      const result = [...await checkedDeviceContinuities(directory, peers, verifyDeviceContinuity),
+        ...await checkedAccountDevices(directory, peers, verifyDeviceContinuity)];
+      owner.assert();
+      return result;
     }).catch(()=>[]);
   }
   private async enabled(): Promise<boolean> {

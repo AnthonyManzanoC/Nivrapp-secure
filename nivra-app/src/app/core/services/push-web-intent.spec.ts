@@ -48,3 +48,52 @@ describe('Web Push receipt and notification click', () => {
     expect(handled).not.toHaveBeenCalled();
   });
 });
+
+describe('Visible chat notifications', () => {
+  const message = { type: 'message', conversationId: 'chat-a', recipientUserId: 'alice', recipientDeviceId: 'phone-a' };
+
+  function setup() {
+    const service = Object.create(PushService.prototype);
+    const nativeClear = jasmine.createSpy('nativeClear').and.resolveTo();
+    const toast = {
+      present: jasmine.createSpy('present').and.resolveTo(),
+      dismiss: jasmine.createSpy('dismiss').and.resolveTo(),
+      onDidDismiss: () => new Promise<void>(() => undefined),
+    };
+    Object.assign(service, {
+      auth: { session: () => ({ user: { id: 'alice' }, device: { id: 'phone-a' } }) },
+      privateChats: { isLocked: () => false },
+      nativeDevice: { clearConversationNotifications: nativeClear },
+      foregroundToasts: new Map(),
+      browserNotifications: new Set(),
+      destroyRef: { destroyed: false },
+      toastController: { create: jasmine.createSpy('create').and.resolveTo(toast) },
+    });
+    spyOn(service, 'isAppInteractive').and.returnValue(true);
+    spyOn(service, 'visualForData').and.resolveTo({ title: 'Nivra', body: 'Mensaje privado' });
+    return { service, toast, nativeClear };
+  }
+
+  it('enables the dismiss gesture and removes the chat toast when the conversation opens', async () => {
+    const { service, toast, nativeClear } = setup();
+    await service.showForegroundToast(message);
+    expect(service.toastController.create).toHaveBeenCalledWith(jasmine.objectContaining({ swipeGesture: 'vertical' }));
+    expect(toast.present).toHaveBeenCalledTimes(1);
+
+    service.setVisibleConversation('chat-a');
+    expect(toast.dismiss).toHaveBeenCalledWith(undefined, 'conversation-open');
+    expect(nativeClear).toHaveBeenCalledOnceWith({ conversationId: 'chat-a', userId: 'alice', deviceId: 'phone-a' });
+    await service.showForegroundToast(message);
+    expect(toast.present).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps alerts for another account, another conversation and a call', () => {
+    const { service } = setup();
+    const dismiss = jasmine.createSpy().and.resolveTo();
+    service.foregroundToasts.set({ dismiss }, { ...message, recipientUserId: 'other' });
+    service.foregroundToasts.set({ dismiss }, { ...message, conversationId: 'chat-b' });
+    service.foregroundToasts.set({ dismiss }, { ...message, type: 'incoming-call', callId: 'call-a' });
+    service.setVisibleConversation('chat-a');
+    expect(dismiss).not.toHaveBeenCalled();
+  });
+});

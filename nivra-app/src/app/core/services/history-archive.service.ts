@@ -23,6 +23,12 @@ interface Progress {
 }
 const CHUNK_CHARS = 24000;
 
+export interface ImportedChatHistory {
+  userId: string;
+  deviceId: string;
+  messages: ChatMessageVm[];
+}
+
 /** Approved, paged history transfer. Only history is copied; each device keeps its own ratchet keys. */
 @Injectable({ providedIn: 'root' })
 export class HistoryArchiveService implements OnDestroy {
@@ -33,10 +39,15 @@ export class HistoryArchiveService implements OnDestroy {
   private readonly api = inject(NivraApiService);
   private readonly ratchet = inject(RatchetMessagingService);
   readonly imported$ = new Subject<void>();
+  readonly importedMessages$ = new Subject<ImportedChatHistory>();
   private running = false;
   private readonly receiving = new Map<string, number>();
   private readonly timer = window.setInterval(() => { void this.pump().catch(() => undefined); }, 2500);
-  ngOnDestroy(): void { window.clearInterval(this.timer); this.imported$.complete(); }
+  ngOnDestroy(): void {
+    window.clearInterval(this.timer);
+    this.imported$.complete();
+    this.importedMessages$.complete();
+  }
   private owner() {
     const session = this.auth.session();
     if (!session || this.lock.isContentLocked()) throw Error('Desbloquea Nivra para transferir el historial.');
@@ -200,6 +211,7 @@ export class HistoryArchiveService implements OnDestroy {
     const guards = new Map(candidates.map(message => [message.id, this.history.messageWriteGuard(owner.userId, message.conversationId, message.id)]));
     const authoritative = await firstValueFrom(this.api.post<MessageHistoryRecoveryResponse>('/messages/history-recovery', { messageIds: candidates.map(message => message.id) }).pipe(timeout(15000))); owner.assert();
     const allowed = new Map(authoritative.messages.map(message => [message.id, message]));
+    const imported: Array<{ message: ChatMessageVm; guard: () => boolean }> = [];
     for (const candidate of candidates) {
       const server = allowed.get(candidate.id);
       if (!server || server.conversationId !== candidate.conversationId || server.senderUserId !== candidate.senderUserId || server.senderDeviceId !== candidate.senderDeviceId || Date.parse(server.serverReceivedAt) !== Date.parse(candidate.at) || server.deleteAfterRead || server.expiresAt && Date.parse(server.expiresAt) <= Date.now()) continue;
@@ -210,9 +222,16 @@ export class HistoryArchiveService implements OnDestroy {
       const records = ['reaction', 'edit', 'delete'].includes(message.payload.type) ? [delivery] : [delivery, message];
       await this.history.mergeArchiveMessages(owner.userId, records, () => { owner.assert(); return guard(); }); owner.assert();
       for (const record of records) {
-        if (!await this.history.messageById(owner.userId, record.conversationId, record.id)) throw Error('No se pudo guardar el historial recibido.');
+        const saved = await this.history.messageById(owner.userId, record.conversationId, record.id);
+        if (!saved) throw Error('No se pudo guardar el historial recibido.');
+        owner.assert();
+        if (record === message && !saved.decryptError) imported.push({ message: saved, guard });
       }
     }
+    // Publish only rows retained by the local merge. A readable live row can
+    // contain newer edits than the encrypted copy that this archive supplied.
+    const messages = imported.filter(item => item.guard()).map(item => item.message);
+    if (messages.length) this.importedMessages$.next({ userId: owner.userId, deviceId: owner.deviceId, messages });
     this.imported$.next();
   }
 }

@@ -20,7 +20,7 @@ import {
 } from '@ionic/angular/standalone';
 import { addIcons } from 'ionicons';
 import { backspaceOutline, cameraOutline, checkmarkCircleOutline, checkmarkOutline, chevronForwardOutline, closeOutline, copyOutline, createOutline, fingerPrintOutline, imageOutline, keypadOutline, lockClosedOutline, logOutOutline, moonOutline, notificationsOffOutline, notificationsOutline, personAddOutline, phonePortraitOutline, qrCodeOutline, refreshOutline, scanOutline, shareSocialOutline, shieldCheckmarkOutline, sunnyOutline, trashOutline, warningOutline } from 'ionicons/icons';
-import { AccountService } from '../../core/services/account.service';
+import { AccountService, accountMessageDuration } from '../../core/services/account.service';
 import { AuthService } from '../../core/services/auth.service';
 import { LiveDeviceLinkComponent } from './live-device-link.component';
 import { CallsService } from '../../core/services/calls.service';
@@ -73,6 +73,7 @@ export class AccountPage implements OnInit, AfterViewInit, OnDestroy {
     const draft = this.currentPrivacyDraft();
     return saved && draft ? { ...saved, ...draft.patch } : saved;
   });
+  readonly privacyMessageDuration = computed(() => accountMessageDuration(this.privacyForm()));
   readonly hasPrivacyChanges = computed(() => this.currentPrivacyDraft() !== null);
   readonly deviceAuthority = inject(DeviceAuthorityService);
   readonly appLock = inject(AppLockService);
@@ -545,11 +546,14 @@ export class AccountPage implements OnInit, AfterViewInit, OnDestroy {
     this.patchPrivacyDraft({ [key]: value });
   }
 
-  patchPrivacyTtl(value: string): void {
-    const seconds = Number(value);
+  patchPrivacyTtl(seconds: number): void {
     if (this.defaultTtlOptions.some(option => option.value === seconds)) {
       this.patchPrivacy('defaultMessageTtlSeconds', seconds);
     }
+  }
+
+  hasStandardPrivacyDuration(seconds: number): boolean {
+    return this.defaultTtlOptions.some(option => option.value === seconds);
   }
 
   private currentPrivacyDraft() {

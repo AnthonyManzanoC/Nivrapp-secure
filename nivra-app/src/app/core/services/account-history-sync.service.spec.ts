@@ -1,8 +1,9 @@
 import { signal } from '@angular/core';
+import { fakeAsync, tick } from '@angular/core/testing';
 import { of, Subject, throwError } from 'rxjs';
 import { AccountHistoryUnsupportedMessage } from '../utils/account-history-sync';
 import { AccountHistorySyncService } from './account-history-sync.service';
-import { HistoryArchiveService } from './history-archive.service';
+import { HistoryArchiveService, ImportedChatHistory } from './history-archive.service';
 
 describe('automatic account history recovery boundaries',()=>{
   let service:any,session:any,generation:any,lockCycle:any,history:any,identity:any,archive:any,api:any;
@@ -14,8 +15,35 @@ describe('automatic account history recovery boundaries',()=>{
     archive={importMessages:jasmine.createSpy().and.resolveTo()};
     api={get:jasmine.createSpy().and.returnValue(of({messages:[{messageId:message.id}],next:'9007199254740993',hasMore:false})),post:jasmine.createSpy().and.returnValue(of({accepted:[message.id]}))};
     service=Object.assign(Object.create(AccountHistorySyncService.prototype),{auth:{session,sessionGeneration:generation},lock:{isContentLocked:()=>false,lockCycle},identity,archive,history,api,network:{readTimeoutMs:()=>30_000},
-      running:null,scope:'alice-web',scans:[],scanPrepared:true,scanAt:Date.now(),queued:new Map(),uploaded:new Set(),retryAt:0,nextRestoreAt:0,restoreComplete:false,state:signal('idle')});
+      running:null,scope:'alice-web',scans:[],scanPrepared:true,scanAt:Date.now(),queued:new Map(),uploaded:new Set(),retryAt:0,nextRestoreAt:0,restoreComplete:false,remoteRestoreRequested:false,remoteRestoreTimer:null,lastRestoreAt:0,state:signal('idle')});
   });
+  it('merges repeated hints from trusted sibling sessions and waits for the bounded restore interval', fakeAsync(() => {
+    service.syncScope();
+    service.nextRestoreAt = Date.now() + 60_000;
+    service.lastRestoreAt = Date.now();
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    spyOn(service, 'pump').and.resolveTo();
+    service.requestRemoteRestore({ userId: 'bob', sourceDeviceId: 'other' });
+    service.requestRemoteRestore({ userId: 'alice', sourceDeviceId: 'web' });
+    expect(service.remoteRestoreTimer).toBeNull();
+    service.requestRemoteRestore({ userId: 'alice', sourceDeviceId: 'apk1' });
+    service.requestRemoteRestore({ userId: 'alice', sourceDeviceId: 'apk2' });
+    tick(14_999);
+    expect(service.pump).not.toHaveBeenCalled();
+    tick(1);
+    expect(service.pump).toHaveBeenCalledTimes(1);
+    expect(service.nextRestoreAt).toBe(0);
+  }));
+
+  it('discards a scheduled restore hint after the signed-in account changes', fakeAsync(() => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    spyOn(service, 'pump').and.resolveTo();
+    service.requestRemoteRestore({ userId: 'alice', sourceDeviceId: 'apk1' });
+    session.set({ user: { id: 'bob' }, device: { id: 'other-web' } });
+    tick(1200);
+    expect(service.pump).not.toHaveBeenCalled();
+  }));
+
   it('commits a lossless cursor only after verified decryption and authoritative guarded hydration',async()=>{
     const order:string[]=[];
     identity.openHistory.and.callFake(async()=>{order.push('decrypt');return message;});archive.importMessages.and.callFake(async()=>order.push('import'));
@@ -138,9 +166,39 @@ describe('root archive shares the guarded history importer',()=>{
     const merge=jasmine.createSpy().and.resolveTo(),guard=jasmine.createSpy().and.returnValue(false);
     const history={messageWriteGuard:()=>guard,mergeArchiveMessages:merge,messageById:async()=>candidate};
     const api={post:jasmine.createSpy().and.returnValue(of({messages:[],deletedMessages:[{messageId:candidate.id}]}))};
-    const service:any=Object.assign(Object.create(HistoryArchiveService.prototype),{auth:{session:()=>({user:{id:'alice'},device:{id:'web'}}),sessionGeneration:()=>1},lock:{isContentLocked:()=>false},history,api,imported$:new Subject<void>()});
+    const service:any=Object.assign(Object.create(HistoryArchiveService.prototype),{auth:{session:()=>({user:{id:'alice'},device:{id:'web'}}),sessionGeneration:()=>1},lock:{isContentLocked:()=>false},history,api,imported$:new Subject<void>(),importedMessages$:new Subject<ImportedChatHistory>()});
     await service.importMessages([candidate]);expect(merge).not.toHaveBeenCalled();
     api.post.and.returnValue(of({messages:[{id:candidate.id,clientMessageId:candidate.clientMessageId,conversationId:candidate.conversationId,senderUserId:'alice',senderDeviceId:'apk1',serverReceivedAt:candidate.at,deleteAfterRead:false,receipts:[]}],deletedMessages:[]}));
     await service.importMessages([candidate]);expect(guard).toHaveBeenCalled();expect(merge).not.toHaveBeenCalled();
+  });
+
+  it('publishes the retained photo and text rows only after authoritative permission and encrypted storage', async () => {
+    const photo = { ...candidate, id: 'photo_id', clientMessageId: 'photo_client',
+      payload: { type: 'file', text: 'Foto', mime: 'image/png', fileId: 'foto', fileKey: 'test', fileIv: 'test' } };
+    const denied = { ...candidate, id: 'revoked_id' };
+    const previous = { ...candidate, payload: { type: 'text', text: 'Texto editado mientras llega la copia' } };
+    const read = new Map<string, any>([[candidate.conversationId + candidate.id, previous]]);
+    const mergeArchiveMessages = jasmine.createSpy().and.callFake(async (_owner, messages: any[]) => {
+      for (const message of messages) {
+        const key = message.conversationId + message.id;
+        if (!read.has(key)) read.set(key, message);
+      }
+    });
+    const history = { messageWriteGuard: () => () => true, mergeArchiveMessages,
+      messageById: async (_owner: string, conversationId: string, id: string) => read.get(conversationId + id) };
+    const response = (message: any) => ({ id: message.id, clientMessageId: message.clientMessageId,
+      conversationId: message.conversationId, senderUserId: message.senderUserId, senderDeviceId: message.senderDeviceId,
+      serverReceivedAt: message.at, deleteAfterRead: false, receipts: [] });
+    const api = { post: () => of({ messages: [response(candidate), response(photo)], deletedMessages: [{ messageId: denied.id }] }) };
+    const importedMessages$ = new Subject<ImportedChatHistory>();
+    const notified = jasmine.createSpy('publish'); importedMessages$.subscribe(notified);
+    const service: HistoryArchiveService = Object.assign(Object.create(HistoryArchiveService.prototype), {
+      auth: { session: () => ({ user: { id: 'alice' }, device: { id: 'web' } }), sessionGeneration: () => 1 },
+      lock: { isContentLocked: () => false }, history, api, importedMessages$, imported$: new Subject<void>(),
+    });
+    await service.importMessages([candidate, photo, denied]);
+    expect(mergeArchiveMessages).toHaveBeenCalledTimes(2);
+    expect(notified).toHaveBeenCalledOnceWith({ userId: 'alice', deviceId: 'web',
+      messages: [previous, jasmine.objectContaining({ id: photo.id, payload: photo.payload })] });
   });
 });

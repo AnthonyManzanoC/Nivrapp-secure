@@ -1,6 +1,6 @@
 # Nivra Private Messenger
 
-Código actual **10.2.4**, Android **build 68**. Revisión del 13 de diciembre de 2026.
+Código actual **10.2.5**, Android **build 69**. Revisión del 13 de diciembre de 2026.
 
 Nivra es un mensajero con chats privados y grupales, contactos, comunidades, historias, listas de difusión, bóveda y llamadas. Comparte una interfaz Angular/Ionic entre Web, Android (Capacitor) y Windows (Electron); la API .NET usa PostgreSQL y SignalR.
 
@@ -16,7 +16,7 @@ La guía incluye dieciséis áreas funcionales con accesos directos, buscador y 
 
 ## Matriz del estado real
 
-La [nota de la versión 10.2.4](docs/release-10.2.4.md) recoge los cambios y el alcance de las pruebas.
+La [nota de la versión 10.2.5](docs/release-10.2.5.md) recoge los cambios y el alcance de las pruebas.
 
 | Área | Estado en código | Dependencias y límites |
 | --- | --- | --- |

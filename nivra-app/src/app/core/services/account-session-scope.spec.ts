@@ -111,6 +111,24 @@ describe('Account request isolation and refresh cost', () => {
     expect(session().user.id).toBe('owner-a');
     expect(updateUser).not.toHaveBeenCalled();
   });
+  it('waits for the saved privacy setting to reach protected session storage', async () => {
+    let finishWrite!: () => void;
+    updateUser.and.callFake(user => new Promise<void>(resolve => {
+      finishWrite = () => { session.set({ ...session(), user }); resolve(); };
+    }));
+    let saved = false;
+    const pending = service.updatePrivacy({ defaultMessageTtlSeconds: 0 }).then(() => { saved = true; });
+    requests[0].response.next({ defaultMessageTtlSeconds: null });
+    await Promise.resolve();
+    expect(service.effectivePrivacy()?.defaultMessageTtlSeconds).toBeNull();
+    expect(saved).toBeFalse();
+    expect(finishWrite).toBeDefined();
+    finishWrite();
+    await pending;
+    expect(session().user.privacySettings.defaultMessageTtlSeconds).toBeNull();
+    expect(saved).toBeTrue();
+  });
+
   it('keeps the latest authoritative expiration when an older read resolves last', async () => {
     const old = service.refreshPrivacy();
     const current = service.refreshPrivacy(true);

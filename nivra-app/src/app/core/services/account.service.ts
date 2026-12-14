@@ -13,6 +13,13 @@ import { CryptoService } from './crypto.service';
 import { NivraApiService } from './nivra-api.service';
 import { SignalrService } from './signalr.service';
 
+/** A saved null means no expiry. Missing values remain unsynchronized. */
+export function accountMessageDuration(privacy: PrivacySettings | null | undefined): number | null {
+  const seconds = privacy?.defaultMessageTtlSeconds;
+  if (seconds === null) return 0;
+  return typeof seconds === 'number' && Number.isSafeInteger(seconds) && seconds >= 0 ? seconds : null;
+}
+
 @Injectable({ providedIn: 'root' })
 export class AccountService {
   private readonly api = inject(NivraApiService);
@@ -89,7 +96,8 @@ export class AccountService {
       ]);
       const current = this.auth.session();
       if (!this.isCurrent(scope, revision) || !current || me.id !== current.user.id) return;
-      this.auth.updateUser({ ...me, privacySettings: this.effectivePrivacy() ?? me.privacySettings });
+      await this.auth.updateUser({ ...me, privacySettings: this.effectivePrivacy() ?? me.privacySettings });
+      if (!this.isCurrent(scope, revision)) return;
       this.devices.set(devices ?? []);
       this.entitlements.set(entitlements);
     } finally {
@@ -127,7 +135,8 @@ export class AccountService {
     }
     this.requireCurrent(scope, revision);
     const profile = { ...user, privacySettings: this.privacy() ?? user.privacySettings };
-    this.auth.updateUser(profile);
+    await this.auth.updateUser(profile);
+    this.requireCurrent(scope, revision);
     return profile;
   }
 
@@ -147,8 +156,9 @@ export class AccountService {
     const privacy = await firstValueFrom(this.api.patch<PrivacySettings>('/privacy', patch));
     this.requireCurrent(scope, revision);
     ++this.privacyRevision;
-    this.publishPrivacy(scope, privacy);
-    return privacy;
+    await this.publishPrivacy(scope, privacy);
+    this.requireCurrent(scope, revision);
+    return this.privacy() ?? privacy;
   }
 
   refreshPrivacy(replaceInFlight = false, persistToSession = true): Promise<void> {
@@ -162,7 +172,7 @@ export class AccountService {
       .then(settings => {
         if (this.privacyInFlight?.promise !== promise || !this.isCurrent(scope, revision)
           || privacyRevision !== this.privacyRevision) return;
-        this.publishPrivacy(scope, settings, persistToSession);
+        return this.publishPrivacy(scope, settings, persistToSession);
       })
       .finally(() => {
         if (this.privacyInFlight?.promise === promise) this.privacyInFlight = null;
@@ -171,13 +181,13 @@ export class AccountService {
     return promise;
   }
 
-  private publishPrivacy(scope: string, settings: PrivacySettings, persistToSession = true): void {
+  private async publishPrivacy(scope: string, settings: PrivacySettings, persistToSession = true): Promise<void> {
     const current = this.auth.session();
     if (!current || !settings) return;
     this.confirmedPrivacy.set({ scope, settings });
     // Save the confirmed settings for a later offline session.
     if (persistToSession && JSON.stringify(current.user.privacySettings) !== JSON.stringify(settings)) {
-      this.auth.updateUser({ ...current.user, privacySettings: settings });
+      await this.auth.updateUser({ ...current.user, privacySettings: settings });
     }
   }
 

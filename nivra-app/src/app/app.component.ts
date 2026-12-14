@@ -93,6 +93,7 @@ export class AppComponent {
   private readonly launcherAppearance = inject(LauncherAppearanceService);
   private readonly currentUrl = signal(this.router.url);
   private readonly foreground = signal(document.visibilityState !== 'hidden');
+  private readonly windowFocused = signal(document.hasFocus());
   private readonly dismissedWebVersion = signal<string | null>(null);
   readonly showWebUpdate = computed(() => {
     const version = this.webLaunch.availableVersion();
@@ -215,6 +216,15 @@ export class AppComponent {
     });
 
     effect(() => {
+      const url = this.currentUrl();
+      const selected = this.chat.selectedConversationId();
+      const [, area, tab, id, extra] = url.split(/[?#]/, 1)[0].split('/');
+      const opened = area === 'app' && tab === 'chats' && !extra ? id : undefined;
+      const visible = this.foreground() && this.windowFocused() && this.accountView.ready() && !this.appLock.isContentLocked() && opened === selected;
+      this.push.setVisibleConversation(visible ? selected : null);
+    });
+
+    effect(() => {
       const message = this.push.lastMessage();
       const data = message?.data as Record<string, string> | undefined;
       if (!this.auth.isAuthenticated() || !data || !this.accountView.ready()) {
@@ -226,7 +236,8 @@ export class AppComponent {
       const session = this.auth.session()!;
       if ((data['recipientUserId'] && data['recipientUserId'] !== session.user.id)
         || (data['recipientDeviceId'] && data['recipientDeviceId'] !== session.device.id)) return;
-      const key = `${session.user.id}:${session.device.id}:${data['tag'] || data['messageId'] || data['callId'] || JSON.stringify(data)}`;
+      const routeIdentity = data['nivraIntentId'] || data['messageId'] || data['callId'] || data['tag'];
+      const key = `${session.user.id}:${session.device.id}:${routeIdentity || JSON.stringify(data)}`;
       if (key === this.lastPushRouteKey) {
         return;
       }
@@ -402,11 +413,16 @@ export class AppComponent {
     const restorePage = (event: PageTransitionEvent) => {
       if (event.persisted && this.foreground() && document.visibilityState !== 'hidden') void this.handleAppResume();
     };
+    const synchronizeFocus = () => this.windowFocused.set(document.hasFocus());
     document.addEventListener('visibilitychange', synchronizeForeground);
     window.addEventListener('pageshow', restorePage);
+    window.addEventListener('focus', synchronizeFocus);
+    window.addEventListener('blur', synchronizeFocus);
     this.destroyRef.onDestroy(() => {
       document.removeEventListener('visibilitychange', synchronizeForeground);
       window.removeEventListener('pageshow', restorePage);
+      window.removeEventListener('focus', synchronizeFocus);
+      window.removeEventListener('blur', synchronizeFocus);
     });
     if (Capacitor.isNativePlatform()) {
       void this.nativeDevice.addPushMessagesDeletedListener?.(() => {
