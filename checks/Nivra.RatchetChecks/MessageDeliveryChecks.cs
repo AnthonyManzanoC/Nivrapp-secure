@@ -139,6 +139,21 @@ public static class MessageDeliveryChecks
                 "each committed load message has one atomically persisted receiving-user notification job");
         }
         var privateReadId = persistedIds[24];
+        var oneViewId = persistedIds[25];
+        await Mutate(async db => (await db.Messages.SingleAsync(row => row.Id == oneViewId)).DeleteAfterRead = true);
+        using (var response = await Post("bob-hybrid", "/messages/sync/read", new AccountMessageReadRequest(chatId, [oneViewId])))
+            Check((await response.Content.ReadFromJsonAsync<MessageSyncAckResponse>(json))?.Acknowledged == 1,
+                "viewing the one-view card acknowledges it privately without consuming it");
+        using (var response = await Post("bob-client-two", "/messages/sync/read-state", new MessageSyncAckRequest([oneViewId])))
+            Check((await response.Content.ReadFromJsonAsync<List<AccountMessageReadState>>(json))?.Single().MessageId == oneViewId,
+                "another device recovers the one-view card account acknowledgment");
+        await Mutate(async db =>
+        {
+            var message = await db.Messages.SingleAsync(row => row.Id == oneViewId);
+            var receipt = message.Receipts.Single(row => row.UserId == peerUser && row.DeviceId == peerDevice);
+            Check(receipt.AccountReadAt is not null && receipt.ReadAt is null && receipt.DeletedAt is null,
+                "a card acknowledgment neither leaks a public read receipt nor destroys the one-view content");
+        });
         using (var response = await Post(null, "/messages/sync/read", new AccountMessageReadRequest(chatId, [privateReadId])))
             Check(response.StatusCode == HttpStatusCode.Unauthorized, "private read synchronization requires authentication");
         using (var response = await Post("stranger", "/messages/sync/read", new AccountMessageReadRequest(chatId, [privateReadId])))

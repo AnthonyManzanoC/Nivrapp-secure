@@ -11,13 +11,16 @@ import { NetworkPolicyService } from './network-policy.service';
 import { NivraApiService } from './nivra-api.service';
 import { SignalrService } from './signalr.service';
 
-interface HistoryPage { messages: AccountHistoryEnvelope[]; next: string; hasMore: boolean; }
+interface HistoryPage { messages: AccountHistoryEnvelope[]; next: string; hasMore: boolean; recent?: AccountHistoryEnvelope[]; }
 interface Scan { account: string; conversation: string; before?: string; beforeId?: string; complete: boolean; }
 interface SyncOwner { userId: string; deviceId: string; assert: () => void; }
 const PAGE_SIZE = 8;
 const MAX_PAGES_PER_TURN = 3;
+const MAX_PENDING_RECENT = 32;
 const MINUTE = 60_000;
 const REALTIME_RESTORE_INTERVAL = 2500;
+const FOREGROUND_LATEST_INTERVAL = 15_000;
+const messageIdPattern = /^[a-zA-Z0-9_-]{1,64}$/;
 const validCursor = (value: unknown): value is string => typeof value === 'string'
   && /^(?:0|[1-9]\d{0,18})$/.test(value) && BigInt(value) <= 9223372036854775807n;
 /** Background root-backed history. Device authority is a routing preference, never an encryption privilege. */
@@ -44,8 +47,10 @@ export class AccountHistorySyncService implements OnDestroy {
   private nextRestoreAt = 0;
   private restoreComplete = false;
   private remoteRestoreRequested = false;
+  private readonly recentRemoteIds = new Set<string>();
   private remoteRestoreTimer: number | null = null;
   private lastRestoreAt = 0;
+  private restoreLatestOnWake = true;
   private readonly remoteHistory = this.signalr.events$.subscribe(event => {
     if (event.type === 'account.historyUpdated') this.requestRemoteRestore(event.payload);
     if (event.type === 'reconnected') this.wake();
@@ -72,14 +77,7 @@ export class AccountHistorySyncService implements OnDestroy {
     if(this.queued.size)void this.pump().catch(()=>undefined);
   });
   private readonly timer=window.setInterval(()=>{void this.pump().catch(()=>undefined);},15000);
-  private readonly wake = () => {
-    if (document.visibilityState === 'hidden') return;
-    // A resumed app can see new history promptly, while duplicate visibility
-    // and online events cannot turn a single resume into repeated requests.
-    if (this.restoreComplete && Date.now() - this.lastRestoreAt >= REALTIME_RESTORE_INTERVAL) this.nextRestoreAt = 0;
-    void this.pump();
-    this.scheduleRemoteRestore();
-  };
+  private readonly wake = () => this.resume();
 
   constructor() {
     window.addEventListener('online', this.wake);
@@ -93,6 +91,19 @@ export class AccountHistorySyncService implements OnDestroy {
       });
     });
   }
+  resume(): void {
+    if (document.visibilityState === 'hidden') return;
+    const idle = Date.now() - this.lastRestoreAt;
+    if (idle >= FOREGROUND_LATEST_INTERVAL) {
+      this.restoreLatestOnWake = true;
+      this.nextRestoreAt = 0;
+    } else if (this.restoreComplete && idle >= REALTIME_RESTORE_INTERVAL) {
+      this.nextRestoreAt = 0;
+    }
+    void this.pump();
+    this.scheduleRemoteRestore();
+  }
+
   ngOnDestroy():void{
     this.destroyed=true;
     window.clearInterval(this.timer);
@@ -118,7 +129,9 @@ export class AccountHistorySyncService implements OnDestroy {
       this.nextRestoreAt = 0;
       this.restoreComplete = false;
       this.remoteRestoreRequested = false;
+      this.recentRemoteIds.clear();
       this.lastRestoreAt = 0;
+      this.restoreLatestOnWake = true;
       this.cancelRemoteRestoreTimer();
       this.state.set('idle');
     }
@@ -126,10 +139,20 @@ export class AccountHistorySyncService implements OnDestroy {
   }
   private requestRemoteRestore(payload: unknown): void {
     const session = this.auth.session();
-    const event = payload as { userId?: string; sourceDeviceId?: string } | null;
+    const event = payload as { userId?: string; sourceDeviceId?: string; messageIds?: unknown } | null;
     if (!session || this.lock.isContentLocked() || event?.userId !== session.user.id
         || !event.sourceDeviceId || event.sourceDeviceId === session.device.id) return;
     this.syncScope();
+    if (Array.isArray(event.messageIds) && event.messageIds.length <= PAGE_SIZE) {
+      for (const id of event.messageIds) {
+        if (typeof id === 'string' && messageIdPattern.test(id) && !this.uploaded.has(id)) {
+          this.recentRemoteIds.add(id);
+        }
+      }
+      while (this.recentRemoteIds.size > MAX_PENDING_RECENT) {
+        this.recentRemoteIds.delete(this.recentRemoteIds.values().next().value!);
+      }
+    }
     this.remoteRestoreRequested = true;
     this.scheduleRemoteRestore();
   }
@@ -171,9 +194,12 @@ export class AccountHistorySyncService implements OnDestroy {
     const scope = this.syncScope();
     const now = Date.now();
     if (this.running?.scope === scope || now < this.retryAt) return;
-    const restoreDue = now >= this.nextRestoreAt;
-    const captureDue = this.queued.size > 0 || !this.scanPrepared
-      || this.scans.some(scan => !scan.complete) || now > this.scanAt + 5 * MINUTE;
+    // A locally confirmed registration starts with no older archive.
+    // A sibling update can still wake recovery immediately.
+    const freshlyRegistered = this.auth.isFirstUseOfNewAccount?.() && !this.remoteRestoreRequested;
+    const restoreDue = !freshlyRegistered && now >= this.nextRestoreAt;
+    const captureDue = this.queued.size > 0 || !freshlyRegistered && (!this.scanPrepared
+      || this.scans.some(scan => !scan.complete) || now > this.scanAt + 5 * MINUTE);
     if (!restoreDue && !captureDue) return;
     const operation = { scope };
     this.running = operation;
@@ -195,20 +221,22 @@ export class AccountHistorySyncService implements OnDestroy {
           this.remoteRestoreRequested = false;
           this.cancelRemoteRestoreTimer();
           this.lastRestoreAt = Date.now();
-          const restored = await this.restore(root, owner); owner.assert();
+          const restored = await this.restore(root, owner, this.restoreLatestOnWake); owner.assert();
+          this.restoreLatestOnWake = false;
           this.restoreComplete = restored;
           this.nextRestoreAt = Date.now() + (restored ? MINUTE : REALTIME_RESTORE_INTERVAL);
-          if (!restored) this.remoteRestoreRequested = true;
+          if (!restored || this.recentRemoteIds.size) this.remoteRestoreRequested = true;
         }
         if (captureDue) await this.capture(owner);
         owner.assert();
-        this.state.set(this.restoreComplete&&this.scans.every(scan=>scan.complete)&&this.queued.size===0?'ready':'syncing');
+        this.state.set((this.restoreComplete || freshlyRegistered) && this.scans.every(scan => scan.complete) && !this.queued.size ? 'ready' : 'syncing');
       });
     }catch(error){
       // Older API versions and offline dependencies keep P2P/history recovery intact; never declare success.
       if(!this.destroyed&&scope===this.currentScope()&&this.auth.session()&&!this.lock.isContentLocked()){
         const status=(error as {status?:number})?.status;
         this.state.set('unavailable');this.retryAt=Date.now()+(status===404||status===429?MINUTE:15000);
+        if (this.recentRemoteIds.size) this.remoteRestoreRequested = true;
       }
     }finally{
       if(this.running===operation){
@@ -219,21 +247,38 @@ export class AccountHistorySyncService implements OnDestroy {
   }
   private remember(id:string):void{
     this.uploaded.add(id);this.queued.delete(id);
+    this.recentRemoteIds.delete(id);
     while(this.uploaded.size>10000)this.uploaded.delete(this.uploaded.keys().next().value!);
   }
-  private async restore(root:string, owner = this.owner()):Promise<boolean>{
+  private async restore(root:string, owner = this.owner(), includeLatest = false):Promise<boolean>{
     const key='account-history-sync:'+owner.deviceId;
     let saved=await this.history.readRatchetState(owner.userId,key);owner.assert();
     const checkpoint=saved?.state as {v?:number;root?:string;cursor?:string}|undefined;
     let cursor=checkpoint?.v===1&&checkpoint.root===root&&validCursor(checkpoint.cursor)?checkpoint.cursor:'0';
     for(let turn=0;turn<MAX_PAGES_PER_TURN;turn++){
-      const page=await firstValueFrom(this.api.get<HistoryPage>('/account/history-sync?after='+encodeURIComponent(cursor)).pipe(timeout(this.network.readTimeoutMs())));owner.assert();
+      const recentIds = [...this.recentRemoteIds].slice(-PAGE_SIZE);
+      const parameters = new URLSearchParams({ after: cursor });
+      const latest = includeLatest && turn === 0 && recentIds.length === 0;
+      if (recentIds.length) parameters.set('recent', recentIds.join(','));
+      else if (latest) parameters.set('latest', 'true');
+      const page = await firstValueFrom(this.api.get<HistoryPage>('/account/history-sync?' + parameters.toString())
+        .pipe(timeout(this.network.readTimeoutMs())));
+      owner.assert();
       if(!page||!Array.isArray(page.messages)||page.messages.length>PAGE_SIZE||!validCursor(page.next)||BigInt(page.next)<BigInt(cursor)
         ||typeof page.hasMore!=='boolean'||(page.hasMore||page.messages.length>0)&&page.next===cursor
         ||new Set(page.messages.map(row=>row?.messageId)).size!==page.messages.length)throw Error('Página de historial inválida.');
-      const messages:ChatMessageVm[]=[];
-      for(const row of page.messages){messages.push(await this.identity.openHistory(row));owner.assert();}
-      if(messages.length){await this.archive.importMessages(messages);owner.assert();for(const message of messages)this.remember(message.id);}
+      const recent = page.recent === undefined ? [] : page.recent;
+      if (!Array.isArray(recent) || recent.length > (latest ? PAGE_SIZE : recentIds.length)
+          || new Set(recent.map(row => row?.messageId)).size !== recent.length
+          || recent.some(row => !row?.messageId || !messageIdPattern.test(row.messageId) || !latest && !recentIds.includes(row.messageId))) {
+        throw Error('Actualización de historial inválida.');
+      }
+      // Reveal current messages before opening older archive rows. The priority
+      // batch never changes the durable cursor or replaces a live message.
+      await this.importRows(recent, owner);
+      await this.importRows(page.messages, owner);
+      owner.assert();
+      for (const id of recentIds) this.recentRemoteIds.delete(id);
       if(page.next!==cursor){
         const revision=await this.history.commitRatchetState(owner.userId,key,saved?.revision??0,{v:1,root,cursor:page.next});owner.assert();
         saved={revision,state:{v:1,root,cursor:page.next}};cursor=page.next;
@@ -242,6 +287,18 @@ export class AccountHistorySyncService implements OnDestroy {
     }
     return false;
   }
+  private async importRows(rows: AccountHistoryEnvelope[], owner: SyncOwner): Promise<void> {
+    if (!rows.length) return;
+    const messages: ChatMessageVm[] = [];
+    for (const row of rows) {
+      messages.push(await this.identity.openHistory(row));
+      owner.assert();
+    }
+    await this.archive.importMessages(messages);
+    owner.assert();
+    for (const message of messages) this.remember(message.id);
+  }
+
   private async capture(owner = this.owner()):Promise<void>{
     if(this.scanPrepared&&Date.now()>this.scanAt+5*MINUTE&&this.scans.every(scan=>scan.complete))this.scanPrepared=false;
     if(!this.scanPrepared){

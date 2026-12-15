@@ -455,6 +455,11 @@
         <div class="chats-actions-menu" role="menu" (keydown)="onChatMenuKeydown($event)" [attr.aria-label]="chat.conversationTitle(conversation)">
           <p class="conversation-menu-title">{{ chat.conversationTitle(conversation) }}</p>
           <button type="button" role="menuitem" (click)="chooseConversationAction('select')"><ion-icon name="checkmark-outline" aria-hidden="true"></ion-icon>Seleccionar chat</button>
+          @let unread = chat.hasUnreadConversation(conversation);
+          <button type="button" role="menuitem" (click)="chooseConversationAction(unread ? 'mark-read' : 'mark-unread')">
+            <ion-icon [name]="unread ? 'mail-open-outline' : 'mail-unread-outline'" aria-hidden="true"></ion-icon>
+            {{ unread ? ('CHATS.MARK_READ' | translate:'Marcar como leído') : ('CHATS.MARK_UNREAD' | translate:'Marcar como no leído') }}
+          </button>
           <button type="button" role="menuitem" (click)="chooseConversationAction('pin')"><ion-icon name="pin-outline" aria-hidden="true"></ion-icon>{{ chat.isConversationPinned(conversation.id) ? ('CHATS.UNPIN' | translate:'Desfijar') : ('CHATS.PIN' | translate:'Fijar') }}</button>
           <button type="button" role="menuitem" (click)="chooseConversationAction('mute')"><ion-icon [name]="chat.isConversationMuted(conversation.id) ? 'notifications-outline' : 'notifications-off-outline'" aria-hidden="true"></ion-icon>{{ chat.isConversationMuted(conversation.id) ? ('CHATS.UNMUTE' | translate:'Activar') : ('CHATS.MUTE' | translate:'Silenciar') }}</button>
           <button type="button" role="menuitem" (click)="chooseConversationAction('archive')"><ion-icon name="archive-outline" aria-hidden="true"></ion-icon>{{ chat.isConversationArchived(conversation.id) ? ('CHATS.UNARCHIVE' | translate:'Desarchivar') : ('CHATS.ARCHIVE' | translate:'Archivar') }}</button>

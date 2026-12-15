@@ -60,17 +60,23 @@ describe('conversation position during layout changes', () => {
     }
     Object.assign(scrollElement, { getBoundingClientRect: () => new DOMRect(0, 80, 300, 400) });
     const markRead = jasmine.createSpy('markConversationRead').and.resolveTo();
+    const clearUnread = jasmine.createSpy('clearConversationUnreadReminder').and.resolveTo();
     Object.assign(page, { threadReadFrame: null, threadTimelineElement: timeline,
       privateChats: { isLocked: () => false, appLock: { isContentLocked: () => false } },
       messages: () => [{ id: 'older' }, { id: 'current' }],
-      chat: { isUnreadMessage: () => true, markConversationRead: markRead } });
+      chat: { isUnreadMessage: () => true, markConversationRead: markRead, clearConversationUnreadReminder: clearUnread } });
     page.scheduleVisibleRead();
     tick(17);
     expect(markRead).not.toHaveBeenCalled();
+    expect(clearUnread).not.toHaveBeenCalled();
     focus.and.returnValue(true);
     page.scheduleVisibleRead();
     tick(17);
     expect(markRead).toHaveBeenCalledOnceWith('current', new Set(['current']));
+    expect(clearUnread).toHaveBeenCalledOnceWith('current');
+    page.scheduleVisibleRead();
+    tick(17);
+    expect(clearUnread).toHaveBeenCalledTimes(1);
   }));
 
   it('keeps the latest message visible when new rows or a smaller viewport change the layout', fakeAsync(() => {

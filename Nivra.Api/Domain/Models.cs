@@ -276,6 +276,10 @@ public sealed class ConversationParticipant
     public bool CanChangePrivacy { get; set; }
     public DateTimeOffset JoinedAt { get; set; }
     public DateTimeOffset? RemovedAt { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool InboxMarkedUnread { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public long InboxRevision { get; set; }
 }
 
 public sealed class MessageEnvelope

@@ -452,6 +452,8 @@
   "CHATS.UNPIN": "Десфихар",
   "CHATS.UNREAD": "Нет лейдосов",
   "CHATS.UNREAD_TAG": "Нет лейдо",
+  "CHATS.MARK_READ": "Отметить как прочитанное",
+  "CHATS.MARK_UNREAD": "Отметить как непрочитанное",
   "COMMON.1_HOUR": "1 час",
   "COMMON.1_HOUR_SHORT": "1 h",
   "COMMON.1_MONTH": "1 раз",

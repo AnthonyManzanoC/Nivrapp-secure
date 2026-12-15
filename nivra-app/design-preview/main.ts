@@ -90,6 +90,7 @@ const chat: any = {
   },
   clearSelectedConversation: () => chat.selectedConversationId.set(null), searchPeople: async () => [],
   selectConversation: async (id: string) => chat.selectedConversationId.set(id),
+  setConversationUnread: (id: string, unread: boolean) => mutate({ id }, 'unread', unread),
   refreshChats: async () => true, presenceLabel: (item: any) => item.id === 'empty' ? 'cifrado extremo a extremo' : item.type === 'Group' ? '3 participantes' : 'online', checkLocalHistory: async () => {},
   hydrateConversationProfile:async()=>{},canSendToConversation:()=>true,isConversationBlocked:()=>false,
   conversationListPresence: (item: any) => ChatService.prototype.conversationListPresence.call(chat, item),

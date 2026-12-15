@@ -354,6 +354,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   private threadResizeObserver?: ResizeObserver;
   private threadFollowFrame: number | null = null;
   private threadReadFrame: number | null = null;
+  private unreadReminderCheckedFor: string | null = null;
   private threadViewActive = true;
   private followingLatest = true;
   private messageScrollRequest = 0;
@@ -643,6 +644,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
           this.draft = '';
         }
         this.composerConversationId = id;
+        this.unreadReminderCheckedFor = null;
         this.clearInitialScrollTimers(); this.openingLatest = true;
         this.followingLatest = true;
         this.showScrollToLatest = false;
@@ -745,6 +747,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
 
   ionViewWillLeave(): void {
     this.threadViewActive = false;
+    this.unreadReminderCheckedFor = null;
     this.lastContactTrustReview = undefined;
     this.captureViewActive.set(false);
     this.stopInitialScroll();
@@ -2719,8 +2722,11 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     this.threadReadFrame = window.requestAnimationFrame(() => {
       void content.getScrollElement().then(scroll => {
         if (!current()) return;
-        const unread = new Set(this.messages().filter(message => !message.decryptError && !message.deleteAfterRead
-          && this.chat.isUnreadMessage(message)).map(message => message.id));
+        if (this.unreadReminderCheckedFor !== conversationId) {
+          this.unreadReminderCheckedFor = conversationId;
+          void this.chat.clearConversationUnreadReminder(conversationId).catch(() => undefined);
+        }
+        const unread = new Set(this.messages().filter(message => this.chat.isUnreadMessage(message)).map(message => message.id));
         if (!unread.size) return;
         const viewport = scroll.getBoundingClientRect();
         const top = Math.max(0, viewport.top);

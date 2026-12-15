@@ -16,13 +16,15 @@ public sealed record AccountHistoryUpload(List<AccountHistoryEnvelope>? Messages
 
 public static partial class EndpointExtensions
 {
+    private const int AccountHistoryPageSize = 8;
+
     public static byte[] AccountHistoryStatement(string userId, AccountHistoryEnvelope row) => JsonSerializer.SerializeToUtf8Bytes(new object[] {
         "nivra-account-history-signature-v1", userId, row.RootKey, row.MessageId, row.ClientMessageId, row.ConversationId,
         row.SenderUserId, row.SenderDeviceId, row.At, row.Iv, row.Ciphertext }, AccountIdentityPolicy.Json);
 
     public static bool ValidAccountHistoryEnvelope(string userId, string root, AccountHistoryEnvelope? row)
     {
-        if (row is null || row.V != 1 || row.RootKey != root || row.MessageId?.Length is not (>0 and <=64) ||
+        if (row is null || row.V != 1 || row.RootKey != root || !IsAccountHistoryMessageId(row.MessageId) ||
             new[] {row.MessageId,row.ConversationId,row.SenderUserId,row.SenderDeviceId}.Any(value => value is null || value.Length is <1 or >128 || value.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '_' && c != '-')) ||
             string.IsNullOrWhiteSpace(row.ClientMessageId)||row.ClientMessageId.Length>128||
             row.At?.Length != 24 || !DateTimeOffset.TryParseExact(row.At,"yyyy-MM-dd'T'HH:mm:ss.fff'Z'",CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal,out _) ||
@@ -47,7 +49,7 @@ public static partial class EndpointExtensions
             if(request.Messages.Any(row=>!ValidAccountHistoryEnvelope(current.UserId,root.RootKey,row)))return Results.BadRequest(new{code="invalid_history_signature"});
             var ids=request.Messages.Select(row=>row.MessageId).ToList();
             // Serialize writers per account so concurrent phones cannot replace or duplicate an archive entry.
-            var committed = false;
+            string[] committedMessageIds = [];
             var result = await CallCoordination.RunAsync(db,async Task<IResult> () => {
                 await using var tx=await CallCoordination.LockAsync(db,"account-history:"+current.UserId,ct);
                 var now=clock.GetUtcNow();
@@ -76,10 +78,10 @@ public static partial class EndpointExtensions
                     await db.SaveChangesAsync(ct);
                 }
                 await tx.CommitAsync(ct);
-                committed = additions.Count > 0;
+                committedMessageIds = additions.Select(row => row.MessageId).ToArray();
                 return Results.Ok(new{accepted});
             });
-            if (committed)
+            if (committedMessageIds.Length > 0)
             {
                 // This is only a wake-up hint. All ciphertext is fetched using
                 // the receiving device's own session and current permissions.
@@ -87,7 +89,7 @@ public static partial class EndpointExtensions
                 try
                 {
                     await hub.Clients.Group(GroupsFor.User(current.UserId)).SendAsync("account.historyUpdated",
-                        new { userId = current.UserId, sourceDeviceId = current.DeviceId }, budget.Token).WaitAsync(budget.Token);
+                        new { userId = current.UserId, sourceDeviceId = current.DeviceId, messageIds = committedMessageIds }, budget.Token).WaitAsync(budget.Token);
                 }
                 catch (Exception ex)
                 {
@@ -97,14 +99,36 @@ public static partial class EndpointExtensions
             }
             return result;
         }).WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(16L * 1024 * 1024));
-        routes.MapGet("/",async Task<IResult>(string? after,HttpContext http,NivraDbContext db,TimeProvider clock,CancellationToken ct)=>{
+        routes.MapGet("/", async Task<IResult> (string? after, string? recent, bool? latest, HttpContext http, NivraDbContext db, TimeProvider clock, CancellationToken ct) => {
             var current=http.GetCurrentUser();if(current is null)return Results.Unauthorized();
             http.Response.Headers.CacheControl="no-store";
             if(!long.TryParse(after??"0",NumberStyles.None,CultureInfo.InvariantCulture,out var cursor)||cursor<0)return Results.BadRequest();
+            if (recent is { Length: > AccountHistoryPageSize * 65 }) return Results.BadRequest();
+            var hintedIds = recent?.Split(',') ?? [];
+            if (hintedIds.Length > AccountHistoryPageSize || hintedIds.Any(id => !IsAccountHistoryMessageId(id))) return Results.BadRequest();
             var root=AccountIdentityPolicy.Read(await db.AccountIdentities.AsNoTracking().SingleOrDefaultAsync(row=>row.UserId==current.UserId,ct));
             if(root is null)return Results.Conflict(new{code="account_identity_required"});
-            var rows=await db.Set<AccountHistorySyncItem>().AsNoTracking().Where(row=>row.UserId==current.UserId&&row.RootKey==root.RootKey&&row.Id>cursor).OrderBy(row=>row.Id).Take(9).ToListAsync(ct);
-            var page=rows.Take(8).ToList();var ids=page.Select(row=>row.MessageId).ToList();
+            var accountArchive = db.Set<AccountHistorySyncItem>().AsNoTracking()
+                .Where(row => row.UserId == current.UserId && row.RootKey == root.RootKey);
+            var rows = await accountArchive.Where(row => row.Id > cursor).OrderBy(row => row.Id).Take(AccountHistoryPageSize + 1).ToListAsync(ct);
+            var page = rows.Take(AccountHistoryPageSize).ToList();
+            var pageIds = page.Select(row => row.MessageId).ToList();
+            var missingHints = hintedIds.Except(pageIds, StringComparer.Ordinal).ToArray();
+            // A newly committed row can be delivered ahead of a large backlog;
+            // only the ordinary ascending page advances the durable cursor.
+            List<AccountHistorySyncItem> priority = [];
+            if (hintedIds.Length == 0 && latest == true)
+            {
+                // A device that was asleep may have missed the hint. Read one
+                // bounded recent window while the contiguous scan catches up.
+                priority = await accountArchive.Where(row => !pageIds.Contains(row.MessageId))
+                    .OrderByDescending(row => row.Id).Take(AccountHistoryPageSize).ToListAsync(ct);
+            }
+            else if (missingHints.Length > 0)
+            {
+                priority = await accountArchive.Where(row => missingHints.Contains(row.MessageId)).OrderBy(row => row.Id).ToListAsync(ct);
+            }
+            var ids = pageIds.Concat(priority.Select(row => row.MessageId)).ToList();
             var now=clock.GetUtcNow();
             var permitted=await ArchivableHistory(db,current.UserId,ids,now).Select(row=>row.Id).ToHashSetAsync(StringComparer.Ordinal,ct);
             // Bounded pruning of expired/deleted content, including rows already behind this device's cursor.
@@ -112,10 +136,20 @@ public static partial class EndpointExtensions
                 (message.DeleteAfterRead||message.ExpiresAt!=null&&message.ExpiresAt<=now||message.Receipts.Any(receipt=>receipt.UserId==current.UserId&&receipt.DeletedAt!=null))))
                 .OrderBy(row=>row.Id).Select(row=>row.Id).Take(64).ToListAsync(ct);
             if(stale.Count>0)await db.Set<AccountHistorySyncItem>().Where(row=>row.UserId==current.UserId&&stale.Contains(row.Id)).ExecuteDeleteAsync(ct);
-            return Results.Ok(new{messages=page.Where(row=>permitted.Contains(row.MessageId)).Select(row=>JsonSerializer.Deserialize<AccountHistoryEnvelope>(row.EnvelopeJson,AccountIdentityPolicy.Json)),
-                next=page.Count==0?cursor.ToString(CultureInfo.InvariantCulture):page[^1].Id.ToString(CultureInfo.InvariantCulture),hasMore=rows.Count>8});
+            IEnumerable<AccountHistoryEnvelope?> PermittedRows(IEnumerable<AccountHistorySyncItem> batch) =>
+                batch.Where(row => permitted.Contains(row.MessageId)).Select(row => JsonSerializer.Deserialize<AccountHistoryEnvelope>(row.EnvelopeJson, AccountIdentityPolicy.Json));
+            return Results.Ok(new
+            {
+                messages = PermittedRows(page),
+                recent = PermittedRows(priority),
+                next = (page.Count == 0 ? cursor : page[^1].Id).ToString(CultureInfo.InvariantCulture),
+                hasMore = rows.Count > AccountHistoryPageSize
+            });
         });
     }
+    private static bool IsAccountHistoryMessageId(string? id) =>
+        id is { Length: > 0 and <= 64 } && id.All(character => char.IsAsciiLetterOrDigit(character) || character is '_' or '-');
+
     private static IQueryable<MessageEnvelope> ArchivableHistory(NivraDbContext db,string userId,List<string> ids,DateTimeOffset now)
         => MessageHistoryRecoveryQuery(db.Messages.AsNoTracking(),db.Conversations.AsNoTracking(),userId,ids)
             .Where(message=>!message.DeleteAfterRead&&(message.ExpiresAt==null||message.ExpiresAt>now)

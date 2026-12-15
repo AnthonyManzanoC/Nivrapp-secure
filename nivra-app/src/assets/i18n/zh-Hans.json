@@ -452,6 +452,8 @@
   "CHATS.UNPIN": "德斯菲亚尔",
   "CHATS.UNREAD": "未读",
   "CHATS.UNREAD_TAG": "无莱多",
+  "CHATS.MARK_READ": "标为已读",
+  "CHATS.MARK_UNREAD": "标为未读",
   "COMMON.1_HOUR": "1小时",
   "COMMON.1_HOUR_SHORT": "1 h",
   "COMMON.1_MONTH": "1 小时",

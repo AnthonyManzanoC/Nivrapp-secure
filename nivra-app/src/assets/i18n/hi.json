@@ -452,6 +452,8 @@
   "CHATS.UNPIN": "Desfijar",
   "CHATS.UNREAD": "कोई लीडोस नहीं",
   "CHATS.UNREAD_TAG": "कोई लीडो नहीं",
+  "CHATS.MARK_READ": "पढ़ा हुआ चिह्नित करें",
+  "CHATS.MARK_UNREAD": "अपठित के रूप में चिह्नित करें",
   "COMMON.1_HOUR": "1 होरा",
   "COMMON.1_HOUR_SHORT": "1 h",
   "COMMON.1_MONTH": "1 मेस",

@@ -467,6 +467,7 @@ export class AppComponent {
     void this.account.refreshPrivacy().catch(() => undefined);
     if (Capacitor.isNativePlatform()) void this.push.resumeNativeRegistration().catch(() => undefined);
     void this.realtime.connect().catch(() => undefined);
+    this.accountHistorySync.resume();
     await this.chat.resumeSoftSync().catch(() => undefined);
   }
 

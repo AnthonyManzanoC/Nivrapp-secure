@@ -623,6 +623,8 @@
   "CHATS.UNPIN": "Unpin",
   "CHATS.UNREAD": "Not read",
   "CHATS.UNREAD_TAG": "not read",
+  "CHATS.MARK_READ": "Mark as read",
+  "CHATS.MARK_UNREAD": "Mark as unread",
   "COMMON.1_HOUR": "1 hour",
   "COMMON.1_HOUR_SHORT": "1 hour",
   "COMMON.1_MONTH": "1 month",

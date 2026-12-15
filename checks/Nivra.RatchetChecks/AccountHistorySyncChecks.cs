@@ -63,6 +63,54 @@ public static class AccountHistorySyncChecks
         await Enroll("history-reentered-web");Check(await ReadCount(tokens["history-reentered-web"])==1,"automatic root recovery remains possible after every previous device was revoked");
         await using(var scope=app.Services.CreateAsyncScope()){var db=scope.ServiceProvider.GetRequiredService<NivraDbContext>();var message=await db.Messages.SingleAsync(row=>row.Id==valid.MessageId);message.Receipts.Add(new DeliveryReceipt{UserId=userId,DeviceId="history-reentered-web",DeletedAt=DateTimeOffset.UtcNow});await db.SaveChangesAsync();}
         Check(await ReadCount(tokens["history-reentered-web"])==0,"a later deletion suppresses an archive that was already uploaded");
+        var reentered = tokens["history-reentered-web"];
+        var priorityRows = Enumerable.Range(0, 9).Select(index => Row($"recent-{index}")).ToArray();
+        await using (var scope = app.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<NivraDbContext>();
+            db.Messages.AddRange(priorityRows.Select(row => new MessageEnvelope
+            {
+                Id = row.MessageId, ClientMessageId = row.ClientMessageId, ConversationId = row.ConversationId,
+                SenderUserId = row.SenderUserId, SenderDeviceId = row.SenderDeviceId, ServerReceivedAt = now,
+                Recipients = [new RecipientCiphertext { UserId = userId, DeviceId = "history-reentered-web", Ciphertext = "encrypted fixture" }]
+            }));
+            await db.SaveChangesAsync();
+        }
+        foreach (var batch in priorityRows.Chunk(8))
+        {
+            using var upload = await Request(reentered, HttpMethod.Post, "/account/history-sync", new AccountHistoryUpload(batch.ToList()));
+            Check(upload.StatusCode == HttpStatusCode.OK, "root-signed live history rows publish");
+        }
+        var newest = priorityRows[^1].MessageId;
+        var newestQuery = "/account/history-sync?after=0&recent=" + newest;
+        using (var response = await Request(reentered, HttpMethod.Get, newestQuery))
+        {
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            var page = json.RootElement;
+            var ordinaryIds = page.GetProperty("messages").EnumerateArray().Select(row => row.GetProperty("messageId").GetString());
+            Check(response.StatusCode == HttpStatusCode.OK && response.Headers.CacheControl?.NoStore == true
+                && page.GetProperty("hasMore").GetBoolean() && !ordinaryIds.Contains(newest)
+                && page.GetProperty("recent").EnumerateArray().Single().GetProperty("messageId").GetString() == newest,
+                "same-account session receives the newest authorized archive row ahead of earlier pages");
+            using var resumed = await Request(reentered, HttpMethod.Get, "/account/history-sync?after=" + page.GetProperty("next").GetString());
+            using var next = JsonDocument.Parse(await resumed.Content.ReadAsStringAsync());
+            Check(next.RootElement.GetProperty("messages").EnumerateArray().Any(row => row.GetProperty("messageId").GetString() == newest),
+                "priority delivery preserves the ordinary cursor and does not skip the rest of history");
+        }
+        using (var response = await Request(reentered, HttpMethod.Get, "/account/history-sync?recent=" + string.Join(',', priorityRows.Select(row => row.MessageId))))
+            Check(response.StatusCode == HttpStatusCode.BadRequest, "priority lookups reject an unbounded request");
+        await using (var scope = app.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<NivraDbContext>();
+            var row = await db.Messages.SingleAsync(message => message.Id == newest);
+            row.Receipts.Add(new DeliveryReceipt { UserId = userId, DeviceId = "history-reentered-web", DeletedAt = DateTimeOffset.UtcNow });
+            await db.SaveChangesAsync();
+        }
+        using (var response = await Request(reentered, HttpMethod.Get, newestQuery))
+        {
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Check(json.RootElement.GetProperty("recent").GetArrayLength() == 0, "priority lookups cannot restore a deleted message");
+        }
         Console.WriteLine($"PASS {checks} PostgreSQL account history synchronization checks");
     }
 }

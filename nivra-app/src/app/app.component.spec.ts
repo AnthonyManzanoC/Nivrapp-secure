@@ -78,10 +78,11 @@ describe('AppComponent', () => {
     const sync = jasmine.createSpy('sync').and.resolveTo();
     const privacy = jasmine.createSpy('privacy').and.returnValue(new Promise(() => undefined));
     const blocks = jasmine.createSpy('blocks').and.returnValue(new Promise(() => undefined));
+    const history = jasmine.createSpy('history');
     const biometry = jasmine.createSpy('biometry').and.returnValue(new Promise(() => undefined));
     const app: any = Object.assign(Object.create(AppComponent.prototype), {
       appLock: { refreshBiometryAvailability: biometry },
-      account: { refreshPrivacy: privacy }, contactBlocks: { refresh: blocks },
+      account: { refreshPrivacy: privacy }, contactBlocks: { refresh: blocks }, accountHistorySync: { resume: history },
       auth: { isAuthenticated: () => true, sessionGeneration: () => 1 },
       destroyRef: { destroyed: false }, foreground: () => true,
       localHistory: { retryNativeStorage: jasmine.createSpy('open').and.resolveTo(true) },
@@ -92,6 +93,7 @@ describe('AppComponent', () => {
     expect(biometry).toHaveBeenCalledTimes(1);
     expect(privacy).toHaveBeenCalledTimes(1);
     expect(blocks).toHaveBeenCalledOnceWith(true);
+    expect(history).toHaveBeenCalledTimes(1);
     expect(sync).toHaveBeenCalledTimes(1);
   });
 

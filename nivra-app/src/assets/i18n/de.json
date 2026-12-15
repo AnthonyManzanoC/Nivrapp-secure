@@ -452,6 +452,8 @@
   "CHATS.UNPIN": "Desfijar",
   "CHATS.UNREAD": "Ungelesen",
   "CHATS.UNREAD_TAG": "Kein Leiden",
+  "CHATS.MARK_READ": "Als gelesen markieren",
+  "CHATS.MARK_UNREAD": "Als ungelesen markieren",
   "COMMON.1_HOUR": "1 Stunde",
   "COMMON.1_HOUR_SHORT": "1 h",
   "COMMON.1_MONTH": "1 Mes",

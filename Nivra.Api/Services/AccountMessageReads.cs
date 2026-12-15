@@ -28,7 +28,7 @@ public static class AccountMessageReads
 
     public static IQueryable<MessageEnvelope> EligibleMessages(
         NivraDbContext db, List<string> ids, string userId, DateTimeOffset now) => db.Messages
-        .Where(message => ids.Contains(message.Id) && message.SenderUserId != userId && !message.DeleteAfterRead)
+        .Where(message => ids.Contains(message.Id) && message.SenderUserId != userId)
         .Where(message => message.ExpiresAt == null || message.ExpiresAt > now)
         .Where(message => message.Receipts.Any(receipt => receipt.UserId == userId) &&
             !message.Receipts.Any(receipt => receipt.UserId == userId && receipt.DeletedAt != null))

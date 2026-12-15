@@ -133,6 +133,7 @@ export class AuthService implements OnDestroy {
   private authIntentEpoch = 0;
   private accountOperationEpoch = 0;
   private sessionRestoreComplete = false;
+  private firstRegistration: { userId: string; deviceId: string; until: number } | null = null;
   private addingReturnUserId: string | null = null;
   private phoneRequestCancel: (() => void) | null = null;
   private destroyed = false;
@@ -486,7 +487,8 @@ export class AuthService implements OnDestroy {
       );
       if (!isCurrent()) return;
       if (identity?.userId && auth.user?.id !== identity.userId) throw new Error('La identidad de la cuenta cambió durante el inicio de sesión. Vuelve a intentar.');
-      await this.completeAuth(auth, keys, isCurrent);
+      if (mode === 'register') await this.completeAuth(auth, keys, isCurrent, true);
+      else await this.completeAuth(auth, keys, isCurrent);
       if(isCurrent()&&this.session()?.user.id===auth.user.id)void import('./ratchet-messaging.service').then(({RatchetMessagingService})=>{
         return isCurrent()?this.injector.get(RatchetMessagingService).activateAccountIdentity(password):undefined;
       }).catch(()=>undefined);
@@ -509,7 +511,7 @@ export class AuthService implements OnDestroy {
         password, deviceName: device.name, hardwareId: device.hardwareId, keyBundle: keys.keyBundle,
       }, { skipAuth: true }));
       if (!isCurrent()) return;
-      await this.completeAuth(auth, keys, isCurrent);
+      await this.completeAuth(auth, keys, isCurrent, true);
       if(isCurrent()&&this.session()?.user.id===auth.user.id)void import('./ratchet-messaging.service').then(({RatchetMessagingService})=>
         isCurrent()?this.injector.get(RatchetMessagingService).activateAccountIdentity(password):undefined).catch(()=>undefined);
     } finally {
@@ -602,7 +604,7 @@ export class AuthService implements OnDestroy {
       );
       if (!isCurrent()) return;
       this.pendingPhoneAlias.set(null);
-      await this.completeAuth(auth, pending.keys, isCurrent);
+      await this.completeAuth(auth, pending.keys, isCurrent, true);
     } finally {
       if (isCurrent()) this.busy.set(false);
     }
@@ -1219,7 +1221,7 @@ export class AuthService implements OnDestroy {
     } finally { if (isCurrent()) this.accountsBusy.set(false); }
   }
 
-  async completeAuth(auth: AuthSession, keys: DeviceKeys, isCurrent: () => boolean = () => true): Promise<void> {
+  async completeAuth(auth: AuthSession, keys: DeviceKeys, isCurrent: () => boolean = () => true, newlyRegistered = false): Promise<void> {
     if (!auth?.tokens?.accessToken || !auth.user?.alias || !auth.device?.id) {
       throw new Error('La respuesta de autenticacion no contiene una sesion valida.');
     }
@@ -1228,7 +1230,8 @@ export class AuthService implements OnDestroy {
     if (!isCurrent()) return;
     await this.crypto.saveDeviceKeys(auth.user.alias, auth.device.id, keys, { userId: auth.user.id }, isCurrent);
     if (!isCurrent() || !await this.allowAccountActivation(auth, isCurrent)) return;
-    if (!await this.persistSession(auth, isCurrent) || !isCurrent()) return;
+    const persisted = newlyRegistered ? await this.persistSession(auth, isCurrent, true) : await this.persistSession(auth, isCurrent);
+    if (!persisted || !isCurrent()) return;
     this.addingAccount.set(false);
     this.addingReturnUserId = null;
     this.markFreshAuthNavigation();
@@ -1588,7 +1591,14 @@ export class AuthService implements OnDestroy {
     return this.isAuthenticated();
   }
 
-  private async persistSession(auth: AuthSession, isCurrent: () => boolean = () => true): Promise<boolean> {
+  isFirstUseOfNewAccount(): boolean {
+    const current = this.session();
+    const registration = this.firstRegistration;
+    return !!registration && current?.user.id === registration.userId && current.device.id === registration.deviceId
+      && Date.now() < registration.until;
+  }
+
+  private async persistSession(auth: AuthSession, isCurrent: () => boolean = () => true, newlyRegistered = false): Promise<boolean> {
     const epoch = this.sessionWriteEpoch = (this.sessionWriteEpoch ?? 0) + 1;
     const mayWrite = () => !this.destroyed && this.sessionWriteEpoch === epoch && isCurrent();
     if (!mayWrite()) return false;
@@ -1600,6 +1610,8 @@ export class AuthService implements OnDestroy {
       this.sessionGeneration?.update(value => value + 1);
       this.invalidateDeviceIdentity();
     }
+    this.firstRegistration = newlyRegistered
+      ? { userId: auth.user.id, deviceId: auth.device.id, until: Date.now() + 120_000 } : null;
     this.adoptSession(auth);
     return true;
   }

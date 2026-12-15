@@ -22,6 +22,7 @@ describe('account read synchronization', () => {
       pendingHistoryEnvelopes: new Map(),
       readReceiptSentIds: new Set(),
       accountReadEvidence: new Map(),
+      pendingPublicReceipts: new Map(),
       persistLocalMessage: jasmine.createSpy('persistLocalMessage'),
       touchConversationFromMessage: jasmine.createSpy('touchConversation'),
       scheduleMessageExpiry: jasmine.createSpy('scheduleMessageExpiry'),
@@ -36,15 +37,27 @@ describe('account read synchronization', () => {
     return { service, session };
   }
 
-  it('persists and clears the green dot immediately on an unreadable row read on a sibling device', () => {
+  it('keeps pending history out of the unread badge and preserves the sibling receipt through recovery', () => {
     const { service } = harness([{ ...message, decryptError: true }]);
-    expect(service.hasUnreadConversation(conversation)).toBeTrue();
-    service.applyReadSync(event);
     expect(service.hasUnreadConversation(conversation)).toBeFalse();
+    service.applyReadSync(event);
     expect(service.messagesByConversation().chat[0].decryptError).toBeTrue();
     expect(service.persistLocalMessage).toHaveBeenCalledTimes(1);
+    service.upsertMessage(message);
+    expect(service.messagesByConversation().chat[0].payload).toBe(message.payload);
+    expect(service.hasUnreadConversation(conversation)).toBeFalse();
   });
 
+  it('keeps public Visto when the receipt arrives before the sender message and a delivery event arrives later', () => {
+    const { service } = harness();
+    const receipt = { messageId: message.id, userId: 'peer', deviceId: 'peer-phone', at };
+    service.applyReceipt({ ...receipt, kind: 'Read' });
+    service.upsertMessage({ ...message, mine: true, senderUserId: 'alice', status: 'enviado' }, { persist: false });
+    service.applyReceipt({ ...receipt, kind: 'Delivered', at: '2026-12-14T10:05:00Z' });
+    expect(service.messagesByConversation().chat[0].status).toBe('visto');
+    expect(service.messagesByConversation().chat[0].receipts[0].readAt).toBe(at);
+    expect(service.pendingPublicReceipts.size).toBe(0);
+  });
   it('applies read evidence arriving first so a delayed cached message does not revive the dot', () => {
     const { service } = harness();
     service.applyReadSync(event);
@@ -54,13 +67,30 @@ describe('account read synchronization', () => {
     expect(service.persistLocalMessage).toHaveBeenCalledTimes(1);
   });
 
-  it('does not confuse other accounts, conversations, unread messages, or unread one-view content', () => {
-    const { service } = harness([message, { ...message, id: 'one-view', deleteAfterRead: true }]);
+  it('updates only the exact message on the same account and leaves a seen one-view card unopened', () => {
+    const oneView = { ...message, id: 'one-view', deleteAfterRead: true };
+    const { service } = harness([message, oneView]);
     service.applyReadSync({ ...event, userId: 'stranger' });
     service.applyReadSync({ ...event, conversationId: 'other' });
-    service.applyReadSync({ ...event, messageIds: ['one-view'] });
-    expect(service.messagesByConversation().chat.every((row: ChatMessageVm) => service.isUnreadMessage(row))).toBeTrue();
     expect(service.persistLocalMessage).not.toHaveBeenCalled();
+    service.applyReadSync({ ...event, messageIds: ['one-view'] });
+    const [first, seenCard] = service.messagesByConversation().chat;
+    expect(service.isUnreadMessage(first)).toBeTrue();
+    expect(service.isUnreadMessage(seenCard)).toBeFalse();
+    expect(service.isViewOnceOpened(seenCard)).toBeFalse();
+    expect(seenCard.payload).toBe(oneView.payload);
+  });
+
+  it('publishes visible one-view card evidence only within the account even with public read receipts on', async () => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    const oneView = { ...message, id: 'one-view', deleteAfterRead: true };
+    const { service, session } = harness([message, oneView]);
+    session.update(current => ({ ...current, user: { ...current.user, privacySettings: { readReceipts: true } } }));
+    await service.markConversationRead('chat', new Set([oneView.id]));
+    expect(service.signalr.syncReadReceipts).toHaveBeenCalledOnceWith('chat', [oneView.id], { openedMessageIds: [] });
+    expect(service.sendReceipt).not.toHaveBeenCalled();
+    expect(service.isViewOnceOpened(service.messagesByConversation().chat[1])).toBeFalse();
+    expect(service.isUnreadMessage(service.messagesByConversation().chat[1])).toBeFalse();
   });
 
   it('reconciles a read that happened offline against the server by exact cached message id', async () => {
@@ -71,6 +101,17 @@ describe('account read synchronization', () => {
     expect(service.isUnreadMessage(service.messagesByConversation().chat[1])).toBeTrue();
   });
 
+  it('includes pending history in a scoped receipt reconciliation even while its badge is hidden', async () => {
+    const { service } = harness([{ ...message, decryptError: true }]);
+    service.messagesByConversation.update((timeline: Record<string, ChatMessageVm[]>) =>
+      ({ ...timeline, other: [{ ...message, id: 'other-unread', conversationId: 'other' }] }));
+    await service.refreshAccountReadState('chat');
+    expect(service.api.post).toHaveBeenCalledOnceWith('/messages/sync/read-state', { messageIds: ['first'] });
+    expect(service.isUnreadMessage(service.messagesByConversation().other[0])).toBeTrue();
+    expect(service.isUnreadMessage(service.messagesByConversation().chat[0])).toBeFalse();
+    expect(service.messagesByConversation().chat[0].receipts[0].readAt).toBe(at);
+  });
+
   it('reads only the displayed message and syncs it within the account while public read receipts are off', async () => {
     spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
     const { service } = harness([message, { ...message, id: 'offscreen' }, { ...message, id: 'unreadable', decryptError: true }]);
@@ -79,6 +120,7 @@ describe('account read synchronization', () => {
     expect(service.sendReceipt).not.toHaveBeenCalled();
     expect(service.isUnreadMessage(service.messagesByConversation().chat[0])).toBeFalse();
     expect(service.isUnreadMessage(service.messagesByConversation().chat[1])).toBeTrue();
-    expect(service.isUnreadMessage(service.messagesByConversation().chat[2])).toBeTrue();
+    expect(service.isUnreadMessage(service.messagesByConversation().chat[2])).toBeFalse();
+    expect(service.messagesByConversation().chat[2].receipts).toEqual([]);
   });
 });

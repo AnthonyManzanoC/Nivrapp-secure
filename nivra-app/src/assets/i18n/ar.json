@@ -452,6 +452,8 @@
   "CHATS.UNPIN": "ديسفيجار",
   "CHATS.UNREAD": "لا ليدوس",
   "CHATS.UNREAD_TAG": "لا ليدو",
+  "CHATS.MARK_READ": "وضع علامة كمقروءة",
+  "CHATS.MARK_UNREAD": "وضع علامة كغير مقروءة",
   "COMMON.1_HOUR": "1 ساعة",
   "COMMON.1_HOUR_SHORT": "1 h",
   "COMMON.1_MONTH": "1 شهر",

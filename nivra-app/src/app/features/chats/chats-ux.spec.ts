@@ -79,6 +79,8 @@ describe('Chats actions and scoped search', () => {
       setConversationPinned: jasmine.createSpy().and.resolveTo(),
       setConversationMuted: jasmine.createSpy().and.resolveTo(),
       setConversationArchived: jasmine.createSpy().and.resolveTo(),
+      hasUnreadConversation: jasmine.createSpy().and.returnValue(false),
+      setConversationUnread: jasmine.createSpy().and.resolveTo(),
       deleteConversation: jasmine.createSpy().and.resolveTo(),
       profileSummary: (item: any) => item,
     };
@@ -666,6 +668,26 @@ describe('Chats actions and scoped search', () => {
     expect(page.conversationMenuOpen).toBeFalse();
     expect(page.conversationActionNotice).toContain('guardada');
     expect(router.navigate).not.toHaveBeenCalled();
+  });
+
+  it('marks the requested read state from the menu without opening the conversation', async () => {
+    const conversation = chat.conversations()[0];
+    page.openConversationMenu(conversation, new Event('click'));
+    await page.chooseConversationAction('mark-unread');
+    expect(chat.setConversationUnread).toHaveBeenCalledOnceWith(conversation.id, true);
+    expect(page.conversationMenuOpen).toBeFalse();
+
+    // A read receipt from another device may arrive while the menu is open.
+    // The visible action still means mark read, even when that is now a no-op.
+    chat.hasUnreadConversation.and.returnValue(true);
+    page.openConversationMenu(conversation, new Event('click'));
+    chat.hasUnreadConversation.and.returnValue(false);
+    await page.chooseConversationAction('mark-read');
+    expect(chat.setConversationUnread.calls.allArgs()).toEqual([[conversation.id, true], [conversation.id, false]]);
+    expect(page.conversationActionBusy).toBe('');
+    expect(page.conversationActionError).toBe('');
+    expect(router.navigate).not.toHaveBeenCalled();
+    expect(router.navigateByUrl).not.toHaveBeenCalled();
   });
 
   it('coalesces repeated preference actions while persistence is pending', async () => {

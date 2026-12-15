@@ -25,7 +25,7 @@ import {
   IonSpinner,
 } from '@ionic/angular/standalone';
 import { addIcons } from 'ionicons';
-import { arrowBackOutline, callOutline, videocamOutline, informationCircleOutline, addOutline, archiveOutline, chatbubbleEllipsesOutline, checkmarkOutline, chevronForwardOutline, closeOutline, ellipsisVerticalOutline, fingerPrintOutline, imageOutline, lockClosedOutline, notificationsOffOutline, notificationsOutline, peopleOutline, personOutline, pinOutline, playCircleOutline, searchOutline, settingsOutline, shareSocialOutline, syncOutline, trashOutline } from 'ionicons/icons';
+import { arrowBackOutline, callOutline, videocamOutline, informationCircleOutline, addOutline, archiveOutline, chatbubbleEllipsesOutline, checkmarkOutline, chevronForwardOutline, closeOutline, ellipsisVerticalOutline, fingerPrintOutline, imageOutline, lockClosedOutline, mailOpenOutline, mailUnreadOutline, notificationsOffOutline, notificationsOutline, peopleOutline, personOutline, pinOutline, playCircleOutline, searchOutline, settingsOutline, shareSocialOutline, syncOutline, trashOutline } from 'ionicons/icons';
 import { Subscription } from 'rxjs';
 import { ChatMessageVm, Contact, Conversation, Story, StoryComment, UserSummary } from '../../core/models/nivra.models';
 import { AuthService } from '../../core/services/auth.service';
@@ -58,7 +58,7 @@ import { NotificationPermissionPromptComponent } from '../../shared/notification
 
 type ChatSearchScope = 'all' | 'chats' | 'people';
 type ChatMenuAction = 'new-chat' | 'new-group' | 'new-community' | 'new-story' | 'share-pass' | 'refresh' | 'settings' | 'enable-alerts' | 'broadcasts';
-type ConversationMenuAction = 'pin' | 'mute' | 'archive';
+type ConversationMenuAction = 'pin' | 'mute' | 'archive' | 'mark-read' | 'mark-unread';
 type BulkChatAction = 'pin' | 'archive' | 'delete';
 
 @Component({
@@ -368,6 +368,8 @@ export class ChatsPage implements OnDestroy {
       fingerPrintOutline,
       imageOutline,
       lockClosedOutline,
+      mailOpenOutline,
+      mailUnreadOutline,
       notificationsOffOutline,
       notificationsOutline,
       peopleOutline,
@@ -1611,6 +1613,8 @@ export class ChatsPage implements OnDestroy {
         case 'pin': await this.chat.setConversationPinned(conversation, !this.chat.isConversationPinned(conversation.id)); break;
         case 'mute': await this.chat.setConversationMuted(conversation, !this.chat.isConversationMuted(conversation.id)); break;
         case 'archive': await this.chat.setConversationArchived(conversation, !this.chat.isConversationArchived(conversation.id)); break;
+        case 'mark-read': await this.chat.setConversationUnread(conversation.id, false); break;
+        case 'mark-unread': await this.chat.setConversationUnread(conversation.id, true); break;
       }
       if (this.isCurrentScope(scope)) {
         this.conversationActionNotice = this.tr('CHATS.ACTION_SAVED', 'Preferencia de conversación guardada.');

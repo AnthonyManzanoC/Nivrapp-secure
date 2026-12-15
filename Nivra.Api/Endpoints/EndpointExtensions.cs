@@ -1201,6 +1201,7 @@ public static partial class EndpointExtensions
     private static void MapConversationAndMessageEndpoints(this WebApplication app)
     {
         var conversations = app.MapGroup("/conversations");
+        conversations.MapConversationInboxEndpoint();
 
         conversations.MapGet("/", async Task<IResult> (HttpContext http, INivraStore store, CancellationToken cancellationToken) =>
         {
@@ -1213,7 +1214,7 @@ public static partial class EndpointExtensions
             var result = await ToConversationResponsesAsync(
                 await store.ConversationsForUserAsync(current.UserId, cancellationToken),
                 store,
-                cancellationToken);
+                cancellationToken, current.UserId);
             return Results.Ok(result);
         });
 
@@ -4547,7 +4548,7 @@ public static partial class EndpointExtensions
             var conversations = await ToConversationResponsesAsync(
                 await store.ConversationsForUserAsync(current.UserId, cancellationToken),
                 store,
-                cancellationToken);
+                cancellationToken, current.UserId);
             var now = DateTimeOffset.UtcNow;
             var conversationIds = conversations.Select(conversation => conversation.Id).ToList();
             var messageLimit = Math.Clamp(messageTake ?? 30, 1, 100);
@@ -4987,7 +4988,7 @@ public static partial class EndpointExtensions
             user?.IsPrivateAccount ?? false);
     }
 
-    private static async Task<List<ConversationResponse>> ToConversationResponsesAsync(IEnumerable<ConversationRecord> conversations, INivraStore store, CancellationToken cancellationToken)
+    private static async Task<List<ConversationResponse>> ToConversationResponsesAsync(IEnumerable<ConversationRecord> conversations, INivraStore store, CancellationToken cancellationToken, string? viewerId = null)
     {
         var items = conversations.ToList();
         var userIds = items
@@ -4996,7 +4997,7 @@ public static partial class EndpointExtensions
             .ToList();
         var users = (await store.GetUsersAsync(userIds, cancellationToken))
             .ToDictionary(user => user.Id, StringComparer.Ordinal);
-        return items.Select(conversation => ToConversationResponse(conversation, users)).ToList();
+        return items.Select(conversation => ToConversationResponse(conversation, users, viewerId)).ToList();
     }
 
     private static async Task<ConversationResponse> ToConversationResponseAsync(ConversationRecord conversation, INivraStore store, CancellationToken cancellationToken)
@@ -5006,8 +5007,9 @@ public static partial class EndpointExtensions
         return ToConversationResponse(conversation, users);
     }
 
-    private static ConversationResponse ToConversationResponse(ConversationRecord conversation, IReadOnlyDictionary<string, UserAccount>? users = null)
+    private static ConversationResponse ToConversationResponse(ConversationRecord conversation, IReadOnlyDictionary<string, UserAccount>? users = null, string? viewerId = null)
     {
+        var viewer = viewerId is null ? null : conversation.Participants.Find(participant => participant.UserId == viewerId && participant.RemovedAt == null);
         return new ConversationResponse(
             conversation.Id,
             conversation.Type,
@@ -5030,7 +5032,8 @@ public static partial class EndpointExtensions
             conversation.CreatedAt,
             conversation.UpdatedAt,
             conversation.LastMessageAt,
-            conversation.Type == ConversationType.Group ? 1 : 0);
+            conversation.Type == ConversationType.Group ? 1 : 0,
+            viewer is null ? null : new ConversationInboxState(viewer.InboxMarkedUnread, viewer.InboxRevision));
     }
 
     private static async Task<string> DefaultGroupNameAsync(INivraStore store, IEnumerable<string> participantUserIds, CancellationToken cancellationToken)

@@ -1,7 +1,8 @@
 import { signal } from '@angular/core';
 import { fakeAsync, tick } from '@angular/core/testing';
 import { of, Subject, throwError } from 'rxjs';
-import { AccountHistoryUnsupportedMessage } from '../utils/account-history-sync';
+import { AccountHistoryEnvelope, AccountHistoryUnsupportedMessage, openAccountHistory, sealAccountHistory } from '../utils/account-history-sync';
+import { createAccountIdentity } from '../utils/account-identity';
 import { AccountHistorySyncService } from './account-history-sync.service';
 import { HistoryArchiveService, ImportedChatHistory } from './history-archive.service';
 
@@ -15,7 +16,7 @@ describe('automatic account history recovery boundaries',()=>{
     archive={importMessages:jasmine.createSpy().and.resolveTo()};
     api={get:jasmine.createSpy().and.returnValue(of({messages:[{messageId:message.id}],next:'9007199254740993',hasMore:false})),post:jasmine.createSpy().and.returnValue(of({accepted:[message.id]}))};
     service=Object.assign(Object.create(AccountHistorySyncService.prototype),{auth:{session,sessionGeneration:generation},lock:{isContentLocked:()=>false,lockCycle},identity,archive,history,api,network:{readTimeoutMs:()=>30_000},
-      running:null,scope:'alice-web',scans:[],scanPrepared:true,scanAt:Date.now(),queued:new Map(),uploaded:new Set(),retryAt:0,nextRestoreAt:0,restoreComplete:false,remoteRestoreRequested:false,remoteRestoreTimer:null,lastRestoreAt:0,state:signal('idle')});
+      running:null,scope:'alice-web',scans:[],scanPrepared:true,scanAt:Date.now(),queued:new Map(),uploaded:new Set(),retryAt:0,nextRestoreAt:0,restoreComplete:false,remoteRestoreRequested:false,recentRemoteIds:new Set<string>(),remoteRestoreTimer:null,lastRestoreAt:0,state:signal('idle')});
   });
   it('merges repeated hints from trusted sibling sessions and waits for the bounded restore interval', fakeAsync(() => {
     service.syncScope();
@@ -23,11 +24,12 @@ describe('automatic account history recovery boundaries',()=>{
     service.lastRestoreAt = Date.now();
     spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
     spyOn(service, 'pump').and.resolveTo();
-    service.requestRemoteRestore({ userId: 'bob', sourceDeviceId: 'other' });
-    service.requestRemoteRestore({ userId: 'alice', sourceDeviceId: 'web' });
+    service.requestRemoteRestore({ userId: 'bob', sourceDeviceId: 'other', messageIds: ['foreign'] });
+    service.requestRemoteRestore({ userId: 'alice', sourceDeviceId: 'web', messageIds: ['local'] });
     expect(service.remoteRestoreTimer).toBeNull();
-    service.requestRemoteRestore({ userId: 'alice', sourceDeviceId: 'apk1' });
-    service.requestRemoteRestore({ userId: 'alice', sourceDeviceId: 'apk2' });
+    service.requestRemoteRestore({ userId: 'alice', sourceDeviceId: 'apk1', messageIds: ['photo', '?invalid'] });
+    service.requestRemoteRestore({ userId: 'alice', sourceDeviceId: 'apk2', messageIds: ['text', 'photo'] });
+    expect([...service.recentRemoteIds]).toEqual(['photo', 'text']);
     tick(2499);
     expect(service.pump).not.toHaveBeenCalled();
     tick(1);
@@ -44,6 +46,19 @@ describe('automatic account history recovery boundaries',()=>{
     expect(service.pump).not.toHaveBeenCalled();
   }));
 
+  it('does not restore or scan history on a fresh registration until another device provides real work', async () => {
+    service.auth.isFirstUseOfNewAccount = () => true;
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    await service.pump();
+    expect(api.get).not.toHaveBeenCalled();
+    expect(history.conversations).not.toHaveBeenCalled();
+    expect(service.state()).toBe('idle');
+    service.remoteRestoreRequested = true;
+    await service.pump();
+    expect(api.get).toHaveBeenCalledTimes(1);
+    expect(archive.importMessages).toHaveBeenCalledWith([message]);
+  });
+
   it('commits a lossless cursor only after verified decryption and authoritative guarded hydration',async()=>{
     const order:string[]=[];
     identity.openHistory.and.callFake(async()=>{order.push('decrypt');return message;});archive.importMessages.and.callFake(async()=>order.push('import'));
@@ -51,6 +66,48 @@ describe('automatic account history recovery boundaries',()=>{
     expect(await service.restore('root')).toBeTrue();expect(order).toEqual(['decrypt','import','checkpoint']);
     expect(history.commitRatchetState.calls.mostRecent().args).toEqual(['alice','account-history-sync:web',0,{v:1,root:'root',cursor:'9007199254740993'}]);
   });
+  it('opens a newly synced photo and text before a stalled historical page without advancing its cursor', async () => {
+    const root = await createAccountIdentity('alice');
+    const older = { ...message, id: 'older', senderUserId: 'distant-peer', mine: false };
+    const recentText = { ...message, id: 'recent_text', payload: { type: 'text', text: 'Saludo de otra sesión' } };
+    const recentPhoto = { ...message, id: 'recent_photo',
+      payload: { type: 'file', mime: 'image/png', fileId: 'fixture_file', fileKey: 'fixture_key', fileIv: 'fixture_iv', text: 'Foto de otra sesión' } };
+    const [olderEnvelope, textEnvelope, photoEnvelope] = await Promise.all(
+      [older, recentText, recentPhoto].map(row => sealAccountHistory(root, row)));
+    service.recentRemoteIds.add(recentText.id);
+    service.recentRemoteIds.add(recentPhoto.id);
+    api.get.and.returnValue(of({ messages: [olderEnvelope], recent: [textEnvelope, photoEnvelope], next: '2', hasMore: false }));
+    let release!: () => void;
+    let reachedOlderPage!: () => void;
+    const openingOlder = new Promise<void>(resolve => reachedOlderPage = resolve);
+    identity.openHistory.and.callFake(async (row: AccountHistoryEnvelope) => {
+      if (row.messageId === older.id) {
+        reachedOlderPage();
+        await new Promise<void>(resolve => release = resolve);
+      }
+      return openAccountHistory(root, row);
+    });
+    const operation = service.restore(root.rootKey);
+    await openingOlder;
+    expect(archive.importMessages).toHaveBeenCalledOnceWith([
+      jasmine.objectContaining({ id: recentText.id, payload: recentText.payload, mine: true }),
+      jasmine.objectContaining({ id: recentPhoto.id, payload: recentPhoto.payload, mine: true }),
+    ]);
+    expect(history.commitRatchetState).not.toHaveBeenCalled();
+    expect(api.get.calls.mostRecent().args[0]).toContain('recent=recent_text%2Crecent_photo');
+    release();
+    expect(await operation).toBeTrue();
+    expect(history.commitRatchetState.calls.mostRecent().args[3].cursor).toBe('2');
+  });
+
+  it('rejects a priority row the active account did not request before decrypting or moving the cursor', async () => {
+    service.recentRemoteIds.add('allowed');
+    api.get.and.returnValue(of({ messages: [], recent: [{ messageId: 'unexpected' }], next: '2', hasMore: false }));
+    await expectAsync(service.restore('root')).toBeRejected();
+    expect(identity.openHistory).not.toHaveBeenCalled();
+    expect(history.commitRatchetState).not.toHaveBeenCalled();
+  });
+
   it('never hydrates or advances past a failed signature/decryption',async()=>{
     identity.openHistory.and.rejectWith(Error('invalid signature'));
     await expectAsync(service.restore('root')).toBeRejected();expect(archive.importMessages).not.toHaveBeenCalled();expect(history.commitRatchetState).not.toHaveBeenCalled();

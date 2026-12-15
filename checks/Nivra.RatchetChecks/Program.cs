@@ -312,6 +312,7 @@ await Status("alice-hybrid", "/ratchet/olm/devices/dev-lab-bob-hybrid/prekey", n
 await MessagePushChecks.Run(app.Services);
 await MessageDeliveryChecks.Run(app,tokens);
 await MessageCursorChecks.Run(app, tokens, args.Contains("--measure-sync"));
+await ConversationInboxChecks.Run(app, tokens);
 await CommunityChecks.Run(app,tokens);
 await GroupConversationChecks.Run(app, tokens);
 await GroupHistoryChecks.Run(app, tokens);

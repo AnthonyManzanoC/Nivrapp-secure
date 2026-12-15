@@ -8,6 +8,7 @@ import {
   ChatPayload,
   Contact,
   Conversation,
+  ConversationInboxState,
   DeliveryReceipt,
   DirectorySearchResponse,
   FileChatPayload,
@@ -141,6 +142,12 @@ const CHAT_PAGE_SIZE = 30;
 const ACCOUNT_READ_BATCH_SIZE = 100;
 const MAX_PENDING_READ_EVIDENCE = 4096;
 interface AccountReadEvidence { conversationId: string; userId: string; deviceId: string; at: string; opened: boolean }
+interface PublicReceiptEvidence {
+  ownerUserId: string;
+  generation: number | undefined;
+  receipts: DeliveryReceipt[];
+  opening?: { userId: string; deviceId: string; at: string };
+}
 const MESSAGE_PADDING_BUCKET_BYTES = 2048;
 const MESSAGE_PADDING_MAX_BYTES = 16384;
 const CHAT_PAYLOAD_TEXT_ENCODER = new TextEncoder();
@@ -175,6 +182,7 @@ export class ChatService implements OnDestroy {
   private readonly directoryCachedAt = new Map<string, number>();
   private readonly readReceiptSentIds = new Set<string>();
   private readonly accountReadEvidence = new Map<string, AccountReadEvidence>();
+  private readonly pendingPublicReceipts = new Map<string, PublicReceiptEvidence>();
   private readonly missingReceiptMessageIds = new Set<string>();
   private readonly pendingReactionSends = new Set<string>();
   private readonly pendingReactionsByMessageId = new Map<string, MessageReaction[]>();
@@ -337,6 +345,14 @@ export class ChatService implements OnDestroy {
       }
       if (event.type === 'ChatCleared') {
         this.applyChatCleared(event.payload);
+      }
+      if (event.type === 'conversation.inboxState') {
+        const value = event.payload as { userId?: string; conversationId?: string; state?: unknown; markedRead?: boolean } | null;
+        const userId = this.auth.session()?.user.id;
+        if (userId && value?.userId === userId && typeof value.conversationId === 'string'
+          && this.applyConversationInboxState(value.conversationId, value.state) && value.markedRead === true) {
+          void this.refreshAccountReadState(value.conversationId).catch(() => undefined);
+        }
       }
       if (event.type === 'conversation.created') {
         const conversation = this.applyLocalConversationState([event.payload as Conversation])[0];
@@ -1869,14 +1885,70 @@ export class ChatService implements OnDestroy {
   }
 
   hasUnreadConversation(conversation: Conversation | null | undefined): boolean {
-    return Boolean(conversation?.id && this.messagesByConversation()[conversation.id]?.some(message => this.isUnreadMessage(message)));
+    return Boolean(conversation?.id && (conversation.inboxState?.markedUnread
+      || this.messagesByConversation()[conversation.id]?.some(message => this.isUnreadMessage(message))));
+  }
+
+  async setConversationUnread(conversationId: string, unread: boolean): Promise<void> {
+    await this.updateConversationInbox(conversationId, unread ? 'unread' : 'read');
+  }
+
+  async clearConversationUnreadReminder(conversationId: string): Promise<void> {
+    await this.updateConversationInbox(conversationId, 'opened');
+  }
+
+  private async updateConversationInbox(conversationId: string, action: 'read' | 'unread' | 'opened'): Promise<void> {
+    const conversation = this.conversations().find(item => item.id === conversationId);
+    if (!conversation || (action === 'opened' && !conversation.inboxState?.markedUnread)) return;
+    this.assertPrivateChatUnlocked(conversationId);
+    const owner = this.captureSendContext();
+    const expectedRevision = conversation.inboxState?.revision ?? 0;
+    try {
+      const route = '/conversations/' + encodeURIComponent(conversationId) + '/inbox-state';
+      const state = await firstValueFrom(this.api.put<ConversationInboxState>(route, { action, expectedRevision })
+        .pipe(timeout(this.chatReadTimeoutMs())));
+      if (!this.isSendContextCurrent(owner)) return;
+      this.applyConversationInboxState(conversationId, state);
+      if (action === 'read') await this.refreshAccountReadState(conversationId).catch(() => undefined);
+    } catch (error) {
+      if (!this.isSendContextCurrent(owner)) return;
+      if (error instanceof HttpErrorResponse && error.status === 409) {
+        this.applyConversationInboxState(conversationId, error.error);
+        throw new Error('El estado del chat cambió en otro dispositivo. Vuelve a elegir la opción.');
+      }
+      if (error instanceof HttpErrorResponse && error.status === 404) {
+        throw new Error('No se pudo actualizar el estado de este chat. Comprueba que la API esté actualizada.');
+      }
+      throw error;
+    }
+  }
+
+  private applyConversationInboxState(conversationId: string, state: unknown): boolean {
+    if (!this.validConversationInboxState(state)) return false;
+    const conversation = this.conversations().find(item => item.id === conversationId);
+    if (!conversation || state.revision <= (conversation.inboxState?.revision ?? -1)) return false;
+    const next = { ...conversation, inboxState: state };
+    this.conversations.update(items => items.map(item => item.id === conversationId ? next : item));
+    const accountKey = this.localAccountKey();
+    if (accountKey) void this.history.putConversations(accountKey, [next]).catch(() => undefined);
+    return true;
+  }
+
+  private validConversationInboxState(value: unknown): value is ConversationInboxState {
+    const state = value as Partial<ConversationInboxState> | null | undefined;
+    return typeof state?.markedUnread === 'boolean' && typeof state.revision === 'number'
+      && Number.isSafeInteger(state.revision) && state.revision >= 0;
   }
 
   isUnreadMessage(message: ChatMessageVm): boolean {
+    return !message.decryptError && this.needsAccountReadEvidence(message);
+  }
+
+  private needsAccountReadEvidence(message: ChatMessageVm): boolean {
     const userId = this.auth.session()?.user.id;
-    if (!userId || message.mine || this.isExpiredMessage(message)) return false;
-    if (message.deleteAfterRead) return !this.isViewOnceOpened(message);
-    return !message.receipts?.some(receipt => receipt.userId === userId && receipt.readAt);
+    return Boolean(userId && !message.mine && !this.isExpiredMessage(message)
+      && !(message.deleteAfterRead && this.isViewOnceOpened(message))
+      && !message.receipts?.some(receipt => receipt.userId === userId && receipt.readAt));
   }
 
   isConversationArchived(conversationId: string | null | undefined): boolean {
@@ -2764,14 +2836,17 @@ export class ChatService implements OnDestroy {
     if (options.persist === false && existing && (!existing.decryptError || message.decryptError)) return;
     const withReceipts = existing?.receipts?.length ? { ...message, receipts: mergeReceiptEvidence(existing.receipts, message.receipts ?? []) } : message;
     const withAccountRead = this.applyAccountReadEvidence(withReceipts);
-    const messageWithPendingReactions = this.applyPendingReactions(withAccountRead);
+    const pendingPublic = this.pendingPublicReceipts?.get(message.id);
+    if (pendingPublic) this.pendingPublicReceipts.delete(message.id);
+    const withPublicRead = pendingPublic ? this.applyPublicReceiptEvidence(withAccountRead, pendingPublic) : withAccountRead;
+    const messageWithPendingReactions = this.applyPendingReactions(withPublicRead);
     this.messagesByConversation.update((state) => {
       const current = state[messageWithPendingReactions.conversationId] ?? [];
       const next = [...current.filter((item) => item.id !== messageWithPendingReactions.id), messageWithPendingReactions]
         .sort((left, right) => new Date(left.at).getTime() - new Date(right.at).getTime());
       return { ...state, [messageWithPendingReactions.conversationId]: next };
     });
-    if (options.persist !== false || withAccountRead !== withReceipts) {
+    if (options.persist !== false || withPublicRead !== withReceipts) {
       this.persistLocalMessage(messageWithPendingReactions);
     }
     this.touchConversationFromMessage(messageWithPendingReactions);
@@ -2787,8 +2862,7 @@ export class ChatService implements OnDestroy {
     const stillOpen = () => this.auth.session()?.user.id === current.user.id && this.auth.session()?.device.id === current.device.id
       && generation === this.auth.sessionGeneration?.() && canRead();
     const unread = (this.messagesByConversation()[conversationId] ?? []).filter(message =>
-      (!visibleMessageIds || visibleMessageIds.has(message.id)) && this.isUnreadMessage(message)
-      && !message.decryptError && !message.deleteAfterRead && !this.readReceiptSentIds.has(message.id));
+      (!visibleMessageIds || visibleMessageIds.has(message.id)) && this.isUnreadMessage(message));
     if (!unread.length) return;
 
     this.applyOptimisticReadState(conversationId, unread, current.user.id, current.device.id, new Date().toISOString());
@@ -2801,7 +2875,9 @@ export class ChatService implements OnDestroy {
     if (!stillOpen() || this.auth.session()?.user.privacySettings?.readReceipts === false) return;
     for (const message of unread) {
       if (!stillOpen() || this.auth.session()?.user.privacySettings?.readReceipts === false) return;
-      await this.sendReceipt(message.id, 'Read').catch(() => this.readReceiptSentIds.delete(message.id));
+      // Seeing the one-view card clears the account badge. Only an explicit
+      // open may notify the sender or consume the one-view content.
+      if (!message.deleteAfterRead) await this.sendReceipt(message.id, 'Read').catch(() => this.readReceiptSentIds.delete(message.id));
     }
   }
 
@@ -3619,42 +3695,54 @@ export class ChatService implements OnDestroy {
 
   private applyReceipt(payload: unknown): void {
     const value = payload as { messageId?: string; userId?: string; deviceId?: string; kind?: string; opened?: boolean; at?: string };
-    if (!value?.messageId || !value.userId || !value.deviceId) {
+    const ownerUserId = this.auth.session()?.user.id;
+    const kind = String(value?.kind ?? '').toLowerCase();
+    if (!ownerUserId || !value?.messageId || !value.userId || !value.deviceId || value.userId === ownerUserId
+      || !['delivered', 'read', 'deleted'].includes(kind) || this.removedHistoryMessageIds?.has(value.messageId)) return;
+
+    const at = value.at && Number.isFinite(Date.parse(value.at)) ? value.at : new Date().toISOString();
+    const opening = kind === 'read' && value.opened === true ? { userId: value.userId, deviceId: value.deviceId, at } : undefined;
+    const generation = this.auth.sessionGeneration?.();
+    const message = this.findMessage(value.messageId);
+    const pending = this.pendingPublicReceipts.get(value.messageId);
+    const previous = pending?.ownerUserId === ownerUserId && pending.generation === generation ? pending : undefined;
+    const evidence: PublicReceiptEvidence = {
+      ownerUserId, generation, opening: previous?.opening ?? opening,
+      receipts: this.mergeReceipt(previous?.receipts ?? [], value.userId, value.deviceId, kind, at).slice(-128),
+    };
+    if (!message) {
+      // Realtime can deliver the receipt while a linked device is still
+      // decrypting the message frame. Buffer only within the current account.
+      this.pendingPublicReceipts.set(value.messageId, evidence);
+      if (this.pendingPublicReceipts.size > MAX_PENDING_READ_EVIDENCE) {
+        this.pendingPublicReceipts.delete(this.pendingPublicReceipts.keys().next().value!);
+      }
       return;
     }
+    this.pendingPublicReceipts.delete(value.messageId);
+    const updated = this.applyPublicReceiptEvidence(message, evidence);
+    if (updated === message) return;
+    this.messagesByConversation.update(state => ({
+      ...state, [message.conversationId]: state[message.conversationId].map(row => row.id === message.id ? updated : row),
+    }));
+    this.persistLocalMessage(updated);
+  }
 
-    const kind = String(value.kind || '').toLowerCase();
-    const opened = value.opened === true;
-    const at = value.at || new Date().toISOString();
-    this.messagesByConversation.update((state) => {
-      let changed = false;
-      const nextState: Record<string, ChatMessageVm[]> = {};
-      for (const [conversationId, messages] of Object.entries(state)) {
-        nextState[conversationId] = messages.map((message) => {
-          if (message.id !== value.messageId) {
-            return message;
-          }
-          changed = true;
-          const receipts = this.mergeReceipt(message.receipts ?? [], value.userId!, value.deviceId!, kind, at);
-          const withReceipt: ChatMessageVm = {
-            ...message,
-            receipts,
-            status: kind.includes('read')
-              ? (message.deleteAfterRead && !opened ? message.status : 'visto')
-              : kind.includes('deliver') ? 'entregado' : message.status,
-          };
-          if (kind.includes('read') && opened && message.mine && message.deleteAfterRead && !this.isViewOnceOpened(message)) {
-            return this.viewOnceTombstone(withReceipt, at, {
-              deletedByUserId: value.userId,
-              deviceId: value.deviceId,
-            });
-          }
-          return withReceipt;
-        });
-      }
-      return changed ? nextState : state;
-    });
-    this.persistExistingMessage(value.messageId);
+  private applyPublicReceiptEvidence(message: ChatMessageVm, evidence: PublicReceiptEvidence): ChatMessageVm {
+    if (!message.mine || evidence.ownerUserId !== this.auth.session()?.user.id
+      || evidence.generation !== this.auth.sessionGeneration?.()) return message;
+    const receipts = mergeReceiptEvidence(message.receipts ?? [], evidence.receipts);
+    const opening = evidence.opening;
+    if (message.deleteAfterRead && opening && !this.isViewOnceOpened(message)) {
+      return this.viewOnceTombstone({ ...message, receipts }, opening.at, {
+        deletedByUserId: opening.userId, deviceId: opening.deviceId,
+      });
+    }
+    if (this.isViewOnceOpened(message)) return { ...message, receipts };
+    const peerReceipts = receipts.filter(receipt => receipt.userId !== evidence.ownerUserId);
+    const status = !message.deleteAfterRead && peerReceipts.some(receipt => receipt.readAt) ? 'visto'
+      : peerReceipts.some(receipt => receipt.deliveredAt) ? 'entregado' : message.status;
+    return { ...message, receipts, status };
   }
 
   private applyReadSync(payload: unknown): void {
@@ -3674,12 +3762,15 @@ export class ChatService implements OnDestroy {
     })));
   }
 
-  private async refreshAccountReadState(): Promise<void> {
+  private async refreshAccountReadState(conversationId?: string): Promise<void> {
     const session = this.auth.session();
     if (!session) return;
     const context = this.captureSendContext();
-    const candidates = Object.values(this.messagesByConversation()).flat()
-      .filter(message => !message.deleteAfterRead && this.isUnreadMessage(message)).map(message => message.id);
+    const timeline = this.messagesByConversation();
+    const messages = conversationId ? timeline[conversationId] ?? [] : Object.values(timeline).flat();
+    // A placeholder stays out of the unread filter. Still reconcile its
+    // exact receipt so recovery does not revive a badge for a read message.
+    const candidates = messages.filter(message => this.needsAccountReadEvidence(message)).map(message => message.id);
     for (let offset = 0; offset < candidates.length; offset += 500) {
       if (!this.isSendContextCurrent(context)) return;
       const ids = candidates.slice(offset, offset + 500);
@@ -3731,7 +3822,7 @@ export class ChatService implements OnDestroy {
   private applyAccountReadEvidence(message: ChatMessageVm): ChatMessageVm {
     const evidence = this.accountReadEvidence?.get(JSON.stringify([message.conversationId, message.id]));
     if (!evidence || evidence.conversationId !== message.conversationId || evidence.userId !== this.auth.session()?.user.id
-      || (message.mine && !evidence.opened) || (message.deleteAfterRead && !evidence.opened)) return message;
+      || (message.mine && !evidence.opened)) return message;
     const opening = message.deleteAfterRead && evidence.opened && !this.isViewOnceOpened(message);
     const knownReadAt = message.receipts?.find(receipt => receipt.userId === evidence.userId && receipt.deviceId === evidence.deviceId)?.readAt;
     if (!opening && knownReadAt && Date.parse(knownReadAt) <= Date.parse(evidence.at)) return message;
@@ -4569,12 +4660,18 @@ export class ChatService implements OnDestroy {
     const pinned = this.readConversationFlag('pinned');
     const muted = this.readConversationFlag('muted');
     const now = new Date().toISOString();
+    const current = new Map(this.conversations().map(item => [item.id, item.inboxState]));
     return conversations.map((conversation) => {
+      const saved = current.get(conversation.id);
+      const incoming = conversation.inboxState;
+      const inboxState = this.validConversationInboxState(incoming) && incoming.revision > (saved?.revision ?? -1)
+        ? incoming : saved;
       const isArchived = Boolean(conversation.archivedAt || conversation.isArchived || archived.has(conversation.id));
       const isPinned = Boolean(conversation.pinnedAt || conversation.isPinned || pinned.has(conversation.id));
       const isMuted = Boolean(conversation.mutedAt || conversation.isMuted || muted.has(conversation.id));
       const base = {
         ...conversation,
+        ...(inboxState || incoming !== undefined ? { inboxState } : {}),
         archivedAt: isArchived ? conversation.archivedAt || now : null,
         blockedAt: conversation.blockedAt ?? (blocked.has(conversation.id) ? now : null),
         pinnedAt: isPinned ? conversation.pinnedAt || now : null,
@@ -4734,6 +4831,7 @@ export class ChatService implements OnDestroy {
     this.directories.clear();
     this.readReceiptSentIds.clear();
     this.accountReadEvidence?.clear();
+    this.pendingPublicReceipts?.clear();
     this.pendingReactionsByMessageId.clear();
     this.pendingReactionSends.clear();
     this.lastTypingSentAt = 0;
@@ -4770,6 +4868,7 @@ export class ChatService implements OnDestroy {
     this.directoryCachedAt.clear();
     this.readReceiptSentIds.clear();
     this.accountReadEvidence?.clear();
+    this.pendingPublicReceipts?.clear();
     this.pendingReactionsByMessageId.clear();
     this.pendingReactionSends.clear();
     this.conversationPaging.set({});

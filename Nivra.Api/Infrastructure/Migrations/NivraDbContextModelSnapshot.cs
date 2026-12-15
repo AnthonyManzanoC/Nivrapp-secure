@@ -2158,6 +2158,14 @@ namespace Nivra.Api.Infrastructure.Migrations
                                 .HasColumnType("boolean")
                                 .HasColumnName("can_invite");
 
+                            b1.Property<bool>("InboxMarkedUnread")
+                                .HasColumnType("boolean")
+                                .HasColumnName("inbox_marked_unread");
+
+                            b1.Property<long>("InboxRevision")
+                                .HasColumnType("bigint")
+                                .HasColumnName("inbox_revision");
+
                             b1.Property<DateTimeOffset>("JoinedAt")
                                 .HasColumnType("timestamp with time zone")
                                 .HasColumnName("joined_at");

@@ -107,6 +107,11 @@ export interface GroupSettings {
   addMembers: 'all' | 'admins';
 }
 
+export interface ConversationInboxState {
+  markedUnread: boolean;
+  revision: number;
+}
+
 export interface Conversation {
   id: string;
   type: 'Direct' | 'Group' | string;
@@ -123,6 +128,7 @@ export interface Conversation {
   createdAt: string;
   updatedAt: string;
   lastMessageAt?: string | null;
+  inboxState?: ConversationInboxState | null;
   archivedAt?: string | null;
   blockedAt?: string | null;
   pinnedAt?: string | null;

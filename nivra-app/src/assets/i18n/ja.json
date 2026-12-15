@@ -452,6 +452,8 @@
   "CHATS.UNPIN": "デスフィハル",
   "CHATS.UNREAD": "レイドはありません",
   "CHATS.UNREAD_TAG": "リードなし",
+  "CHATS.MARK_READ": "既読にする",
+  "CHATS.MARK_UNREAD": "未読にする",
   "COMMON.1_HOUR": "1ホラ",
   "COMMON.1_HOUR_SHORT": "1 h",
   "COMMON.1_MONTH": "1秒",

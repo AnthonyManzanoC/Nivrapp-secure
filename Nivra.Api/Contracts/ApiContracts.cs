@@ -222,7 +222,12 @@ public sealed record ConversationResponse(
     DateTimeOffset CreatedAt,
     DateTimeOffset UpdatedAt,
     DateTimeOffset? LastMessageAt,
-    int GroupManagementVersion = 0);
+    int GroupManagementVersion = 0,
+    ConversationInboxState? InboxState = null);
+
+public sealed record ConversationInboxState(bool MarkedUnread, long Revision);
+
+public sealed record ChangeConversationInboxRequest(string? Action, long ExpectedRevision);
 
 public sealed record ParticipantResponse(
     string UserId,
