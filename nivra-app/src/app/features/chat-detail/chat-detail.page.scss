@@ -330,7 +330,6 @@ ion-popover.attachment-popover::part(content) {
 }
 
 .messages-content {
-  --background: transparent !important;
   position: relative;
   z-index: 0;
   isolation: isolate;
@@ -338,9 +337,11 @@ ion-popover.attachment-popover::part(content) {
   --padding-bottom: 0;
 }
 
-.messages-content::part(background),
-.messages-content::part(scroll) {
-  background: transparent !important;
+// Keep the wallpaper inside the scroll viewport so it cannot cover the notices above it.
+.messages-content::part(background) {
+  background: var(--nivra-chat-background, var(--nivra-bg));
+  background-size: var(--nivra-chat-background-size, cover);
+  background-repeat: var(--nivra-chat-background-repeat, no-repeat);
 }
 
 .messages {
@@ -1155,6 +1156,19 @@ ion-popover.attachment-popover::part(content) {
   --color: #ffd4d4;
 }
 
+.composer-storage-warning {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-inline-end: 8px;
+  border-block-end: 1px solid var(--nivra-line);
+}
+
+.composer-storage-warning ion-button {
+  flex-shrink: 0;
+}
+
 .composer-error {
   margin: 0;
   padding: 0 14px 10px;
@@ -1750,13 +1764,6 @@ ion-modal.forward-modal {
 :host-context(.nivra-light-theme) .call-log-message small,
 :host-context(.nivra-light-theme) .message footer {
   color: #667085;
-}
-
-:host-context(.nivra-light-theme) .messages-content,
-:host-context(.nivra-light-theme) .messages-content::part(background),
-:host-context(.nivra-light-theme) .messages-content::part(scroll) {
-  --background: transparent !important;
-  background: transparent !important;
 }
 
 :host-context(.nivra-light-theme) .message {

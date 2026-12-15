@@ -118,7 +118,7 @@ describe('durable text outbox', () => {
     service.configure(send, () => true); await settle();
     const entry = await service.enqueue({ id: 'chat' } as any, 'Conservar'); await settle();
     expect(service.entries()[0].blocked).toBeFalse();
-    expect(service.failureMessage(entry)).toContain('contacto abra o actualice');
+    expect(service.failureMessage(entry)).toContain('cifrado en el dispositivo de tu contacto');
     send.and.resolveTo({}); now += 3000; service.wake(); await settle();
     expect(send.calls.mostRecent().args[0].clientMessageId).toBe(entry.clientMessageId);
     expect(service.entries()).toEqual([]);
@@ -330,6 +330,45 @@ describe('durable text outbox', () => {
     await expectAsync(service.enqueue({ id: 'chat' } as any, 'No perder')).toBeRejected();
     expect(service.entries()).toEqual([]);
   });
+  it('reopens an unavailable vault and resumes the original pending message without signing out', async () => {
+    const service = open();
+    const history = TestBed.inject(LocalHistoryService);
+    const read = history.outboxMessages.bind(history);
+    await settle();
+    online.and.returnValue(false);
+    const send = jasmine.createSpy().and.resolveTo({});
+    service.configure(send, () => true);
+    const queued = await service.enqueue({ id: 'chat' } as any, 'Pendiente cifrado');
+    const unreliable = spyOn(history, 'outboxMessages').and.rejectWith(Error('Temporarily locked'));
+    generation.update(value => value + 1); TestBed.flushEffects(); await settle();
+    expect(service.needsStorageRecovery()).toBeTrue();
+    expect(send).not.toHaveBeenCalled();
+    unreliable.and.callFake(read);
+    online.and.returnValue(true);
+    await service.recoverStorage(); await settle();
+    expect(service.storageError()).toBe('');
+    expect(service.entries()).toEqual([]);
+    expect(send.calls.first().args[0].clientMessageId).toBe(queued.clientMessageId);
+  });
+
+  it('keeps unverified records isolated while newly authenticated messages can be sent', async () => {
+    const service = open();
+    online.and.returnValue(false);
+    const send = jasmine.createSpy().and.resolveTo({});
+    service.configure(send, () => true);
+    const invalid = await service.enqueue({ id: 'chat' } as any, 'No redirigir');
+    for (const row of disk.values()) row.conversationId = 'changed-destination';
+    generation.update(value => value + 1); TestBed.flushEffects(); await settle();
+    expect(service.entries()).toEqual([]);
+    expect(service.storageError()).toContain('Se conservaron cifrados');
+    online.and.returnValue(true);
+    const valid = await service.enqueue({ id: 'other' } as any, 'Enviar normalmente');
+    await settle();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.calls.first().args[0].id).toBe(valid.id);
+    expect([...disk.values()].map(row => row.id)).toEqual([invalid.id]);
+  });
+
   it('rejects moved routing metadata instead of sending a stored message to another chat', async () => {
     let service = open(); service.configure(() => new Promise(() => undefined), () => true); await settle();
     await service.enqueue({ id: 'chat' } as any, 'Original');

@@ -17,7 +17,7 @@ interface SyncOwner { userId: string; deviceId: string; assert: () => void; }
 const PAGE_SIZE = 8;
 const MAX_PAGES_PER_TURN = 3;
 const MINUTE = 60_000;
-const REALTIME_RESTORE_INTERVAL = 15_000;
+const REALTIME_RESTORE_INTERVAL = 2500;
 const validCursor = (value: unknown): value is string => typeof value === 'string'
   && /^(?:0|[1-9]\d{0,18})$/.test(value) && BigInt(value) <= 9223372036854775807n;
 /** Background root-backed history. Device authority is a routing preference, never an encryption privilege. */
@@ -48,6 +48,7 @@ export class AccountHistorySyncService implements OnDestroy {
   private lastRestoreAt = 0;
   private readonly remoteHistory = this.signalr.events$.subscribe(event => {
     if (event.type === 'account.historyUpdated') this.requestRemoteRestore(event.payload);
+    if (event.type === 'reconnected') this.wake();
   });
   private readonly subscription=this.history.messagesStored$.subscribe(event=>{
     const session=this.auth.session();
@@ -75,7 +76,7 @@ export class AccountHistorySyncService implements OnDestroy {
     if (document.visibilityState === 'hidden') return;
     // A resumed app can see new history promptly, while duplicate visibility
     // and online events cannot turn a single resume into repeated requests.
-    if (this.restoreComplete && this.nextRestoreAt - Date.now() <= MINUTE - 15_000) this.nextRestoreAt = 0;
+    if (this.restoreComplete && Date.now() - this.lastRestoreAt >= REALTIME_RESTORE_INTERVAL) this.nextRestoreAt = 0;
     void this.pump();
     this.scheduleRemoteRestore();
   };
@@ -137,12 +138,11 @@ export class AccountHistorySyncService implements OnDestroy {
     if (!this.remoteRestoreRequested || this.running || this.remoteRestoreTimer !== null
         || this.destroyed || this.lock.isContentLocked() || document.visibilityState === 'hidden' || navigator.onLine === false) return;
     const scope = this.scope;
-    const delay = Math.max(1200, this.lastRestoreAt + REALTIME_RESTORE_INTERVAL - Date.now(), this.retryAt - Date.now());
+    const delay = Math.max(750, this.lastRestoreAt + REALTIME_RESTORE_INTERVAL - Date.now(), this.retryAt - Date.now());
     this.remoteRestoreTimer = window.setTimeout(() => {
       this.remoteRestoreTimer = null;
       if (scope !== this.currentScope() || document.visibilityState === 'hidden' || navigator.onLine === false) return;
       this.nextRestoreAt = 0;
-      this.remoteRestoreRequested = false;
       void this.pump();
     }, delay);
   }
@@ -178,10 +178,18 @@ export class AccountHistorySyncService implements OnDestroy {
     const operation = { scope };
     this.running = operation;
     try{
-      const owner=this.owner(),root=await this.identity.historyRoot();owner.assert();if(!root)return;
+      const owner=this.owner(),root=await this.identity.historyRoot(); owner.assert();
+      if (!root) {
+        this.retryAt = Date.now() + 15_000;
+        return;
+      }
       if(!navigator.locks)throw Error('El almacenamiento necesita exclusión entre pestañas.');
       await navigator.locks.request(`nivra-account-history:${owner.userId}:${owner.deviceId}`,{ifAvailable:true},async lease=>{
-        owner.assert();if(!lease)return;
+        owner.assert();
+        if (!lease) {
+          this.retryAt = Date.now() + REALTIME_RESTORE_INTERVAL;
+          return;
+        }
         this.state.set('syncing');
         if (restoreDue) {
           this.remoteRestoreRequested = false;
@@ -189,7 +197,8 @@ export class AccountHistorySyncService implements OnDestroy {
           this.lastRestoreAt = Date.now();
           const restored = await this.restore(root, owner); owner.assert();
           this.restoreComplete = restored;
-          this.nextRestoreAt = Date.now() + (restored ? MINUTE : 20_000);
+          this.nextRestoreAt = Date.now() + (restored ? MINUTE : REALTIME_RESTORE_INTERVAL);
+          if (!restored) this.remoteRestoreRequested = true;
         }
         if (captureDue) await this.capture(owner);
         owner.assert();

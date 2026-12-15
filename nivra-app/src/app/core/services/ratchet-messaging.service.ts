@@ -48,13 +48,20 @@ export class RatchetMessagingService implements OnDestroy {
   private serial: Promise<unknown> = Promise.resolve();
   private generation = 0;
   private primedScope = '';
+  private publishedUntil = 0;
+  private readonly bindingRequestAttempts = new Map<string, number>();
+  private readonly wake = () => {
+    if (document.visibilityState !== 'hidden' && navigator.onLine !== false) void this.pump().catch(() => undefined);
+  };
   private enabledCache: { scope: string; at: number; enabled: boolean } | null = null;
   private readonly events = this.signalr.events$.subscribe(event => {
-    if (['connected', 'reconnected', 'ratchet.binding.requested', 'device.listChanged'].includes(event.type)) void this.pump().catch(() => undefined);
+    if (['connected', 'reconnected', 'ratchet.binding.requested', 'device.listChanged'].includes(event.type)) this.wake();
   });
   private readonly timer = window.setInterval(() => { if (document.visibilityState !== 'hidden') void this.pump().catch(() => undefined); }, 60000);
 
   constructor() {
+    window.addEventListener('online', this.wake);
+    document.addEventListener('visibilitychange', this.wake);
     effect(() => {
       const session = this.auth.session();
       const scope = session && !this.appLock.isContentLocked() ? JSON.stringify([session.user.id, session.device.id]) : '';
@@ -63,12 +70,21 @@ export class RatchetMessagingService implements OnDestroy {
         void previous?.close().catch(() => undefined);
       }
       if(scope!==this.primedScope){
-        this.primedScope=scope;
-        if(scope)untracked(()=>void this.pump().catch(()=>undefined));
+        this.primedScope = scope;
+        this.publishedUntil = 0;
+        this.bindingRequestAttempts.clear();
+        if (scope) untracked(this.wake);
       }
     });
   }
-  ngOnDestroy(): void { this.generation++; this.events.unsubscribe(); window.clearInterval(this.timer); void this.runtime?.close().catch(() => undefined); }
+  ngOnDestroy(): void {
+    this.generation++;
+    this.events.unsubscribe();
+    window.clearInterval(this.timer);
+    window.removeEventListener('online', this.wake);
+    document.removeEventListener('visibilitychange', this.wake);
+    void this.runtime?.close().catch(() => undefined);
+  }
 
   isEnvelope(header: string | null | undefined): boolean {
     try { const value = JSON.parse(header || '{}'); return value.v === 4 && value.alg === ALGORITHM; } catch { return false; }
@@ -78,6 +94,7 @@ export class RatchetMessagingService implements OnDestroy {
       // A failed disk commit can be ambiguous. Reopen from the last durable
       // revision before another operation; never continue a poisoned engine.
       const previous = this.runtime; this.runtime = null;
+      this.publishedUntil = 0;
       await previous?.close().catch(() => undefined);
       throw error;
     });
@@ -187,9 +204,7 @@ export class RatchetMessagingService implements OnDestroy {
       await firstValueFrom(this.api.post('/ratchet/olm/prekeys', { bundles: batch }).pipe(timeout(15000)));
       await engine.acknowledgeBundles(batch.map(bundle => bundle.preKeyId));
     }
-    // Account recovery is optional for existing installations and cannot block messaging.
-    const owner=this.owner();
-    await this.injector.get(AccountIdentityService).certify(await this.accountIdentityContext(engine)).catch(()=>undefined);owner.assert();
+    this.publishedUntil = Date.now() + 30_000;
   }
   private async accountIdentityContext(engine:RatchetDeviceRuntime):Promise<AccountIdentityContext>{
     const owner=this.owner(),own=await this.auth.ensureDeviceIdentity();owner.assert();
@@ -215,7 +230,26 @@ export class RatchetMessagingService implements OnDestroy {
         uploads.push({ targetDeviceId: target.deviceId, targetIdentity: this.coordinates(publicJwk), ...binding });
       }
       for (let index = 0; index < uploads.length; index += 64) await firstValueFrom(this.api.post('/ratchet/olm/bindings', { bindings: uploads.slice(index, index + 64) }).pipe(timeout(15000)));
+      owner.assert();
+      // Optional account recovery cannot delay registering transport keys or serving pending peers.
+      await this.accountIdentityContext(engine).then(context => this.injector.get(AccountIdentityService).certify(context)).catch(() => undefined);
+      owner.assert();
     });
+  }
+  private async requestPeerBindings(deviceIds: string[]): Promise<void> {
+    if (!deviceIds.length) return;
+    const owner = this.owner();
+    const attempts = this.bindingRequestAttempts ?? new Map<string, number>();
+    const now = Date.now();
+    for (const [deviceId, at] of attempts) if (now - at >= 5000) attempts.delete(deviceId);
+    const missing = [...new Set(deviceIds)].filter(deviceId => !attempts.has(deviceId));
+    for (let index = 0; index < missing.length; index += 128) {
+      const batch = missing.slice(index, index + 128);
+      await firstValueFrom(this.api.post('/ratchet/olm/bindings/request', { deviceIds: batch }).pipe(timeout(15000)));
+      owner.assert();
+      for (const deviceId of batch) attempts.set(deviceId, now);
+      while (attempts.size > 512) attempts.delete(attempts.keys().next().value!);
+    }
   }
   private coordinates(key: JsonWebKey): string { if (!key.x || !key.y) throw Error('Identidad incompleta.'); return `${key.x}:${key.y}`; }
   private async makeBinding(engine: RatchetDeviceRuntime, target: RatchetTarget): Promise<Binding> {
@@ -296,7 +330,8 @@ export class RatchetMessagingService implements OnDestroy {
       const targetsHash = await ratchetHash(targets.map(target => [target.userId, target.deviceId, this.coordinates(target.publicJwk)]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
       if (existing && (existing.payloadHash !== digest || existing.conversationId !== conversationId)) throw Error('El identificador del mensaje ya contiene otro contenido.');
       if (existing?.recipients && existing.targetsHash === targetsHash) return this.hydrate(existing.recipients, existing.body);
-      await this.publish(engine); owner.assert();
+      if (!(this.publishedUntil > Date.now())) await this.publish(engine);
+      owner.assert();
       if (!existing && !ephemeral) {
         if (Object.keys(state.outgoing).length >= 200) throw pendingRatchet('La cola cifrada está llena. Espera a que se envíen los mensajes pendientes.', 'ratchet_queue_full');
         state.outgoing[clientMessageId] = { conversationId, payloadHash: digest, payload, body: await this.contentFrame(payload) };
@@ -315,7 +350,14 @@ export class RatchetMessagingService implements OnDestroy {
       // Every participant still needs an independently authenticated hybrid target;
       // no participant is omitted and no static-key encryption fallback is used.
       const registeredTargets = targets.filter(target => local(target) || entries.has(target.deviceId));
-      if (!coversParticipants(registeredTargets)) throw pendingRatchet('Tu contacto aún no tiene un dispositivo preparado para recibir mensajes. El texto sigue guardado y se reintentará cuando abra Nivra.', 'recipient_keys_unavailable');
+      if (!coversParticipants(registeredTargets)) {
+        const covered = new Set(registeredTargets.map(target => target.userId));
+        // The client can be online before finishing prekey publication. Ask
+        // the authenticated device to bootstrap as well as retrying later.
+        await this.requestPeerBindings(targets.filter(target => !covered.has(target.userId)).map(target => target.deviceId)).catch(() => undefined);
+        owner.assert();
+        throw pendingRatchet('El dispositivo de tu contacto está preparando sus llaves de cifrado.', 'recipient_keys_unavailable');
+      }
       const verifiedBindings = new Map<string, Binding>();
       for (const target of registeredTargets) {
         const entry = entries.get(target.deviceId);
@@ -331,9 +373,8 @@ export class RatchetMessagingService implements OnDestroy {
         for(const target of candidates){const directory=directories.find(item=>item.userId===target.userId);if(directory?.accountIdentity)await this.pinAccountDevice(engine,target,entries.get(target.deviceId)!,state,directory);owner.assert();}
       }
       const missing = candidates.filter(target=>!state.peers[target.deviceId]).map(target=>target.deviceId);
-      if (missing.length) {
-        for (let index = 0; index < missing.length; index += 128) await firstValueFrom(this.api.post('/ratchet/olm/bindings/request', { deviceIds: missing.slice(index, index + 128) }).pipe(timeout(15000)));
-      }
+      await this.requestPeerBindings(missing);
+      owner.assert();
       const preparedTargets = registeredTargets.filter(target => local(target) || state.peers[target.deviceId]
         || verifiedBindings.has(target.deviceId));
       if (!coversParticipants(preparedTargets)) throw pendingRatchet('El otro dispositivo está preparando el cifrado seguro. El mensaje permanece pendiente y se reintentará.');

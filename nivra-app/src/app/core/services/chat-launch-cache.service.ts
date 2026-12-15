@@ -7,6 +7,7 @@ export interface ChatLaunchSnapshot {
   conversations: Conversation[];
   contacts: Contact[];
   previews: Record<string, string>;
+  participantProfilesScoped?: true;
 }
 
 interface ChatLaunchEnvelope {
@@ -140,6 +141,7 @@ export class ChatLaunchCacheService {
 
   private boundedSnapshot(snapshot: ChatLaunchSnapshot): ChatLaunchSnapshot {
     const bounded: ChatLaunchSnapshot = { conversations: [], contacts: [], previews: {} };
+    if (snapshot.participantProfilesScoped === true) bounded.participantProfilesScoped = true;
     let remaining = MAX_SNAPSHOT_BYTES - 512;
     for (const item of (Array.isArray(snapshot.conversations) ? snapshot.conversations : []).slice(0, MAX_CONVERSATIONS)) {
       if (!item || typeof item.id !== 'string' || !item.id) continue;
@@ -172,7 +174,8 @@ export class ChatLaunchCacheService {
   private validSnapshot(value: unknown): value is ChatLaunchSnapshot {
     if (!value || typeof value !== 'object') return false;
     const snapshot = value as Partial<ChatLaunchSnapshot>;
-    return Array.isArray(snapshot.conversations)
+    return (snapshot.participantProfilesScoped === undefined || snapshot.participantProfilesScoped === true)
+      && Array.isArray(snapshot.conversations)
       && snapshot.conversations.length <= MAX_CONVERSATIONS
       && snapshot.conversations.every((item) => item && typeof item.id === 'string')
       && Array.isArray(snapshot.contacts)

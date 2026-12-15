@@ -111,6 +111,20 @@ describe('actual application Double Ratchet delivery', () => {
     expect(await bob.service.decrypt(response(alice,packets,id),packets[1])).toEqual(payload);
   },30000);
 
+  it('delivers the same queued text after an online first-contact device registers and supplies its proof', async () => {
+    const alice = await client('alice-new'), bob = await client('bob-new');
+    await alice.service.pump();
+    const id = 'new-contact-message', targets = [alice.target, bob.target];
+    const payload = { type: 'text', text: 'Primer mensaje entre dos cuentas' };
+    await expectAsync(alice.service.encrypt('chat-test', id, payload, targets, null))
+      .toBeRejectedWith(jasmine.objectContaining({ code: 'recipient_keys_unavailable', retryable: true }));
+    expect(requests.get(bob.target.deviceId)?.has(alice.target.deviceId)).toBeTrue();
+    await bob.service.pump();
+    const packets = await alice.service.encrypt('chat-test', id, payload, targets, null);
+    expect(await alice.service.encrypt('chat-test', id, payload, targets, null)).toEqual(packets);
+    expect(await bob.service.decrypt(response(alice, packets, id), packets[1])).toEqual(payload);
+  }, 30000);
+
   it('never omits a whole participant when the group has another person whose device is not prepared', async () => {
     const alice=await client('alice'),bob=await client('bob'),carol=await client('carol');
     await alice.service.pump();await bob.service.pump();

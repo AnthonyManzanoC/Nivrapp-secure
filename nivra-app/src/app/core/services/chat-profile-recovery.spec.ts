@@ -147,6 +147,76 @@ describe('chat profile continuity during recovery', () => {
     expect(service.profilesByUserId().peer.cachedAt).toBe('2026-10-05T12:00:00Z');
   });
 
+  it('restores the display name and viewer-scoped photo before publishing the first launch rows', async () => {
+    const service = harness();
+    const conversation = { id: 'room', type: 'Direct', participants: [{ userId: 'self' }, rich] };
+    service.profilesByUserId.set({});
+    service.contacts.set([]);
+    service.conversations = signal([]);
+    service.launchPreviews = signal({});
+    service.launchPreviewAt = signal({});
+    service.applyLocalConversationState = (items: unknown[]) => items;
+    service.ensureSelectedConversation = () => undefined;
+    service.launchCache = { load: jasmine.createSpy().and.resolveTo({
+      conversations: [conversation], contacts: [], previews: {}, participantProfilesScoped: true,
+    }) };
+    const publish = spyOn(service.conversations, 'set').and.callFake(() => {
+      expect(service.conversationTitle(conversation)).toBe(rich.displayName);
+      expect(service.conversationPhoto(conversation)).toBe(rich.profilePhotoDataUrl);
+    });
+    await service.loadLaunchCache();
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(service.launchCache.load).toHaveBeenCalledWith('self');
+  });
+
+  it('does not revive a raw legacy photo or treat an omitted photo as an explicit removal', async () => {
+    const service = harness();
+    const conversation = { id: 'room', type: 'Direct', participants: [{ userId: 'self' }, rich] };
+    service.profilesByUserId.set({});
+    service.contacts.set([]);
+    service.conversations = signal([]);
+    service.launchPreviews = signal({});
+    service.launchPreviewAt = signal({});
+    service.applyLocalConversationState = (items: unknown[]) => items;
+    service.ensureSelectedConversation = () => undefined;
+    service.launchCache = { load: jasmine.createSpy().and.resolveTo({ conversations: [conversation], contacts: [], previews: {} }) };
+    await service.loadLaunchCache();
+    expect(service.conversationTitle(conversation)).toBe(rich.displayName);
+    expect(service.conversationPhoto(conversation)).toBe('');
+    service.rememberProfiles([rich], false, 'cache');
+    expect(service.conversationPhoto(conversation)).toBe(rich.profilePhotoDataUrl);
+  });
+
+  it('merges a delayed scoped profile after the network updates the chat index', async () => {
+    const service = harness();
+    service.profilesByUserId.set({});
+    service.contacts.set([]);
+    service.conversations = signal([]);
+    service.remoteIndexRevision = 1;
+    let resolveProfiles!: (profiles: unknown[]) => void;
+    service.history.profiles = () => new Promise<unknown[]>(resolve => { resolveProfiles = resolve; });
+    service.history.conversations = async () => [];
+    service.history.contacts = async () => [];
+    service.localAccountKeys = async () => ['self'];
+    await service.loadCachedChatIndex();
+    service.remoteIndexRevision += 1;
+    service.rememberProfiles([{ userId: 'revoked', profilePhotoDataUrl: null }]);
+    resolveProfiles([rich, { ...rich, userId: 'revoked' }]);
+    await Promise.resolve();
+    expect(service.participantDisplayName('peer')).toBe(rich.displayName);
+    expect(service.participantPhoto('peer')).toBe(rich.profilePhotoDataUrl);
+    expect(service.participantPhoto('revoked')).toBe('');
+  });
+
+  it('refreshes a sparse recent profile that lacks verified display data', () => {
+    const service = harness();
+    service.auth.isAuthenticated = () => true;
+    service.profilesByUserId.set({ peer: { userId: 'peer', alias: 'alias', cachedAt: new Date().toISOString() } });
+    const refresh = spyOn(service, 'refreshProfile');
+    void service.hydrateConversationProfiles([{ participants: [{ userId: 'peer' }] }]);
+    expect(refresh).toHaveBeenCalledOnceWith('peer');
+  });
+
   it('stores profile removals in launch participants so the next cold start cannot revive an old photo', fakeAsync(() => {
     const service = harness();
     service.rememberProfiles([{ userId: 'peer', profilePhotoDataUrl: null }]);

@@ -221,7 +221,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
       if (this.destroyed || this.privateChatLocked()) return;
       this.cdr.detectChanges(); this.bindVoiceGesture();
       const id = this.privateConversationId();
-      if (id) { void this.chat.markConversationRead(id); this.scheduleInitialScroll(id, { force: true }); this.openPendingContactInfo(); }
+      if (id) { this.scheduleInitialScroll(id, { force: true }); this.openPendingContactInfo(); }
     });
   }
   private readonly identityTrust = inject(IdentityTrustService);
@@ -305,7 +305,9 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     }
   }
   @ViewChild(IonContent) private content?: IonContent;
+  private threadTimelineElement?: HTMLElement;
   @ViewChild('threadTimeline', { read: ElementRef }) set threadTimeline(timeline: ElementRef<HTMLElement> | undefined) {
+    this.threadTimelineElement = timeline?.nativeElement;
     this.threadResizeObserver?.disconnect();
     if (!timeline || typeof ResizeObserver === 'undefined') return;
     this.threadResizeObserver = new ResizeObserver(() => this.followLatestAfterLayout());
@@ -351,6 +353,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   private initialScrollTimers: number[] = [];
   private threadResizeObserver?: ResizeObserver;
   private threadFollowFrame: number | null = null;
+  private threadReadFrame: number | null = null;
   private threadViewActive = true;
   private followingLatest = true;
   private messageScrollRequest = 0;
@@ -615,7 +618,11 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     effect(() => {
       const conversationId = this.conversation()?.id ?? '';
       const messages = this.messages();
-      untracked(() => this.refreshQuotedReplies(conversationId, messages));
+      const canRead = this.captureViewActive() && !this.privateChatLocked() && !this.privateChats.appLock.isContentLocked();
+      untracked(() => {
+        this.refreshQuotedReplies(conversationId, messages);
+        if (canRead) this.scheduleVisibleRead();
+      });
     });
     effect(() => {
       this.auth.session(); this.auth.sessionGeneration?.(); this.conversation();
@@ -702,7 +709,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     const conversationId = this.conversation()?.id;
     if (conversationId) {
       this.restoreVerificationDraft(conversationId);
-      void this.chat.markConversationRead(conversationId);
+      this.scheduleVisibleRead();
       this.refreshActiveGroupCallBanner(conversationId);
       void this.refreshConversationStories();
     }
@@ -719,7 +726,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     void this.reviewContactTrust();
     const conversationId = this.conversation()?.id;
     if (conversationId) {
-      void this.chat.markConversationRead(conversationId);
+      if (this.threadViewActive) this.scheduleVisibleRead();
       this.refreshActiveGroupCallBanner(conversationId);
       void this.refreshConversationStories();
     }
@@ -733,7 +740,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   @HostListener('document:visibilitychange')
   cancelHiddenVoiceCapture(): void {
     if (document.visibilityState === 'hidden') this.cancelVoiceOnBlur();
-    else void this.reviewContactTrust();
+    else { this.scheduleVisibleRead(); void this.reviewContactTrust(); }
   }
 
   ionViewWillLeave(): void {
@@ -815,6 +822,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     this.clearInitialScrollTimers();
     this.threadResizeObserver?.disconnect();
     if (this.threadFollowFrame !== null) window.cancelAnimationFrame(this.threadFollowFrame);
+    if (this.threadReadFrame !== null) window.cancelAnimationFrame(this.threadReadFrame);
     this.cancelMessagePress();
     this.cancelAvatarPress();
     this.closeAudioPreview();
@@ -2689,6 +2697,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
       const remaining = element.scrollHeight - element.scrollTop - element.clientHeight;
       this.followingLatest = remaining <= 72;
       this.showScrollToLatest = !this.followingLatest;
+      this.scheduleVisibleRead();
     }).catch(() => undefined);
   }
 
@@ -2697,6 +2706,36 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     this.stopInitialScroll();
     this.followingLatest = true;
     this.scrollBottom();
+  }
+
+  private scheduleVisibleRead(): void {
+    const content = this.content;
+    const conversationId = this.conversation()?.id;
+    const current = () => !this.destroyed && this.threadViewActive && !this.openingLatest
+      && content === this.content && conversationId === this.conversation()?.id
+      && document.visibilityState !== 'hidden' && (typeof document.hasFocus !== 'function' || document.hasFocus())
+      && !this.privateChatLocked() && !this.privateChats.appLock.isContentLocked();
+    if (!content || !conversationId || this.threadReadFrame !== null || !current()) return;
+    this.threadReadFrame = window.requestAnimationFrame(() => {
+      void content.getScrollElement().then(scroll => {
+        if (!current()) return;
+        const unread = new Set(this.messages().filter(message => !message.decryptError && !message.deleteAfterRead
+          && this.chat.isUnreadMessage(message)).map(message => message.id));
+        if (!unread.size) return;
+        const viewport = scroll.getBoundingClientRect();
+        const top = Math.max(0, viewport.top);
+        const bottom = Math.min(window.innerHeight, viewport.bottom);
+        const seen = new Set<string>();
+        for (const row of Array.from(this.threadTimelineElement?.querySelectorAll<HTMLElement>('[data-message-id]') ?? [])) {
+          const id = row.dataset['messageId'];
+          if (!id || !unread.has(id)) continue;
+          const bounds = row.getBoundingClientRect();
+          const height = Math.min(bottom, bounds.bottom) - Math.max(top, bounds.top);
+          if (height > 0 && height >= Math.min(32, bounds.height / 2)) seen.add(id);
+        }
+        if (seen.size && current()) void this.chat.markConversationRead(conversationId, seen);
+      }).catch(() => undefined).finally(() => { this.threadReadFrame = null; });
+    });
   }
 
   private followLatestAfterLayout(): void {
@@ -3673,7 +3712,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   }
 
   shouldShowUnreadDivider(messageId: string): boolean {
-    return Boolean(this.initialUnreadMessageId && this.initialUnreadMessageId === messageId);
+    return this.initialUnreadMessageId === messageId && this.messages().some(message => message.id === messageId && this.chat.isUnreadMessage(message));
   }
 
   async translateMessage(message: ChatMessageVm): Promise<void> {
@@ -3706,7 +3745,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     [0, 80, 220, 520, 1000].forEach((delay, index) => {
       const timer = window.setTimeout(() => {
         this.scrollToInitialPosition(id);
-        if (index === 4) { this.openingLatest = false; this.clearInitialScrollTimers(); }
+        if (index === 4) { this.openingLatest = false; this.clearInitialScrollTimers(); this.scheduleVisibleRead(); }
       }, delay);
       this.initialScrollTimers.push(timer);
     });
@@ -3720,7 +3759,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     this.initialUnreadMessageId = this.chat.initialScrollMessageId(id);
     void this.content?.scrollToBottom(0);
   }
-  stopInitialScroll(): void { this.openingLatest = false; this.clearInitialScrollTimers(); }
+  stopInitialScroll(): void { this.openingLatest = false; this.clearInitialScrollTimers(); this.scheduleVisibleRead(); }
 
   private scrollToMessage(messageId: string): void {
     this.stopInitialScroll();

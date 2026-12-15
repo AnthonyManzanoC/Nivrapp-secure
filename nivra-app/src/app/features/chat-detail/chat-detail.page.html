@@ -67,7 +67,7 @@
       @if (selectionError) { <small [appTransientNotice]="selectionError" [appNoticeDuration]="15000" class="selection-error" role="alert">{{ selectionError }}</small> } @else if (selectedMessages().length && !canForwardSelection()) { <small>{{ 'CHAT.SELECTION_FORWARD_RESTRICTED' | translate:'Algunos mensajes no permiten reenvío.' }}</small> }
     </section>
   }
-  @if (!auth.deviceIdentityError() && !auth.deviceIdentityNeedsRelink()) {
+  @if (!threadHistory().deferred && !auth.deviceIdentityError() && !auth.deviceIdentityNeedsRelink()) {
     <app-history-local-check [state]="chat.localHistoryCheckState()" [compact]="true" (retry)="chat.checkLocalHistory()" />
   }
   <app-history-sync-notice [showApprovals]="false" [compact]="true" [deferredTimeline]="threadHistory().deferred" [showWaiting]="threadHistory().deferred || chat.localHistoryCheckState() === 'idle' || !!auth.deviceIdentityError() || auth.deviceIdentityNeedsRelink()" [identityError]="!!auth.deviceIdentityError()" [needsRelink]="auth.deviceIdentityNeedsRelink()" (relinkRequested)="auth.relinkDevice()" (linkRequested)="openHistoryLink()" />
@@ -116,12 +116,6 @@
     [style.--nivra-chat-background]="appSettings.chatBackgroundCss()"
     [style.--nivra-chat-background-size]="appSettings.chatBackgroundSizeCss()"
     [style.--nivra-chat-background-repeat]="appSettings.chatBackgroundRepeatCss()">
-    <div
-      class="real-chat-bg"
-      aria-hidden="true"
-      [attr.data-wallpaper]="appSettings.settings().chatWallpaper"
-      [style.background]="appSettings.chatBackgroundCss()">
-    </div>
     <ion-infinite-scroll
       position="top"
       threshold="120px"
@@ -176,6 +170,12 @@
               <ion-icon class="call-log-redial" name="chevron-forward-outline" aria-hidden="true"></ion-icon>
             </button>
           </div>
+        } @else if (message.decryptError) {
+          @if (!messages()[messageIndex - 1]?.decryptError || showMessageDay(messageIndex)) {
+            <div class="system-message" role="status" [attr.id]="messageElementId(message.id)">
+              {{ chat.localHistoryCheckState() === 'checking' ? 'Recuperando mensajes cifrados…' : 'Hay mensajes cifrados pendientes de recuperar.' }}
+            </div>
+          }
         } @else if (message.payload.type === 'system') {
           <div class="system-message" [attr.id]="messageElementId(message.id)" [attr.data-message-id]="message.id">
             {{ message.payload.text || message.payload.title || ('CHAT.SYSTEM_EVENT' | translate:'Evento de sistema') }}
@@ -481,8 +481,16 @@
   </ion-modal>
 
   <ion-footer class="composer-footer" [style.display]="selectionMode ? 'none' : null">
-    @if (textQueueError || textOutbox.storageError()) {
-      <p class="composer-error" role="alert">{{ textQueueError || textOutbox.storageError() }}</p>
+    @if (textOutbox.storageError(); as queueWarning) {
+      <div class="composer-storage-warning">
+        <p class="composer-error" role="status">{{ queueWarning }}</p>
+        @if (textOutbox.needsStorageRecovery()) {
+          <ion-button fill="clear" size="small" [disabled]="textOutbox.recoveringStorage()"
+            (click)="textOutbox.recoverStorage()">{{ textOutbox.recoveringStorage() ? 'Comprobando…' : 'Reintentar' }}</ion-button>
+        }
+      </div>
+    } @else if (textQueueError) {
+      <p class="composer-error" role="alert">{{ textQueueError }}</p>
     }
     @if (failedTextAttempt(); as failed) {
       <app-failed-text-send [text]="failed.text" [reason]="textOutbox.failureMessage(failed.message)" [busy]="sending"

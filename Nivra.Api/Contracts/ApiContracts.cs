@@ -280,6 +280,10 @@ public sealed record MessageSyncResponse(List<MessageResponse> Messages, DateTim
 
 public sealed record MessageSyncAckRequest(List<string> MessageIds);
 
+public sealed record AccountMessageReadRequest(string ConversationId, List<string> MessageIds);
+
+public sealed record AccountMessageReadState(string MessageId, string ConversationId, DateTimeOffset ReadAt);
+
 public sealed record MessageSyncAckResponse(int Acknowledged, DateTimeOffset AcknowledgedAt);
 
 public sealed record MessageDeletionResponse(

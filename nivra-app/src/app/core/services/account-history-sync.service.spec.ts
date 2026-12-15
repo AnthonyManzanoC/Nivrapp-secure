@@ -28,7 +28,7 @@ describe('automatic account history recovery boundaries',()=>{
     expect(service.remoteRestoreTimer).toBeNull();
     service.requestRemoteRestore({ userId: 'alice', sourceDeviceId: 'apk1' });
     service.requestRemoteRestore({ userId: 'alice', sourceDeviceId: 'apk2' });
-    tick(14_999);
+    tick(2499);
     expect(service.pump).not.toHaveBeenCalled();
     tick(1);
     expect(service.pump).toHaveBeenCalledTimes(1);
@@ -40,7 +40,7 @@ describe('automatic account history recovery boundaries',()=>{
     spyOn(service, 'pump').and.resolveTo();
     service.requestRemoteRestore({ userId: 'alice', sourceDeviceId: 'apk1' });
     session.set({ user: { id: 'bob' }, device: { id: 'other-web' } });
-    tick(1200);
+    tick(750);
     expect(service.pump).not.toHaveBeenCalled();
   }));
 

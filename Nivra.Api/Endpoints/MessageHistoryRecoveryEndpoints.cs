@@ -27,7 +27,8 @@ public static partial class EndpointExtensions
             // conversation membership all produce the same empty result.
             // Neither absence nor lack of permission is proof of deletion.
             var envelopes = db.Messages.AsNoTracking().AsSplitQuery()
-                .Include(message => message.Recipients.Where(recipient => recipient.UserId == current.UserId));
+                .Include(message => message.Recipients.Where(recipient => recipient.UserId == current.UserId))
+                .Include(message => message.Receipts);
             var rows = await MessageHistoryRecoveryQuery(envelopes, db.Conversations.AsNoTracking(), current.UserId, ids)
                 .OrderBy(message => message.ServerReceivedAt).ThenBy(message => message.Id)
                 .ToListAsync(ct);

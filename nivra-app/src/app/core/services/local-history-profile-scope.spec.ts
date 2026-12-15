@@ -58,6 +58,15 @@ describe('profile cache viewer isolation', () => {
     expect((await service.profiles('account-B'))[0].profilePhotoDataUrl).toBeNull();
   });
 
+  it('keeps the time fields were fetched instead of marking a cache write as a refresh', async () => {
+    const cachedAt = '2026-10-04T12:00:00Z';
+    await service.putProfiles('account-A', [{ ...privateProfile, cachedAt }]);
+    await service.putProfiles('account-A', [{ userId: 'empty-summary' }]);
+    const profiles = await service.profiles('account-A');
+    expect(profiles.find(profile => profile.userId === 'peer')?.cachedAt).toBe(cachedAt);
+    expect(profiles.find(profile => profile.userId === 'empty-summary')?.cachedAt).toBeUndefined();
+  });
+
   it('uses compound keys without collisions between account and person identifiers', async () => {
     await service.putProfiles('a:b', [{ userId: 'c', profilePhotoDataUrl: 'first-photo' }]);
     await service.putProfiles('a', [{ userId: 'b:c', profilePhotoDataUrl: 'second-photo' }]);

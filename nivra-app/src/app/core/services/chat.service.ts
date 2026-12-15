@@ -37,6 +37,7 @@ import { E2EE_UPLOAD_LIMIT_BYTES, EncryptedUploadMode, MediaOptimizerService } f
 import { NivraApiService } from './nivra-api.service';
 import { EncryptedDownloadService } from './encrypted-download.service';
 import { SignalrService } from './signalr.service';
+import { AccountReadOutboxService } from './account-read-outbox.service';
 import { AppSettingsService } from './app-settings.service';
 import { NativeDeviceService } from './native-device.service';
 import { HistoryDeviceSyncService } from './history-device-sync.service';
@@ -59,6 +60,8 @@ const DEFAULT_GROUP_SETTINGS: GroupSettings = {
   addMembers: 'admins',
 };
 const INTERNAL_CALL_SUMMARY = Symbol('authenticated-call-summary-path');
+
+type ProfileSourceKind = 'authoritative' | 'summary' | 'cache' | 'launch';
 
 type ProfileSource = {
   id?: string | null;
@@ -135,6 +138,9 @@ const CHAT_READ_TIMEOUT_MS = 45_000;
 const MAX_TIMEOUT_DELAY_MS = 2_147_483_647;
 const KEY_DIRECTORY_TTL_MS = 45_000;
 const CHAT_PAGE_SIZE = 30;
+const ACCOUNT_READ_BATCH_SIZE = 100;
+const MAX_PENDING_READ_EVIDENCE = 4096;
+interface AccountReadEvidence { conversationId: string; userId: string; deviceId: string; at: string; opened: boolean }
 const MESSAGE_PADDING_BUCKET_BYTES = 2048;
 const MESSAGE_PADDING_MAX_BYTES = 16384;
 const CHAT_PAYLOAD_TEXT_ENCODER = new TextEncoder();
@@ -156,6 +162,7 @@ export class ChatService implements OnDestroy {
   private readonly launchCache = inject(ChatLaunchCacheService);
   private readonly mediaOptimizer = inject(MediaOptimizerService);
   private readonly signalr = inject(SignalrService);
+  private readonly accountReadOutbox = inject(AccountReadOutboxService);
   private readonly appSettings = inject(AppSettingsService);
   private readonly nativeDevice = inject(NativeDeviceService);
   readonly deviceHistory = inject(HistoryDeviceSyncService);
@@ -167,6 +174,7 @@ export class ChatService implements OnDestroy {
   private readonly directories = new Map<string, PublicKeyDirectory>();
   private readonly directoryCachedAt = new Map<string, number>();
   private readonly readReceiptSentIds = new Set<string>();
+  private readonly accountReadEvidence = new Map<string, AccountReadEvidence>();
   private readonly missingReceiptMessageIds = new Set<string>();
   private readonly pendingReactionSends = new Set<string>();
   private readonly pendingReactionsByMessageId = new Map<string, MessageReaction[]>();
@@ -178,7 +186,7 @@ export class ChatService implements OnDestroy {
   private directoryRequestRevision = 0;
   private profileRequestsActive = 0;
   private readonly profileRequestWaiters: (() => void)[] = [];
-  private readonly profileSources = new Map<string, 'authoritative' | 'summary' | 'cache'>();
+  private readonly profileSources = new Map<string, ProfileSourceKind>();
   private readonly directConversationInFlight = new Map<string, Promise<Conversation>>();
   private readonly typingTimers = new Map<string, number>();
   private readonly typingEventAt = new Map<string, number>();
@@ -313,11 +321,16 @@ export class ChatService implements OnDestroy {
           if (this.isSendContextCurrent(context)) this.networkRecovery.wake();
         });
       }
+      if (event.type === 'ratchet.binding.ready') {
+        const userId = (event.payload as { userId?: unknown } | null)?.userId;
+        if (typeof userId === 'string') this.textOutbox.recipientReady(id => this.conversations().find(conversation => conversation.id === id)?.participants
+          .some(participant => participant.userId === userId && !participant.removedAt) ?? false);
+      }
       if (event.type === 'message.receipt') {
         this.applyReceipt(event.payload);
       }
       if (event.type === 'sync_read_receipts') {
-        void this.applyReadSync(event.payload);
+        this.applyReadSync(event.payload);
       }
       if (event.type === 'MessageDeleted') {
         this.applyMessageDeleted(event.payload);
@@ -563,6 +576,7 @@ export class ChatService implements OnDestroy {
       const updated = await this.syncMissedMessages(take);
       if (generation !== this.messageLoadGeneration || !this.isSendContextCurrent(context)) return;
       if (!updated) throw this.lastMessageSyncError ?? new Error('No se pudieron actualizar los mensajes.');
+      void this.refreshAccountReadState().catch(() => undefined);
       this.syncError.set('');
       this.lastSyncedAt.set(Date.now());
       this.networkRecovery?.recovered();
@@ -613,10 +627,12 @@ export class ChatService implements OnDestroy {
     try {
       context = this.captureSendContext();
       this.restoreSelectedConversationId();
-      await this.loadLaunchCache();
-      if (!current()) return;
-      await this.loadCachedChatIndex();
-      if (!current()) return;
+      if (!this.hasBootstrappedSession) {
+        await this.loadLaunchCache();
+        if (!current()) return;
+        await this.loadCachedChatIndex();
+        if (!current()) return;
+      }
       await this.loadCachedSelectedMessages();
       if (!current()) return;
       await this.purgeExpiredLocalMessages();
@@ -652,6 +668,7 @@ export class ChatService implements OnDestroy {
       void this.refreshPresenceForConversations().catch(() => undefined);
       const firstBootstrap = !this.hasBootstrappedSession;
       this.hasBootstrappedSession = true;
+      void this.refreshAccountReadState().catch(() => undefined);
       this.syncError.set('');
       this.lastSyncedAt.set(Date.now());
       this.networkRecovery?.recovered();
@@ -779,11 +796,9 @@ export class ChatService implements OnDestroy {
     await this.withMessageLoading(conversationId, async () => {
       await this.loadCachedMessages(conversationId);
       if (loadId !== this.selectedConversationLoadId || this.selectedConversationId() !== conversationId) return;
-      void this.markConversationRead(conversationId);
       await this.loadMessages(conversationId).catch(() => undefined);
       if (loadId !== this.selectedConversationLoadId || this.selectedConversationId() !== conversationId) return;
       this.rememberOpenScrollAnchor(conversationId);
-      void this.markConversationRead(conversationId);
     });
     void this.refreshPresenceForConversations().catch(() => undefined);
   }
@@ -1854,17 +1869,14 @@ export class ChatService implements OnDestroy {
   }
 
   hasUnreadConversation(conversation: Conversation | null | undefined): boolean {
-    const current = this.auth.session();
-    if (!conversation?.id || !current?.user?.id) {
-      return false;
-    }
-    return (this.messagesByConversation()[conversation.id] ?? []).some((message) => {
-      if (message.mine || this.readReceiptSentIds.has(message.id)) {
-        return false;
-      }
-      const ownReceipts = (message.receipts ?? []).filter((receipt) => receipt.userId === current.user.id);
-      return !ownReceipts.some((receipt) => receipt.readAt);
-    });
+    return Boolean(conversation?.id && this.messagesByConversation()[conversation.id]?.some(message => this.isUnreadMessage(message)));
+  }
+
+  isUnreadMessage(message: ChatMessageVm): boolean {
+    const userId = this.auth.session()?.user.id;
+    if (!userId || message.mine || this.isExpiredMessage(message)) return false;
+    if (message.deleteAfterRead) return !this.isViewOnceOpened(message);
+    return !message.receipts?.some(receipt => receipt.userId === userId && receipt.readAt);
   }
 
   isConversationArchived(conversationId: string | null | undefined): boolean {
@@ -2734,64 +2746,62 @@ export class ChatService implements OnDestroy {
     if (message.payload && !message.decryptError) this.pendingHistoryEnvelopes.delete(message.id);
     if (message.decryptError && existing?.payload && !existing.decryptError) {
       this.pendingHistoryEnvelopes.delete(message.id);
-      return;
+      const incoming = message.receipts ?? [];
+      const existingReceipts = existing.receipts ?? [];
+      // A failed decrypt only contributes newer receipt evidence. Preserve
+      // the working body and avoid an unnecessary encrypted storage write.
+      const advancesReceipt = incoming.some(receipt => {
+        if (!receipt.userId || !receipt.deviceId) return false;
+        const previous = existingReceipts.find(row => row.userId === receipt.userId && row.deviceId === receipt.deviceId);
+        return (['deliveredAt', 'readAt', 'deletedAt'] as const).some(field =>
+          earliestReceiptTime(previous?.[field], receipt[field]) !== earliestReceiptTime(previous?.[field], null));
+      });
+      if (!advancesReceipt) return;
+      message = { ...existing, receipts: incoming };
     }
     // A delayed cache read must not undo a message already supplied by the
     // network or recovered from an approved key transfer in this session.
     if (options.persist === false && existing && (!existing.decryptError || message.decryptError)) return;
     const withReceipts = existing?.receipts?.length ? { ...message, receipts: mergeReceiptEvidence(existing.receipts, message.receipts ?? []) } : message;
-    const messageWithPendingReactions = this.applyPendingReactions(withReceipts);
+    const withAccountRead = this.applyAccountReadEvidence(withReceipts);
+    const messageWithPendingReactions = this.applyPendingReactions(withAccountRead);
     this.messagesByConversation.update((state) => {
       const current = state[messageWithPendingReactions.conversationId] ?? [];
       const next = [...current.filter((item) => item.id !== messageWithPendingReactions.id), messageWithPendingReactions]
         .sort((left, right) => new Date(left.at).getTime() - new Date(right.at).getTime());
       return { ...state, [messageWithPendingReactions.conversationId]: next };
     });
-    if (options.persist !== false) {
+    if (options.persist !== false || withAccountRead !== withReceipts) {
       this.persistLocalMessage(messageWithPendingReactions);
     }
     this.touchConversationFromMessage(messageWithPendingReactions);
     this.scheduleMessageExpiry(messageWithPendingReactions);
   }
 
-  async markConversationRead(conversationId: string): Promise<void> {
+  async markConversationRead(conversationId: string, visibleMessageIds?: ReadonlySet<string>): Promise<void> {
     const current = this.auth.session();
-    if (!current || document.visibilityState === 'hidden' || this.privateChats?.isLocked(conversationId)) {
-      return;
-    }
+    const canRead = () => document.visibilityState !== 'hidden' && !this.privateChats?.isLocked(conversationId)
+      && !this.privateChats?.appLock?.isContentLocked?.();
+    if (!current || !canRead()) return;
     const generation = this.auth.sessionGeneration?.();
     const stillOpen = () => this.auth.session()?.user.id === current.user.id && this.auth.session()?.device.id === current.device.id
-      && generation === this.auth.sessionGeneration?.() && document.visibilityState !== 'hidden' && !this.privateChats?.isLocked(conversationId);
-    const unread = (this.messagesByConversation()[conversationId] ?? []).filter((message) => {
-      if (
-        message.mine ||
-        message.decryptError ||
-        this.readReceiptSentIds.has(message.id) ||
-        (message.deleteAfterRead && !this.isViewOnceOpened(message))
-      ) {
-        return false;
-      }
-      const ownReceipts = (message.receipts ?? []).filter((receipt) => receipt.userId === current.user.id);
-      return !ownReceipts.some((receipt) => receipt.readAt);
-    });
-    if (!unread.length) {
-      return;
-    }
+      && generation === this.auth.sessionGeneration?.() && canRead();
+    const unread = (this.messagesByConversation()[conversationId] ?? []).filter(message =>
+      (!visibleMessageIds || visibleMessageIds.has(message.id)) && this.isUnreadMessage(message)
+      && !message.decryptError && !message.deleteAfterRead && !this.readReceiptSentIds.has(message.id));
+    if (!unread.length) return;
 
-    const readAt = new Date().toISOString();
-    this.applyOptimisticReadState(conversationId, unread, current.user.id, current.device.id, readAt);
-    await this.signalr.syncReadReceipts(conversationId, unread.map((message) => message.id), {
-      openedMessageIds: [],
-    }).catch(() => undefined);
-    if (!stillOpen()) return;
-    const shouldSendReceipts = current.user.privacySettings?.readReceipts !== false;
-    const receiptIds = new Set(unread
-      .filter(() => shouldSendReceipts)
-      .map((message) => message.id));
-    for (const message of unread.filter((item) => receiptIds.has(item.id))) {
+    this.applyOptimisticReadState(conversationId, unread, current.user.id, current.device.id, new Date().toISOString());
+    for (let offset = 0; offset < unread.length; offset += ACCOUNT_READ_BATCH_SIZE) {
       if (!stillOpen()) return;
-      await this.sendReceipt(message.id, 'Read')
-        .catch(() => this.readReceiptSentIds.delete(message.id));
+      const ids = unread.slice(offset, offset + ACCOUNT_READ_BATCH_SIZE).map(message => message.id);
+      if (this.accountReadOutbox) await this.accountReadOutbox.publish(conversationId, ids).catch(() => undefined);
+      else await this.signalr.syncReadReceipts(conversationId, ids, { openedMessageIds: [] }).catch(() => undefined);
+    }
+    if (!stillOpen() || this.auth.session()?.user.privacySettings?.readReceipts === false) return;
+    for (const message of unread) {
+      if (!stillOpen() || this.auth.session()?.user.privacySettings?.readReceipts === false) return;
+      await this.sendReceipt(message.id, 'Read').catch(() => this.readReceiptSentIds.delete(message.id));
     }
   }
 
@@ -2801,13 +2811,7 @@ export class ChatService implements OnDestroy {
       this.openScrollAnchors.delete(conversationId);
       return;
     }
-    const firstUnread = (this.messagesByConversation()[conversationId] ?? []).find((message) => {
-      if (message.mine) {
-        return false;
-      }
-      const ownReceipts = (message.receipts ?? []).filter((receipt) => receipt.userId === current.user.id);
-      return !ownReceipts.some((receipt) => receipt.readAt);
-    });
+    const firstUnread = (this.messagesByConversation()[conversationId] ?? []).find(message => this.isUnreadMessage(message));
     if (firstUnread?.id) {
       this.openScrollAnchors.set(conversationId, firstUnread.id);
     } else {
@@ -2947,39 +2951,54 @@ export class ChatService implements OnDestroy {
   private async loadCachedChatIndex(): Promise<void> {
     const userId = this.auth.session()?.user.id;
     if (!userId) return;
+    const epoch = this.launchCacheEpoch;
+    const revision = this.remoteIndexRevision;
+    const current = () => this.auth.session()?.user.id === userId && this.launchCacheEpoch === epoch;
+    const canPublishIndex = () => current() && this.remoteIndexRevision === revision;
+    const profilesReady = this.history.profiles(userId).then(profiles => {
+      if (current() && profiles.length) this.rememberProfiles(profiles, false, 'cache');
+    }).catch(() => undefined);
     const publish = (items: Conversation[]) => {
-      if (!items.length || this.auth.session()?.user.id !== userId) return;
-      const cached = this.applyLocalConversationState(items);
+      if (!items.length || !canPublishIndex()) return;
+      const existing = new Set(items.map(item => item.id));
+      const cached = this.applyLocalConversationState([
+        ...items,
+        ...this.conversations().filter(item => !existing.has(item.id)),
+      ]);
       this.rememberConversationParticipants(cached, 'cache');
       this.conversations.set(cached.sort(this.compareConversations));
       this.ensureSelectedConversation();
       void this.hydrateConversationProfiles(cached);
     };
 
-    // Most records use the current account key. Show that index as soon as the
-    // encrypted database opens, before scanning legacy keys or loading profiles.
     const primaryConversations = await this.history.conversations(userId).catch(() => []);
+    if (!this.conversations().length && primaryConversations.length) {
+      // Let the viewer-scoped IndexedDB records join the first visible SQLite
+      // rows. The wait is bounded so an unavailable store cannot stall launch.
+      let timer = 0;
+      try {
+        await Promise.race([profilesReady, new Promise<void>(resolve => { timer = window.setTimeout(resolve, 180); })]);
+      } finally {
+        window.clearTimeout(timer);
+      }
+    }
     publish(primaryConversations);
+    if (!canPublishIndex()) return;
     const accountKeys = await this.localAccountKeys();
-    if (this.auth.session()?.user.id !== userId) return;
+    if (!canPublishIndex()) return;
     const legacyGroups = await Promise.all(accountKeys.filter((key) => key !== userId).map((key) =>
       this.history.conversations(key).catch(() => [])));
-    if (this.auth.session()?.user.id !== userId) return;
+    if (!canPublishIndex()) return;
     const conversations = this.uniqueConversations([...primaryConversations, ...legacyGroups.flat()]);
     if (legacyGroups.some((group) => group.length)) publish(conversations);
 
-    // Contacts and IndexedDB profiles may be slow on a cold WebView. They must
-    // not delay server sync or replace a newer server result when they finish.
-    const revision = this.remoteIndexRevision;
-    void Promise.all([
-      Promise.all(accountKeys.map((key) => this.history.contacts(key).catch(() => []))),
-      this.history.profiles(userId).catch(() => []),
-    ]).then(([contactGroups, profiles]) => {
-      if (this.auth.session()?.user.id !== userId || this.remoteIndexRevision !== revision) return;
+    // A delayed contact list can replace only the cache. Profile records merge
+    // field by field even if the remote index has already arrived.
+    void Promise.all(accountKeys.map((key) => this.history.contacts(key).catch(() => []))).then(contactGroups => {
+      if (!canPublishIndex()) return;
       // Old SQL contact rows can include fields once merged from an unscoped
       // profile cache. Only the new viewer-scoped profile store owns these.
       const contacts = this.uniqueContacts(contactGroups.flat()).map(contact => ({ ...contact, phone: undefined, profilePhotoDataUrl: undefined }));
-      if (profiles.length) this.rememberProfiles(profiles, false, 'cache');
       if (contacts.length) {
         this.contacts.set(contacts);
         this.rememberProfiles(contacts, false, 'cache');
@@ -2990,14 +3009,13 @@ export class ChatService implements OnDestroy {
     }).catch(() => undefined);
     if (conversations.length) {
       // Read list previews in small batches so WebView/SQLite stays responsive.
-      const previewRevision = this.remoteIndexRevision;
       void (async () => {
         for (let index = 0; index < Math.min(conversations.length, 30); index += 3) {
-          if (this.auth.session()?.user.id !== userId || this.remoteIndexRevision !== previewRevision) return;
+          if (!canPublishIndex()) return;
           await Promise.all(conversations.slice(index, index + 3).map(async (conversation) => {
             const pages = await Promise.all(accountKeys.map((key) =>
               this.history.conversationMessagesPage(key, conversation.id, { limit: 1 }).catch(() => [])));
-            if (this.auth.session()?.user.id !== userId || this.remoteIndexRevision !== previewRevision
+            if (!canPublishIndex()
               || !this.conversations().some((item) => item.id === conversation.id)) return;
             for (const message of this.uniqueMessages(pages.flat()).filter((item) => !this.isExpiredMessage(item, Date.now()))) {
               // A remote bootstrap may already have delivered a fresher copy.
@@ -3016,19 +3034,22 @@ export class ChatService implements OnDestroy {
   private async loadLaunchCache(): Promise<void> {
     const userId = this.auth.session()?.user.id;
     if (!userId) return;
+    const epoch = this.launchCacheEpoch;
+    const revision = this.remoteIndexRevision;
     const cached = await this.launchCache.load(userId);
-    if (!cached?.conversations.length || this.auth.session()?.user.id !== userId) return;
+    if (!cached?.conversations.length || this.auth.session()?.user.id !== userId || this.launchCacheEpoch !== epoch
+      || this.remoteIndexRevision !== revision || this.conversations().length) return;
     const conversations = this.applyLocalConversationState(cached.conversations);
     this.launchPreviews.set(cached.previews);
     this.launchPreviewAt.set(Object.fromEntries(cached.conversations.map((conversation) =>
       [conversation.id, conversation.lastMessageAt ?? null])));
-    this.rememberConversationParticipants(conversations, 'cache');
-    this.conversations.set(conversations.sort(this.compareConversations));
-    this.ensureSelectedConversation();
+    this.rememberConversationParticipants(conversations, cached.participantProfilesScoped ? 'launch' : 'cache');
     if (cached.contacts.length) {
       this.contacts.set(cached.contacts);
       this.rememberProfiles(cached.contacts, false, 'cache');
     }
+    this.conversations.set(conversations.sort(this.compareConversations));
+    this.ensureSelectedConversation();
   }
 
   private scheduleLaunchCacheSave(userId: string): void {
@@ -3042,16 +3063,15 @@ export class ChatService implements OnDestroy {
         ...conversation,
         participants: conversation.participants.map((participant) => {
           const profile = profiles[participant.userId];
-          if (!profile) return participant;
+          if (!profile) return { ...participant, phone: undefined, profilePhotoDataUrl: undefined };
           return {
             ...participant,
             nivraNumber: profile.nivraNumber ?? participant.nivraNumber,
             isPrivateAccount: profile.isPrivateAccount ?? participant.isPrivateAccount,
             alias: profile.alias ?? participant.alias,
             displayName: profile.displayName !== undefined ? profile.displayName : participant.displayName,
-            phone: profile.phone !== undefined ? profile.phone : participant.phone,
-            profilePhotoDataUrl: profile.profilePhotoDataUrl !== undefined
-              ? profile.profilePhotoDataUrl : participant.profilePhotoDataUrl,
+            phone: profile.phone,
+            profilePhotoDataUrl: profile.profilePhotoDataUrl,
             cachedAt: profile.cachedAt,
             updatedAt: profile.updatedAt,
           };
@@ -3066,7 +3086,7 @@ export class ChatService implements OnDestroy {
         if (last?.expiresAt || last?.deleteAfterRead) return [];
         return [[conversation.id, this.conversationSubtitle(conversation)]];
       }));
-      const snapshot = { conversations, contacts: this.contacts().slice(0, 200), previews };
+      const snapshot = { conversations, contacts: this.contacts().slice(0, 200), previews, participantProfilesScoped: true as const };
       this.launchCacheSaveTask = this.launchCacheSaveTask.catch(() => undefined)
         .then(() => this.auth.session()?.user.id === userId && this.launchCacheEpoch === epoch
           ? this.launchCache.save(userId, snapshot) : undefined);
@@ -3161,7 +3181,13 @@ export class ChatService implements OnDestroy {
     this.refreshConversationPageState(conversationId, messages.length >= limit);
     const primary = this.localAccountKey();
     if (primary && messages.length) {
-      void this.history.putMessages(primary, messages).catch(() => undefined);
+      const ids = new Set(messages.map(message => message.id));
+      const resolved = (this.messagesByConversation()[conversationId] ?? []).filter(message => ids.has(message.id));
+      // Migrate legacy cache rows without replacing the current account
+      // copy if a newer receipt or message edit is written in parallel.
+      void this.history.mergeArchiveMessages(primary, resolved, () => this.isSendContextCurrent(context)
+        && historyGeneration === this.historyGeneration(conversationId)
+        && !resolved.some(message => this.removedHistoryMessageIds?.has(message.id))).catch(() => undefined);
     }
     void this.purgeExpiredLocalMessages();
     return messages;
@@ -3631,66 +3657,86 @@ export class ChatService implements OnDestroy {
     this.persistExistingMessage(value.messageId);
   }
 
-  private async applyReadSync(payload: unknown): Promise<void> {
+  private applyReadSync(payload: unknown): void {
     const current = this.auth.session();
-    const value = payload as {
-      conversationId?: string;
-      messageIds?: string[];
-      openedMessageIds?: string[];
-      userId?: string;
-      sourceDeviceId?: string;
-      at?: string;
-    };
-    if (!current || value.userId !== current.user.id || !value.conversationId || !Array.isArray(value.messageIds)) {
-      return;
-    }
+    const event = payload as {
+      conversationId?: string; messageIds?: string[]; openedMessageIds?: string[];
+      userId?: string; sourceDeviceId?: string; at?: string;
+    } | null;
+    if (!current || event?.userId !== current.user.id || typeof event.conversationId !== "string"
+      || !event.conversationId || !Array.isArray(event.messageIds)) return;
+    const ids = event.messageIds.filter(id => typeof id === "string" && id.length > 0).slice(0, 500);
+    const opened = new Set(Array.isArray(event.openedMessageIds) ? event.openedMessageIds : []);
+    const at = event.at && Number.isFinite(Date.parse(event.at)) ? event.at : new Date().toISOString();
+    this.recordAccountReadState(ids.map(messageId => ({
+      messageId, conversationId: event.conversationId!, userId: current.user.id,
+      deviceId: event.sourceDeviceId || current.device.id, at, opened: opened.has(messageId),
+    })));
+  }
 
-    const ids = [...new Set(value.messageIds.filter(Boolean))];
-    if (!ids.length) {
-      return;
+  private async refreshAccountReadState(): Promise<void> {
+    const session = this.auth.session();
+    if (!session) return;
+    const context = this.captureSendContext();
+    const candidates = Object.values(this.messagesByConversation()).flat()
+      .filter(message => !message.deleteAfterRead && this.isUnreadMessage(message)).map(message => message.id);
+    for (let offset = 0; offset < candidates.length; offset += 500) {
+      if (!this.isSendContextCurrent(context)) return;
+      const ids = candidates.slice(offset, offset + 500);
+      const expected = new Set(ids);
+      const state = await firstValueFrom(this.api.post<Array<{ messageId: string; conversationId: string; readAt: string }>>(
+        '/messages/sync/read-state', { messageIds: ids }).pipe(timeout(this.chatReadTimeoutMs())));
+      if (!this.isSendContextCurrent(context)) return;
+      this.recordAccountReadState((state ?? []).filter(record => expected.has(record.messageId))
+        .map(record => ({ messageId: record.messageId, conversationId: record.conversationId,
+          userId: session.user.id, deviceId: session.device.id, at: record.readAt, opened: false })));
     }
+  }
 
-    const at = value.at || new Date().toISOString();
-    const idSet = new Set(ids);
-    const openedIds = new Set((value.openedMessageIds ?? []).filter((id) => idSet.has(id)));
-    const receiptDeviceId = value.sourceDeviceId || current.device.id;
-    const persistedMessages: ChatMessageVm[] = [];
-    this.messagesByConversation.update((state) => {
-      const messages = state[value.conversationId!] ?? [];
-      if (!messages.length) {
-        return state;
+  private recordAccountReadState(records: Array<AccountReadEvidence & { messageId: string }>): void {
+    if (!records.length) return;
+    const affected = new Map<string, Set<string>>();
+    const evidence = this.accountReadEvidence;
+    for (const { messageId, ...record } of records) {
+      const key = JSON.stringify([record.conversationId, messageId]);
+      const previous = evidence.get(key);
+      if (!previous || record.opened && !previous.opened
+          || record.opened === previous.opened && Date.parse(record.at) < Date.parse(previous.at)) {
+        evidence.set(key, record);
       }
-      let changed = false;
-      const next = messages.map((message) => {
-        if (!idSet.has(message.id)) {
-          return message;
-        }
-        const openedViewOnce = message.deleteAfterRead && openedIds.has(message.id) && !this.isViewOnceOpened(message);
-        if (message.mine && !openedViewOnce) {
-          return message;
-        }
-        this.readReceiptSentIds.add(message.id);
-        if (openedViewOnce) {
-          changed = true;
-          const withReceipt = this.withLocalReadReceipt(message, current.user.id, receiptDeviceId, at);
-          const tombstone = this.viewOnceTombstone(withReceipt, at, {
-            deletedByUserId: value.userId,
-            deviceId: receiptDeviceId,
-          });
-          persistedMessages.push(tombstone);
-          return tombstone;
-        }
-        changed = true;
-        const nextMessage = this.withLocalReadReceipt(message, current.user.id, receiptDeviceId, at);
-        persistedMessages.push(nextMessage);
-        return nextMessage;
-      });
-      return changed ? { ...state, [value.conversationId!]: next } : state;
-    });
-
-    for (const message of persistedMessages) {
-      this.persistLocalMessage(message);
+      const ids = affected.get(record.conversationId) ?? new Set<string>();
+      ids.add(messageId);
+      affected.set(record.conversationId, ids);
     }
+    const persisted: ChatMessageVm[] = [];
+    this.messagesByConversation.update(state => {
+      let changed = false;
+      const next = { ...state };
+      for (const [conversationId, ids] of affected) {
+        const messages = state[conversationId];
+        if (!messages?.length) continue;
+        next[conversationId] = messages.map(message => {
+          if (!ids.has(message.id)) return message;
+          const updated = this.applyAccountReadEvidence(message);
+          if (updated !== message) { changed = true; persisted.push(updated); }
+          return updated;
+        });
+      }
+      return changed ? next : state;
+    });
+    for (const message of persisted) this.persistLocalMessage(message);
+    while (evidence.size > MAX_PENDING_READ_EVIDENCE) evidence.delete(evidence.keys().next().value!);
+  }
+
+  private applyAccountReadEvidence(message: ChatMessageVm): ChatMessageVm {
+    const evidence = this.accountReadEvidence?.get(JSON.stringify([message.conversationId, message.id]));
+    if (!evidence || evidence.conversationId !== message.conversationId || evidence.userId !== this.auth.session()?.user.id
+      || (message.mine && !evidence.opened) || (message.deleteAfterRead && !evidence.opened)) return message;
+    const opening = message.deleteAfterRead && evidence.opened && !this.isViewOnceOpened(message);
+    const knownReadAt = message.receipts?.find(receipt => receipt.userId === evidence.userId && receipt.deviceId === evidence.deviceId)?.readAt;
+    if (!opening && knownReadAt && Date.parse(knownReadAt) <= Date.parse(evidence.at)) return message;
+    const read = this.withLocalReadReceipt(message, evidence.userId, evidence.deviceId, evidence.at);
+    return opening ? this.viewOnceTombstone(read, evidence.at, { deletedByUserId: evidence.userId, deviceId: evidence.deviceId }) : read;
   }
 
   private mergeMessageReceipts(messageId: string, receipts: DeliveryReceipt[]): void {
@@ -4154,7 +4200,7 @@ export class ChatService implements OnDestroy {
     const currentUserId = this.auth.session()?.user.id;
     if (currentUserId && this.isSelfConversation(conversation)) return this.participantProfile(currentUserId);
     const other = conversation.participants.find((participant) => participant.userId !== currentUserId && !participant.removedAt);
-    return other ? this.profileForUser(other.userId) : null;
+    return other ? this.participantProfile(other.userId) : null;
   }
 
   private isGroupConversation(conversation: Conversation | null | undefined): boolean {
@@ -4232,7 +4278,7 @@ export class ChatService implements OnDestroy {
     const currentUserId = this.auth.session()?.user.id;
     return conversation.participants
       .filter((participant) => participant.userId !== currentUserId && !participant.removedAt)
-      .map((participant) => this.profileForUser(participant.userId) ?? this.normalizeProfile(participant))
+      .map((participant) => this.participantProfile(participant.userId) ?? this.normalizeProfile(participant))
       .filter((profile): profile is LocalProfile => Boolean(profile));
   }
 
@@ -4247,18 +4293,18 @@ export class ChatService implements OnDestroy {
     return identityDisplayName(profile);
   }
 
-  private rememberConversationParticipants(conversations: Conversation[], source: 'summary' | 'cache' = 'summary'): void {
+  private rememberConversationParticipants(conversations: Conversation[], source: 'summary' | 'cache' | 'launch' = 'summary'): void {
     const profiles = conversations.flatMap((conversation) => conversation.participants ?? []).map(participant => source === 'cache'
       ? { ...participant, phone: undefined, profilePhotoDataUrl: undefined } : participant);
     // Participant summaries frequently contain only an alias. Empty fields in
     // these summaries are not evidence that a known photo or name was removed.
-    this.rememberProfiles(profiles, true, source);
+    this.rememberProfiles(profiles, source === 'summary', source);
   }
 
   private rememberProfiles(
     profiles: Array<ProfileSource | null | undefined>,
     persist = false,
-    source: 'authoritative' | 'summary' | 'cache' = 'authoritative',
+    source: ProfileSourceKind = 'authoritative',
   ): LocalProfile[] {
     const normalized = profiles
       .map((profile) => this.normalizeProfile(profile, source === 'authoritative'))
@@ -4274,7 +4320,8 @@ export class ChatService implements OnDestroy {
         const previousSource = this.profileSources.get(profile.userId);
         const previousTime = Date.parse(previous.cachedAt || previous.updatedAt || '') || 0;
         const incomingTime = Date.parse(profile.cachedAt || profile.updatedAt || '') || 0;
-        const newerCache = source === 'cache' && previousSource !== 'authoritative' && incomingTime > previousTime;
+        const fromCache = source === 'cache' || source === 'launch';
+        const newerCache = fromCache && previousSource !== 'authoritative' && incomingTime > previousTime;
         const field = (key: 'alias' | 'displayName' | 'phone' | 'bio' | 'profilePhotoDataUrl') => {
           if (profile[key] === undefined) return previous[key];
           if (source === 'summary' && !profile[key]) return previous[key];
@@ -4282,11 +4329,13 @@ export class ChatService implements OnDestroy {
           // empty fields cannot remove a known value; a full server response
           // still applies explicit removals immediately.
           if (source === 'cache' && !profile[key] && previous[key]) return previous[key];
+          if (source === 'cache' && previousSource === 'launch' && previous[key] === null
+            && (key === 'phone' || key === 'profilePhotoDataUrl')) return null;
           if (source !== 'authoritative' && previous[key] !== undefined) {
             // A complete response owns its fields for this session. Otherwise
             // a newer SQL profile may enrich/replace a launch snapshot, while
             // an unversioned empty cache can still be filled by richer cache.
-            const fillsUnversionedEmpty = source === 'cache' && previousSource !== 'authoritative'
+            const fillsUnversionedEmpty = fromCache && previousSource !== 'authoritative'
               && !previous[key] && !previousTime && Boolean(profile[key]);
             if (!newerCache && !fillsUnversionedEmpty) return previous[key];
           }
@@ -4310,7 +4359,8 @@ export class ChatService implements OnDestroy {
           cachedAt: updateTimes ? profile.cachedAt || previous.cachedAt : previous.cachedAt || profile.cachedAt,
         } satisfies LocalProfile;
         next[profile.userId] = merged;
-        if (source === 'authoritative' || !previousSource || (source === 'cache' && previousSource === 'summary')) {
+        if (source === 'authoritative' || !previousSource
+          || (fromCache && previousSource === 'summary') || (source === 'launch' && newerCache)) {
           this.profileSources.set(profile.userId, source);
         }
         changed = true;
@@ -4333,7 +4383,7 @@ export class ChatService implements OnDestroy {
     if (!userId) {
       return null;
     }
-    const has = (key: keyof ProfileSource) => Boolean(profile && Object.prototype.hasOwnProperty.call(profile, key));
+    const has = (key: keyof ProfileSource) => profile?.[key] !== undefined;
     const alias = has('alias') ? this.firstText(profile?.alias) : undefined;
     const authoritative = has('displayName') || has('phone') || has('bio') || has('profilePhotoDataUrl');
     return {
@@ -4380,7 +4430,8 @@ export class ChatService implements OnDestroy {
     for (const userId of userIds) {
       const profile = this.profileForUser(userId);
       const cachedAt = Date.parse(profile?.cachedAt || '') || 0;
-      if (Date.now() - cachedAt < 120_000 || this.profileFetchInFlight.has(userId)) {
+      const complete = profile?.alias && profile.displayName !== undefined && profile.profilePhotoDataUrl !== undefined;
+      if ((complete && Date.now() - cachedAt < 120_000) || this.profileFetchInFlight.has(userId)) {
         continue;
       }
       void this.refreshProfile(userId);
@@ -4404,7 +4455,8 @@ export class ChatService implements OnDestroy {
     }
     try {
       if (this.auth.session()?.user.id !== accountUserId || this.launchCacheEpoch !== epoch) return;
-      const person = await firstValueFrom(this.api.get<UserSummary>(`/directory/users/${encodeURIComponent(userId)}`));
+      const person = await firstValueFrom(this.api.get<UserSummary>(`/directory/users/${encodeURIComponent(userId)}`)
+        .pipe(timeout(this.chatReadTimeoutMs())));
       if (this.auth.session()?.user.id !== accountUserId || this.launchCacheEpoch !== epoch) return;
       if ((this.profileUpdateRevisions?.get(userId) ?? 0) !== profileRevision) return;
       this.profileRetryAfter.delete(userId);
@@ -4415,6 +4467,7 @@ export class ChatService implements OnDestroy {
       if ((status === 404 || status === 403) && this.auth.session()?.user.id === accountUserId
         && this.launchCacheEpoch === epoch && (this.profileUpdateRevisions?.get(userId) ?? 0) === profileRevision) {
         this.rememberProfiles([{ userId, profilePhotoDataUrl: null, phone: null }], true);
+        this.profileRetryAfter.set(userId, Date.now() + 120_000);
       } else if (this.auth.session()?.user.id === accountUserId && this.launchCacheEpoch === epoch) {
         this.profileRetryAfter.set(userId, Date.now() + 30_000);
       }
@@ -4680,6 +4733,7 @@ export class ChatService implements OnDestroy {
     this.presenceByUser.set({});
     this.directories.clear();
     this.readReceiptSentIds.clear();
+    this.accountReadEvidence?.clear();
     this.pendingReactionsByMessageId.clear();
     this.pendingReactionSends.clear();
     this.lastTypingSentAt = 0;
@@ -4715,6 +4769,7 @@ export class ChatService implements OnDestroy {
     this.directories.clear();
     this.directoryCachedAt.clear();
     this.readReceiptSentIds.clear();
+    this.accountReadEvidence?.clear();
     this.pendingReactionsByMessageId.clear();
     this.pendingReactionSends.clear();
     this.conversationPaging.set({});

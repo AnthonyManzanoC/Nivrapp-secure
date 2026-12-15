@@ -5,7 +5,7 @@
 .title-wrap h1 { font-size: 16px; font-weight: 700; letter-spacing: -.3px; }
 .title-wrap p { margin-top: 4px; font-size: 12px; }
 .title-wrap .avatar { width: 42px; height: 42px; border: 1px solid var(--nivra-selection-line); border-radius: 14px; background: var(--nivra-selection); color: var(--nivra-brand-2); box-shadow: none; }
-.messages { gap: 8px; width: min(100%, 1080px); margin-inline: auto; padding: 24px 32px 28px; }
+.messages { gap: 8px; width: min(100%, 1080px); margin-inline: auto; padding: 14px 32px 28px; }
 .message { border-radius: 17px 17px 17px 5px; border: 1px solid var(--nivra-line); padding: 11px 13px 7px; background: var(--nivra-panel-solid); box-shadow: 0 1px 2px #00000008; color: var(--nivra-text); }
 .message.mine { border-radius: 17px 17px 5px 17px; border-color: var(--nivra-selection-line); background: color-mix(in srgb, var(--nivra-brand) 14%, var(--nivra-panel-solid)); box-shadow: 0 1px 2px #00000008; }
 .message p { font-size: 14px; line-height: 1.6; }
@@ -116,7 +116,7 @@ ion-popover.chat-options-popover::part(content), ion-popover.message-actions-pop
   .chat-header ion-buttons .header-join-call { width: auto; --padding-start: 10px; --padding-end: 10px; }
   .title-wrap { gap: 8px; }
   .title-wrap h1 { font-size: 15px; }
-  .messages { padding: 18px max(12px, env(safe-area-inset-right)) 20px max(12px, env(safe-area-inset-left)); }
+  .messages { padding: 12px max(12px, env(safe-area-inset-right)) 20px max(12px, env(safe-area-inset-left)); }
   .message { max-width: 87%; }
   .message-more { opacity: 0; pointer-events: none; }
   .message:focus-within .message-more, .message.actions-open .message-more { opacity: 1; pointer-events: auto; }

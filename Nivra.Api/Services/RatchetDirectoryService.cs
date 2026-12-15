@@ -51,12 +51,12 @@ public sealed class RatchetDirectoryService(NivraDbContext db, TimeProvider cloc
         catch (Exception error) when (error is JsonException or KeyNotFoundException or InvalidOperationException or FormatException or ArgumentException) { return false; }
     }
 
-    public async Task PublishBindingsAsync(string userId, string deviceId, List<RatchetBindingUpload>? uploads, CancellationToken ct)
+    public async Task<IReadOnlyList<string>> PublishBindingsAsync(string userId, string deviceId, List<RatchetBindingUpload>? uploads, CancellationToken ct)
     {
         if (uploads is null || uploads.Count is < 1 or > 64 || uploads.Select(row => row.TargetDeviceId).Distinct().Count() != uploads.Count) throw Reject("invalid_ratchet_bindings", 400);
         try
         {
-            await CallCoordination.RunAsync(db, async () =>
+            return await CallCoordination.RunAsync(db, async () =>
             {
                 await using var tx = await CallCoordination.LockAsync(db, $"ratchet-bindings:{deviceId}", ct);
                 var source = await OwnDevice(userId, deviceId, ct);
@@ -64,6 +64,7 @@ public sealed class RatchetDirectoryService(NivraDbContext db, TimeProvider cloc
                 var sourceIdentity = Coordinates(source.KeyBundle.IdentityKey);
                 if (sourceIdentity is null) throw Reject("legacy_identity_unavailable", 409);
                 var count = await db.Set<RatchetDeviceBinding>().CountAsync(row => row.SourceDeviceId == deviceId, ct);
+                var completedRequests = new List<string>();
                 foreach (var upload in uploads)
                 {
                     if (string.IsNullOrEmpty(upload.Header) || upload.Header.Length > 4096 || string.IsNullOrEmpty(upload.Ciphertext) || upload.Ciphertext.Length > 16384 || upload.Ciphertext.Length < 24)
@@ -87,9 +88,10 @@ public sealed class RatchetDirectoryService(NivraDbContext db, TimeProvider cloc
                         db.Add(stored);
                     }
                     stored.TargetIdentity = targetIdentity; stored.Header = upload.Header; stored.Ciphertext = upload.Ciphertext; stored.UpdatedAt = clock.GetUtcNow();
-                    await db.Set<RatchetBindingRequest>().Where(row => row.SourceDeviceId == target.Id && row.TargetDeviceId == deviceId).ExecuteDeleteAsync(ct);
+                    var completed = await db.Set<RatchetBindingRequest>().Where(row => row.SourceDeviceId == target.Id && row.TargetDeviceId == deviceId).ExecuteDeleteAsync(ct);
+                    if (completed > 0) completedRequests.Add(target.Id);
                 }
-                await db.SaveChangesAsync(ct); await tx.CommitAsync(ct); return true;
+                await db.SaveChangesAsync(ct); await tx.CommitAsync(ct); return completedRequests;
             });
         }
         finally { db.ChangeTracker.Clear(); }
@@ -109,7 +111,6 @@ public sealed class RatchetDirectoryService(NivraDbContext db, TimeProvider cloc
                 foreach (var id in ids.Where(id => id != deviceId))
                 {
                     var target = await RelatedDevice(source, id, ct);
-                    if (!await db.Set<RatchetPilotDevice>().AnyAsync(row => row.DeviceId == target.Id && row.AddressMode > 0, ct)) continue;
                     var request = await db.Set<RatchetBindingRequest>().SingleOrDefaultAsync(row => row.SourceDeviceId == deviceId && row.TargetDeviceId == id, ct);
                     if (request is null)
                     {

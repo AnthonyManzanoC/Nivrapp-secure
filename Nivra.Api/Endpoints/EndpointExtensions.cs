@@ -2147,6 +2147,51 @@ public static partial class EndpointExtensions
             return Results.Ok(new MessageSyncResponse(pending, syncedAt, composite ? cursorId : null, composite ? hasMore : null));
         });
 
+        messages.MapPost("/sync/read", async Task<IResult> (AccountMessageReadRequest request, HttpContext http, NivraDbContext db, TimeProvider timeProvider, IHubContext<NivraHub> hub, CancellationToken cancellationToken) =>
+        {
+            var current = http.GetCurrentUser();
+            if (current is null) return Results.Unauthorized();
+            if (string.IsNullOrWhiteSpace(request.ConversationId)) return Results.BadRequest();
+
+            var now = timeProvider.GetUtcNow();
+            var ids = await AccountMessageReads.RecordAsync(db, request.ConversationId, AccountReadMessageIds(request.MessageIds), current.UserId, now, cancellationToken);
+            if (ids.Count > 0)
+            {
+                await hub.Clients.Group(GroupsFor.User(current.UserId)).SendAsync("sync_read_receipts", new
+                {
+                    conversationId = request.ConversationId,
+                    messageIds = ids,
+                    userId = current.UserId,
+                    sourceDeviceId = current.DeviceId,
+                    at = now
+                }, cancellationToken);
+            }
+            return Results.Ok(new MessageSyncAckResponse(ids.Count, now));
+        });
+
+        messages.MapPost("/sync/read-state", async Task<IResult> (MessageSyncAckRequest request, HttpContext http, NivraDbContext db, TimeProvider timeProvider, CancellationToken cancellationToken) =>
+        {
+            var current = http.GetCurrentUser();
+            if (current is null) return Results.Unauthorized();
+
+            http.Response.Headers.CacheControl = "no-store";
+            var ids = AccountReadMessageIds(request.MessageIds);
+            if (ids.Count == 0) return Results.Ok(Array.Empty<AccountMessageReadState>());
+            var read = await AccountMessageReads.EligibleMessages(db, ids, current.UserId, timeProvider.GetUtcNow()).AsNoTracking()
+                .Select(message => new
+                {
+                    MessageId = message.Id,
+                    message.ConversationId,
+                    ReadAt = message.Receipts
+                        .Where(receipt => receipt.UserId == current.UserId)
+                        .Min(receipt => receipt.AccountReadAt ?? receipt.ReadAt)
+                })
+                .Where(state => state.ReadAt != null)
+                .Select(state => new AccountMessageReadState(state.MessageId, state.ConversationId, state.ReadAt!.Value))
+                .ToListAsync(cancellationToken);
+            return Results.Ok(read);
+        });
+
         messages.MapPost("/sync/ack", async Task<IResult> (MessageSyncAckRequest request, HttpContext http, NivraDbContext db, TimeProvider timeProvider, IHubContext<NivraHub> hub, CancellationToken cancellationToken) =>
         {
             var current = http.GetCurrentUser();
@@ -2305,6 +2350,7 @@ public static partial class EndpointExtensions
 
             return Results.Ok(ToMessageResponse(message) with
             {
+                Receipts = AccountMessageReads.ForViewer(message.Receipts, current.UserId),
                 Recipients = [], EncryptedPolicy = null, SharedPayloadIv = null, SharedPayloadCiphertext = null
             });
         });
@@ -5026,6 +5072,12 @@ public static partial class EndpointExtensions
             privacy.AllowScreenshots);
     }
 
+    private static List<string> AccountReadMessageIds(List<string>? ids) => (ids ?? [])
+        .Where(id => !string.IsNullOrWhiteSpace(id) && id.Length <= 64)
+        .Distinct(StringComparer.Ordinal)
+        .Take(500)
+        .ToList();
+
     private static MessageResponse ToMessageResponse(MessageEnvelope message)
     {
         return new MessageResponse(
@@ -5061,7 +5113,7 @@ public static partial class EndpointExtensions
             message.ServerReceivedAt,
             message.ExpiresAt,
             message.DeleteAfterRead,
-            message.Receipts,
+            AccountMessageReads.ForViewer(message.Receipts, userId),
             message.SharedPayloadIv,
             message.SharedPayloadCiphertext);
     }
@@ -5085,7 +5137,7 @@ public static partial class EndpointExtensions
             message.ServerReceivedAt,
             message.ExpiresAt,
             message.DeleteAfterRead,
-            message.Receipts,
+            AccountMessageReads.ForViewer(message.Receipts, userId),
             message.SharedPayloadIv,
             message.SharedPayloadCiphertext);
     }

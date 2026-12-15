@@ -257,6 +257,29 @@ describe('history device fingerprint comparison controls', () => {
     expect(root().querySelector('.history-compact')).toBeNull();
   });
 
+  it('keeps deferred history in one compact action and starts linking only when needed', async () => {
+    fixture.componentInstance.compact = true;
+    fixture.componentInstance.showApprovals = false;
+    fixture.componentInstance.deferredTimeline = true;
+    const linkRequested = jasmine.createSpy('linkRequested');
+    fixture.componentInstance.linkRequested.subscribe(linkRequested);
+    await settle();
+    const action = root().querySelector<HTMLButtonElement>('.history-compact')!;
+    expect(action.textContent).toContain('Sincronizar historial anterior');
+    expect(action.getAttribute('aria-haspopup')).toBeNull();
+    expect(root().querySelector('.history-notice')).toBeNull();
+    action.click();
+    expect(linkRequested).toHaveBeenCalledTimes(1);
+    expect(fixture.componentInstance.detailsOpen).toBeFalse();
+
+    history.state.set('waiting');
+    await settle();
+    expect(action.getAttribute('aria-haspopup')).toBe('dialog');
+    action.click();
+    expect(linkRequested).toHaveBeenCalledTimes(1);
+    expect(fixture.componentInstance.detailsOpen).toBeTrue();
+  });
+
   it('offers explicit relinking instead of repeatedly requesting history for an unsafe identity', async () => {
     fixture.componentInstance.showApprovals = false;
     fixture.componentInstance.identityError = true;

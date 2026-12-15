@@ -506,6 +506,7 @@ public sealed class NivraDbContext(DbContextOptions<NivraDbContext> options) : D
                 owned.Property(receipt => receipt.DeviceId).HasColumnName("device_id").HasMaxLength(64).IsRequired();
                 owned.Property(receipt => receipt.DeliveredAt).HasColumnName("delivered_at");
                 owned.Property(receipt => receipt.ReadAt).HasColumnName("read_at");
+                owned.Property(receipt => receipt.AccountReadAt).HasColumnName("account_read_at");
                 owned.Property(receipt => receipt.DeletedAt).HasColumnName("deleted_at");
                 owned.HasKey("message_id", nameof(DeliveryReceipt.UserId), nameof(DeliveryReceipt.DeviceId));
                 owned.HasIndex(nameof(DeliveryReceipt.UserId), nameof(DeliveryReceipt.DeviceId), nameof(DeliveryReceipt.DeletedAt));

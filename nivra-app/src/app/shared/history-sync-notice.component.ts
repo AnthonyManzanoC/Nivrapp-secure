@@ -36,18 +36,9 @@ import { FormsModule } from '@angular/forms';
       }
     </aside>
   </ng-template>
-  @if (showWaiting && deferredTimeline && !identityError && !needsRelink) {
-    <aside class="history-new-device" role="status">
-      <ion-icon name="lock-closed-outline" aria-hidden="true" />
-      <div><strong>Tu chat ya está listo</strong><p>Ya recuperaste el acceso a tu cuenta. Para ver mensajes anteriores, sincroniza desde otro equipo autorizado que todavía conserve tus conversaciones y sus llaves.</p></div>
-      <button type="button" (click)="showHistoryDetails()">{{history.state() === 'syncing' ? 'Ver sincronización' : 'Sincronizar historial'}}</button>
-    </aside>
-    <ion-modal class="history-sync-modal" [isOpen]="detailsOpen" (didDismiss)="detailsOpen = false">
-      <ng-template><section class="history-sync-details"><header><h2>Sincronizar historial</h2><button type="button" (click)="detailsOpen = false" aria-label="Cerrar"><ion-icon name="close-outline" aria-hidden="true" /></button></header><ng-container [ngTemplateOutlet]="waitingNotice" /></section></ng-template>
-    </ion-modal>
-  } @else if (showWaiting && (history.state() !== 'idle' || identityError)) {
+  @if (showWaiting && (deferredTimeline || history.state() !== 'idle' || identityError || needsRelink)) {
     @if (compact) {
-      <button type="button" class="history-compact" (click)="detailsOpen = true" aria-haspopup="dialog" [attr.aria-label]="titleKey() | translate:titleFallback()">
+      <button type="button" class="history-compact" (click)="showHistoryDetails()" [attr.aria-haspopup]="canLinkDeferredHistory() ? null : 'dialog'" [attr.aria-label]="titleKey() | translate:titleFallback()">
         @if (retryBusy() && (!deferredTimeline || history.state() === 'syncing')) { <ion-spinner name="crescent" aria-hidden="true" /> } @else { <ion-icon name="lock-closed-outline" aria-hidden="true" /> }
         <span>{{ titleKey() | translate:titleFallback() }}</span><ion-icon name="chevron-forward-outline" aria-hidden="true" />
       </button>
@@ -84,8 +75,11 @@ export class HistorySyncNoticeComponent {
   @Output() readonly relinkRequested = new EventEmitter<void>();
   @Output() readonly linkRequested = new EventEmitter<void>();
   detailsOpen = false;
+  canLinkDeferredHistory(): boolean {
+    return this.deferredTimeline && !this.identityError && !this.needsRelink && this.history.state() === 'idle';
+  }
   showHistoryDetails(): void {
-    if (this.history.state() === 'idle') this.linkRequested.emit();
+    if (this.canLinkDeferredHistory()) this.linkRequested.emit();
     else this.detailsOpen = true;
   }
   constructor() {
@@ -104,7 +98,7 @@ export class HistorySyncNoticeComponent {
     if (this.missingSource()) return 'HISTORY_DEVICE.ORIGINAL_KEY_TITLE';
     if (this.history.state() !== 'syncing' && this.history.recoveryStatus?.() === 'partial') return 'HISTORY_DEVICE.PARTIAL_TITLE';
     if (this.history.state() !== 'syncing' && this.history.recoveryStatus?.() === 'retryable') return 'HISTORY_DEVICE.REFRESH_FAILED_TITLE';
-    if (this.deferredTimeline && this.history.state() === 'waiting') return 'HISTORY_DEVICE.SYNC_OPTIONAL';
+    if (this.deferredTimeline && (this.history.state() === 'idle' || this.history.state() === 'waiting')) return 'HISTORY_DEVICE.SYNC_OPTIONAL';
     return this.history.state() === 'syncing' ? 'HISTORY_DEVICE.SYNCING'
       : this.history.state() === 'unavailable' ? 'HISTORY_DEVICE.UNAVAILABLE_TITLE' : 'HISTORY_DEVICE.PENDING';
   }
@@ -115,7 +109,7 @@ export class HistorySyncNoticeComponent {
     if (this.missingSource()) return 'Parte del historial necesita su llave original';
     if (this.history.state() !== 'syncing' && this.history.recoveryStatus?.() === 'partial') return 'Parte del historial sigue protegida';
     if (this.history.state() !== 'syncing' && this.history.recoveryStatus?.() === 'retryable') return 'Falta comprobar algunos mensajes';
-    if (this.deferredTimeline && this.history.state() === 'waiting') return 'Sincronizar historial anterior';
+    if (this.deferredTimeline && (this.history.state() === 'idle' || this.history.state() === 'waiting')) return 'Sincronizar historial anterior';
     return this.history.state() === 'syncing' ? 'Sincronizando tu historial'
       : this.history.state() === 'unavailable' ? 'El historial sigue pendiente' : 'Historial cifrado pendiente';
   }

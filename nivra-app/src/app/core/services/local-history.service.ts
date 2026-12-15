@@ -663,7 +663,6 @@ export class LocalHistoryService {
         accountKey,
         id: profile.id || profile.userId,
         aliasLower: (profile.alias || '').trim().toLowerCase(),
-        cachedAt: new Date().toISOString(),
       } satisfies StoredProfile));
     if (!records.length) {
       return;

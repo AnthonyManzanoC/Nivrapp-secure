@@ -143,6 +143,16 @@ describe('chat history recovery and loading continuity', () => {
     expect(service.persistLocalMessage).not.toHaveBeenCalled();
   });
 
+  it('retains the readable body when a delayed failed decrypt advances receipt evidence', () => {
+    const service = harness(); const readable = message();
+    const receipts = [{ userId: 'alice', deviceId: 'phone', readAt: '2026-10-01T12:30:00Z' }];
+    service.messagesByConversation.set({ chat: [readable] });
+    service.upsertMessage({ ...readable, decryptError: true, payload: { type: 'system', text: 'Pending' }, receipts });
+    expect(service.messagesByConversation().chat[0].payload).toBe(readable.payload);
+    expect(service.messagesByConversation().chat[0].receipts[0].readAt).toBe(receipts[0].readAt);
+    expect(service.persistLocalMessage).toHaveBeenCalledTimes(1);
+  });
+
   it('does not let an old cache read undo a current message edit', () => {
     const service = harness(); const current = message();
     service.messagesByConversation.set({ chat: [current] });
@@ -415,14 +425,14 @@ describe('chat history recovery and loading continuity', () => {
     const service = harness(); const deleted = message('deleted'); const readable = message('current');
     const cache = deferred<any[]>();
     service.localAccountKeys = async () => ['alice']; service.localAccountKey = () => 'alice';
-    service.history = { conversationMessagesPage: () => cache.promise, putMessages: jasmine.createSpy('putMessages').and.resolveTo() };
+    service.history = { conversationMessagesPage: () => cache.promise, mergeArchiveMessages: jasmine.createSpy('mergeArchiveMessages').and.resolveTo() };
     service.purgeExpiredLocalMessages = async () => undefined;
     const loading = service.loadCachedMessages('chat');
     for (let index = 0; index < 3; index++) await Promise.resolve();
     service.forgetHistoryMessage(deleted.id);
     cache.resolve([deleted, readable]);
     expect(await loading).toEqual([readable]);
-    expect(service.history.putMessages).toHaveBeenCalledWith('alice', [readable]);
+    expect(service.history.mergeArchiveMessages).toHaveBeenCalledWith('alice', [readable], jasmine.any(Function));
     expect(service.messagesByConversation().chat).toEqual([readable]);
   });
 
@@ -449,14 +459,14 @@ describe('chat history recovery and loading continuity', () => {
   it('does not persist a conversation cache page that completes after that conversation was cleared', async () => {
     const service = harness(); const cache = deferred<any[]>();
     service.localAccountKeys = async () => ['alice']; service.localAccountKey = () => 'alice';
-    service.history = { conversationMessagesPage: () => cache.promise, putMessages: jasmine.createSpy('putMessages').and.resolveTo(),
+    service.history = { conversationMessagesPage: () => cache.promise, mergeArchiveMessages: jasmine.createSpy('mergeArchiveMessages').and.resolveTo(),
       removeConversationMessages: async () => undefined };
     const loading = service.loadCachedMessages('chat');
     for (let index = 0; index < 3; index++) await Promise.resolve();
     service.applyChatCleared({ conversationId: 'chat' });
     cache.resolve([message('previously-unknown')]);
     expect(await loading).toEqual([]);
-    expect(service.history.putMessages).not.toHaveBeenCalled();
+    expect(service.history.mergeArchiveMessages).not.toHaveBeenCalled();
     expect(service.messagesByConversation().chat).toEqual([]);
   });
 

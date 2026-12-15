@@ -2355,6 +2355,10 @@ namespace Nivra.Api.Infrastructure.Migrations
                                 .HasColumnType("timestamp with time zone")
                                 .HasColumnName("delivered_at");
 
+                            b1.Property<DateTimeOffset?>("AccountReadAt")
+                                .HasColumnType("timestamp with time zone")
+                                .HasColumnName("account_read_at");
+
                             b1.Property<DateTimeOffset?>("ReadAt")
                                 .HasColumnType("timestamp with time zone")
                                 .HasColumnName("read_at");

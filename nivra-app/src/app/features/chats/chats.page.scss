@@ -308,10 +308,6 @@ time {
 .chat-more-button { width: 34px; min-height: 40px; margin: 0; --padding-start: 5px; --padding-end: 5px; --border-radius: 50%; --background-hover: color-mix(in srgb, var(--nivra-brand) 9%, transparent); --color: var(--nivra-text); }
 .chat-more-button ion-icon { font-size: 23px; }
 .search-panel { flex: none; padding: 0 16px 9px; }
-.search-line { display: flex; align-items: center; gap: 5px; }
-.search-line .search-box { flex: 1; min-width: 0; }
-.search-cancel { width: 44px; height: 44px; flex: none; border: 0; border-radius: 12px; display: grid; place-items: center; color: var(--nivra-muted); background: transparent; cursor: pointer; }
-.search-cancel ion-icon { font-size: 20px; }
 .search-scopes { display: flex; gap: 7px; padding-top: 9px; overflow-x: auto; scrollbar-width: none; }
 .search-scopes button { display: flex; flex: none; align-items: center; gap: 5px; border: 1px solid var(--nivra-line); border-radius: 999px; min-height: 44px; padding: 6px 12px; font: inherit; font-size: 12px; font-weight: 650; color: var(--nivra-muted); background: transparent; cursor: pointer; }
 .search-scopes button.selected { color: var(--nivra-brand-2); border-color: var(--nivra-selection-line); background: var(--nivra-selection); }
@@ -347,7 +343,7 @@ ion-popover.chats-actions-popover { --width: 250px; --background: var(--nivra-pa
 .chats-actions-menu ion-icon { flex: none; font-size: 19px; color: var(--nivra-brand-2); }
 .conversation-menu-title { overflow: hidden; margin: 0 6px 5px; padding: 11px 7px 12px; border-bottom: 1px solid var(--nivra-line); color: var(--nivra-muted); font-size: 12px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
 .menu-divider { display: block; height: 1px; margin: 5px 10px; background: var(--nivra-line); }
-.search-cancel:focus-visible, .search-box button:focus-visible, .search-scopes button:focus-visible, .search-retry button:focus-visible, .folder-empty button:focus-visible, .chats-actions-menu button:focus-visible { outline: 2px solid var(--nivra-brand); outline-offset: 2px; }
+.search-box button:focus-visible, .search-scopes button:focus-visible, .search-retry button:focus-visible, .folder-empty button:focus-visible, .chats-actions-menu button:focus-visible { outline: 2px solid var(--nivra-brand); outline-offset: 2px; }
 .chat-list-shell > app-history-sync-notice, .local-history-warning, .story-publish-notice { flex: none; }
 
 .search-box {
@@ -355,15 +351,11 @@ ion-popover.chats-actions-popover { --width: 250px; --background: var(--nivra-pa
   margin: 0;
   border: 1px solid transparent;
   border-radius: 12px;
-  display: grid;
-  grid-template-columns: 40px minmax(0, 1fr) 0;
+  display: flex;
+  padding-inline: 2px;
   align-items: center;
   background: color-mix(in srgb, var(--nivra-muted) 6%, transparent);
   transition: border-color .16s, background .16s, box-shadow .16s;
-}
-
-.search-box.has-value {
-  grid-template-columns: 40px minmax(0, 1fr) 44px;
 }
 
 .search-box:focus-within {
@@ -372,12 +364,17 @@ ion-popover.chats-actions-popover { --width: 250px; --background: var(--nivra-pa
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--nivra-brand) 12%, transparent);
 }
 
-.search-box ion-icon {
-  justify-self: center;
+.search-box .search-symbol {
+  flex: 0 0 40px;
+  width: 18px;
+  height: 18px;
   color: var(--nivra-muted);
 }
 
 .search-box ion-input {
+  flex: 1 1 0;
+  width: 0;
+  min-width: 0;
   --background: transparent;
   --color: var(--nivra-text);
   --placeholder-color: var(--nivra-muted);
@@ -386,6 +383,9 @@ ion-popover.chats-actions-popover { --width: 250px; --background: var(--nivra-pa
 }
 
 .search-box button {
+  flex: 0 0 44px;
+  padding: 0;
+  cursor: pointer;
   width: 44px;
   height: 44px;
   border: 0;

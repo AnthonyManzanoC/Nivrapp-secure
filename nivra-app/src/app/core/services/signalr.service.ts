@@ -1,6 +1,7 @@
+import { HttpErrorResponse } from '@angular/common/http';
 import { Injectable, OnDestroy, computed, inject, signal } from '@angular/core';
 import { HubConnection, HubConnectionBuilder, HubConnectionState, LogLevel } from '@microsoft/signalr';
-import { Subject } from 'rxjs';
+import { Subject, firstValueFrom, timeout } from 'rxjs';
 import { ApiEndpointPool } from './api-endpoint-pool.service';
 import { PresenceResponse, RealtimeEvent, RecipientCipherRequest } from '../models/nivra.models';
 import { AuthService } from './auth.service';
@@ -151,12 +152,28 @@ export class SignalrService implements OnDestroy {
 
   async syncReadReceipts(conversationId: string, messageIds: string[], options: { openedMessageIds?: string[] } = {}): Promise<void> {
     const ids = [...new Set((messageIds ?? []).filter(Boolean))].slice(0, 500);
-    if (!conversationId || !ids.length) {
-      return;
+    if (!conversationId || !ids.length) return;
+    const idSet = new Set(ids);
+    const openedIds = [...new Set((options.openedMessageIds ?? []).filter(id => idSet.has(id)))];
+    const session = this.auth.session();
+    const generation = this.auth.sessionGeneration?.();
+    const current = () => !!session && this.auth.session()?.user.id === session.user.id
+      && this.auth.session()?.device.id === session.device.id && this.auth.sessionGeneration?.() === generation;
+    if (!current()) return;
+    if (!openedIds.length) {
+      try {
+        await firstValueFrom(this.api.post('/messages/sync/read', { conversationId, messageIds: ids }).pipe(timeout(this.network.readTimeoutMs())));
+        return;
+      } catch (error) {
+        if (!(error instanceof HttpErrorResponse && error.status === 404)) throw error;
+      }
     }
-    const openedIds = [...new Set((options.openedMessageIds ?? []).filter((id) => ids.includes(id)))].slice(0, 500);
+    if (!current()) return;
     await this.ensureConnected();
-    await this.connection?.invoke('SyncReadReceipts', conversationId, ids, openedIds).catch(() => undefined);
+    if (!current()) return;
+    const connection = this.connection;
+    if (connection?.state !== HubConnectionState.Connected) throw Error("Read synchronization is offline");
+    await connection.invoke('SyncReadReceipts', conversationId, ids, openedIds);
   }
 
   async callAnsweredElsewhere(callId: string): Promise<void> {
@@ -348,6 +365,7 @@ export class SignalrService implements OnDestroy {
       'history.requested',
       'history.available',
       'ratchet.binding.requested',
+      'ratchet.binding.ready',
     ].forEach((eventName) => connection.on(eventName, forward(eventName)));
 
     connection.onreconnecting(error => {
@@ -429,6 +447,7 @@ export class SignalrService implements OnDestroy {
       'history.requested',
       'history.available',
       'ratchet.binding.requested',
+      'ratchet.binding.ready',
     ].forEach((eventName) => connection.off(eventName));
   }
 

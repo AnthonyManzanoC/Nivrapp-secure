@@ -244,10 +244,8 @@ html.nivra-efficiency-mode ion-popover::part(backdrop) {
   backdrop-filter: none !important;
 }
 
-html.nivra-efficiency-mode .real-chat-bg,
 html.nivra-efficiency-mode .surface,
-html.nivra-efficiency-mode .page,
-html.nivra-thermal-hot .real-chat-bg {
+html.nivra-efficiency-mode .page {
   background-attachment: scroll !important;
 }
 
@@ -1312,34 +1310,6 @@ app-chat-detail .message {
 
 app-chat-detail .message.mine {
   border-radius: var(--nivra-message-radius, 16px) var(--nivra-message-radius, 16px) 0 var(--nivra-message-radius, 16px) !important;
-}
-
-app-chat-detail .messages-content,
-app-chat-detail .messages-content::part(background),
-app-chat-detail .messages-content::part(scroll) {
-  --background: transparent !important;
-  background: transparent !important;
-}
-
-body[data-nivra-wallpaper] app-chat-detail .messages-content,
-body[data-nivra-wallpaper] app-chat-detail .messages-content::part(background),
-body[data-nivra-wallpaper] app-chat-detail .messages-content::part(scroll),
-body.nivra-light-theme[data-nivra-wallpaper] app-chat-detail .messages-content,
-body.nivra-light-theme[data-nivra-wallpaper] app-chat-detail .messages-content::part(background),
-body.nivra-light-theme[data-nivra-wallpaper] app-chat-detail .messages-content::part(scroll) {
-  --background: transparent !important;
-  background: transparent !important;
-}
-
-app-chat-detail .real-chat-bg {
-  position: fixed;
-  inset: 0;
-  z-index: 0;
-  pointer-events: none;
-  opacity: 1 !important;
-  background: var(--nivra-chat-background, var(--nivra-bg)) !important;
-  background-size: var(--nivra-chat-background-size, cover) !important;
-  background-repeat: var(--nivra-chat-background-repeat, no-repeat) !important;
 }
 
 app-chat-detail .composer-footer {

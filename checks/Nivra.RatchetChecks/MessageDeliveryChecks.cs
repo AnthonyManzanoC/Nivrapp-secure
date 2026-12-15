@@ -7,6 +7,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Nivra.Api.Contracts;
 using Nivra.Api.Domain;
+using Nivra.Api.Endpoints;
 using Nivra.Api.Infrastructure;
 using Nivra.Api.Services;
 
@@ -136,6 +137,37 @@ public static class MessageDeliveryChecks
                 "bounded concurrent load persists 240 unique messages without loss or duplicate rows");
             Check(await db.MessagePushOutbox.CountAsync(row=>persistedIds.Contains(row.MessageId)&&row.RecipientUserId==peerUser)==loadMessages,
                 "each committed load message has one atomically persisted receiving-user notification job");
+        }
+        var privateReadId = persistedIds[24];
+        using (var response = await Post(null, "/messages/sync/read", new AccountMessageReadRequest(chatId, [privateReadId])))
+            Check(response.StatusCode == HttpStatusCode.Unauthorized, "private read synchronization requires authentication");
+        using (var response = await Post("stranger", "/messages/sync/read", new AccountMessageReadRequest(chatId, [privateReadId])))
+            Check((await response.Content.ReadFromJsonAsync<MessageSyncAckResponse>(json))?.Acknowledged == 0, "another account cannot mark the recipient message read");
+        using (var response = await Post("bob-hybrid", "/messages/sync/read", new AccountMessageReadRequest(otherChatId, [privateReadId])))
+            Check((await response.Content.ReadFromJsonAsync<MessageSyncAckResponse>(json))?.Acknowledged == 0, "a receipt cannot be moved into another conversation");
+        using (var response = await Post("bob-hybrid", "/messages/sync/read", new AccountMessageReadRequest(chatId, [privateReadId, privateReadId])))
+            Check((await response.Content.ReadFromJsonAsync<MessageSyncAckResponse>(json))?.Acknowledged == 1, "private read acknowledgements are durable and deduplicate message IDs");
+        using (var response = await Post("bob-client-two", "/messages/sync/read-state", new MessageSyncAckRequest([privateReadId, persistedIds[1]])))
+            Check((await response.Content.ReadFromJsonAsync<List<AccountMessageReadState>>(json))?.Single().MessageId == privateReadId,
+                "a disconnected device can recover only the messages read on the same account");
+        using (var response = await Post("alice-hybrid", "/messages/sync/read-state", new MessageSyncAckRequest([privateReadId])))
+            Check((await response.Content.ReadFromJsonAsync<List<AccountMessageReadState>>(json))?.Count == 0, "the sender cannot query a recipient private read");
+        using (var response = await Post("bob-client-two", "/messages/history-recovery", new MessageHistoryRecoveryRequest([privateReadId])))
+            Check((await response.Content.ReadFromJsonAsync<MessageHistoryRecoveryResponse>(json))?.Messages.Single().Receipts
+                .Any(receipt => receipt.UserId == peerUser && receipt.ReadAt is not null) == true, "private reads survive history hydration on the recipient other device");
+        using (var response = await Post("alice-hybrid", "/messages/history-recovery", new MessageHistoryRecoveryRequest([privateReadId])))
+            Check((await response.Content.ReadFromJsonAsync<MessageHistoryRecoveryResponse>(json))?.Messages.Single().Receipts
+                .All(receipt => receipt.UserId != peerUser || receipt.ReadAt is null) == true, "private reads remain private in the sender history response");
+        await Mutate(async db =>
+        {
+            var message = await db.Messages.SingleAsync(row => row.Id == privateReadId);
+            message.Receipts.Single(receipt => receipt.UserId == peerUser && receipt.DeviceId == peerDevice).DeletedAt = DateTimeOffset.UtcNow;
+        });
+        using (var response = await Post("bob-client-two", "/messages/history-recovery", new MessageHistoryRecoveryRequest([privateReadId])))
+        {
+            var state = await response.Content.ReadFromJsonAsync<MessageHistoryRecoveryResponse>(json);
+            Check(state?.Messages.Count == 0 && state.DeletedMessages.Single().MessageId == privateReadId,
+                "history recovery confirms account deletion without returning its encrypted envelope");
         }
         using(var outsider=await Post("stranger",sendPath,Frame(loadPrefix+"outsider")))
             Check(outsider.StatusCode==HttpStatusCode.NotFound,"a different account cannot inject a message into the loaded conversation");

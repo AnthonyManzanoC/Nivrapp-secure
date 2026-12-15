@@ -58,6 +58,7 @@ typeof(EndpointExtensions).GetMethod("MapDeviceAndKeyEndpoints",System.Reflectio
 app.MapAccountHistorySyncEndpoints();
 app.MapDeviceAuthorityEndpoints();
 typeof(EndpointExtensions).GetMethod("MapConversationAndMessageEndpoints",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static)!.Invoke(null,[app]);
+typeof(EndpointExtensions).GetMethod("MapMessageHistoryRecoveryEndpoints",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static)!.Invoke(null,[app]);
 typeof(EndpointExtensions).GetMethod("MapVaultRoomEndpoints",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static)!.Invoke(null,[app]);
 app.MapPost("/fixture/message-policy", async (SendMessageRequest request, HttpContext http, NivraDbContext db, CancellationToken ct) => {
     if (http.GetCurrentUser() is not { } user) return Results.Unauthorized();
@@ -275,7 +276,19 @@ const string hybridPublish = "/ratchet/olm/prekeys";
 var hybridBatch = Enumerable.Range(1, 8).Select(index => Hybrid((uint)index)).ToList();
 await Status(null, hybridPublish, new RatchetOlmPublishRequest(hybridBatch), HttpStatusCode.Unauthorized, "anonymous hybrid publication denied");
 await Status("alice-hybrid", hybridPublish, new RatchetOlmPublishRequest([Hybrid(1)]), HttpStatusCode.OK, "hybrid initiator registers independent identity");
+await Status("alice-hybrid", "/ratchet/olm/bindings/request", new RatchetDeviceIdsRequest(["dev-lab-bob-hybrid"]),
+    HttpStatusCode.NoContent, "first contact requests authenticated recipient preparation before prekey publication");
+await Status("stranger", "/ratchet/olm/bindings/request", new RatchetDeviceIdsRequest(["dev-lab-bob-hybrid"]),
+    HttpStatusCode.Forbidden, "stranger cannot trigger recipient preparation");
 await Status("bob-hybrid", hybridPublish, new RatchetOlmPublishRequest(hybridBatch), HttpStatusCode.OK, "signed classical and ML-KEM prekeys stored");
+using (var pendingRequest = new HttpRequestMessage(HttpMethod.Get, "/ratchet/olm/bindings/pending"))
+{
+    pendingRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", tokens["bob-hybrid"]);
+    using var pending = await client.SendAsync(pendingRequest);
+    Check(pending.StatusCode == HttpStatusCode.OK && (await pending.Content.ReadFromJsonAsync<JsonElement>())
+            .EnumerateArray().Any(item => item.GetProperty("deviceId").GetString() == "dev-lab-alice-hybrid"),
+        "registered recipient sees a previously queued binding request");
+}
 await Status("bob-hybrid", hybridPublish, new RatchetOlmPublishRequest([Hybrid(9) with { MlKemPublic = Public(32) }]), HttpStatusCode.BadRequest, "truncated ML-KEM key rejected");
 await Status("bob-hybrid", hybridPublish, new { bundles = hybridBatch, privateSeed = "reject" }, HttpStatusCode.BadRequest, "hybrid private fields rejected");
 var hybridRequest = Guid.NewGuid();

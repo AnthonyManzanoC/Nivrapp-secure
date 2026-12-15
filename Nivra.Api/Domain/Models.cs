@@ -311,6 +311,8 @@ public sealed class DeliveryReceipt
     public required string DeviceId { get; init; }
     public DateTimeOffset? DeliveredAt { get; set; }
     public DateTimeOffset? ReadAt { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public DateTimeOffset? AccountReadAt { get; set; }
     public DateTimeOffset? DeletedAt { get; set; }
 }
 

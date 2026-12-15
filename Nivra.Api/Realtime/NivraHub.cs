@@ -240,7 +240,7 @@ public sealed class NivraHub(
         }
 
         var ids = (messageIds ?? [])
-            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .Where(id => !string.IsNullOrWhiteSpace(id) && id.Length <= 64)
             .Distinct(StringComparer.Ordinal)
             .Take(500)
             .ToList();
@@ -255,6 +255,8 @@ public sealed class NivraHub(
             .Take(500)
             .ToList();
         var now = timeProvider.GetUtcNow();
+        ids = await AccountMessageReads.RecordAsync(db, conversationId, ids.Except(openedIds, StringComparer.Ordinal).ToList(),
+            currentUser.UserId, now, Context.ConnectionAborted);
 
         if (openedIds.Count > 0)
         {
@@ -286,10 +288,10 @@ public sealed class NivraHub(
                 persistedOpenedIds.Add(message.Id);
             }
 
-            if (persistedOpenedIds.Count > 0)
+            openedIds = persistedOpenedIds;
+            if (openedIds.Count > 0)
             {
                 await db.SaveChangesAsync(Context.ConnectionAborted);
-                openedIds = persistedOpenedIds;
                 ids = ids
                     .Concat(openedIds)
                     .Distinct(StringComparer.Ordinal)
@@ -311,6 +313,7 @@ public sealed class NivraHub(
             }
         }
 
+        if (ids.Count == 0) return;
         await Clients.Group(GroupsFor.User(currentUser.UserId)).SendAsync("sync_read_receipts", new
         {
             conversationId,

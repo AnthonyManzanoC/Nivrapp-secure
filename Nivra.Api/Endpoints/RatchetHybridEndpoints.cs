@@ -41,10 +41,24 @@ public static class RatchetHybridEndpoints
             var user = http.GetCurrentUser()!; var request = await RatchetPreKeyEndpoints.ReadBody<RatchetDeviceIdsRequest>(http.Request, 16384, ct);
             return Results.Ok(await store.DirectoryAsync(user.UserId, user.DeviceId, request.DeviceIds, ct, addressMode: 2));
         });
-        group.MapPost("/bindings", async (HttpContext http, RatchetDirectoryService store, CancellationToken ct) =>
+        group.MapPost("/bindings", async (HttpContext http, RatchetDirectoryService store, IHubContext<NivraHub> hub, ILogger<RatchetDirectoryService> logger, CancellationToken ct) =>
         {
-            var user = http.GetCurrentUser()!; var request = await RatchetPreKeyEndpoints.ReadBody<RatchetBindingUploadRequest>(http.Request, 1048576, ct);
-            await store.PublishBindingsAsync(user.UserId, user.DeviceId, request.Bindings, ct); return Results.NoContent();
+            var user = http.GetCurrentUser()!;
+            var request = await RatchetPreKeyEndpoints.ReadBody<RatchetBindingUploadRequest>(http.Request, 1048576, ct);
+            var completed = await store.PublishBindingsAsync(user.UserId, user.DeviceId, request.Bindings, ct);
+            if (completed.Count > 0)
+            {
+                try
+                {
+                    await hub.Clients.Groups(completed.Select(GroupsFor.Device).ToArray())
+                        .SendAsync("ratchet.binding.ready", new { userId = user.UserId }, ct);
+                }
+                catch (Exception error) when (error is not OperationCanceledException)
+                {
+                    logger.LogWarning(error, "Realtime ratchet binding notification failed after publication.");
+                }
+            }
+            return Results.NoContent();
         });
         group.MapPost("/bindings/request", async (HttpContext http, RatchetDirectoryService store, IHubContext<NivraHub> hub, CancellationToken ct) =>
         {

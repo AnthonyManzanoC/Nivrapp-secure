@@ -47,6 +47,32 @@ describe('conversation position during layout changes', () => {
     return { page, scrollElement, scrollToBottom, loadOlderMessages, switchChat: () => { conversationId = 'other'; } };
   }
 
+  it('confirms only rows actually visible in an active chat', fakeAsync(() => {
+    const { page, scrollElement } = fixture();
+    const focus = spyOn(document, 'hasFocus').and.returnValue(false);
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    const timeline = document.createElement('div');
+    for (const [id, top] of [['older', -40], ['current', 100]] as const) {
+      const row = document.createElement('article');
+      row.dataset['messageId'] = id;
+      spyOn(row, 'getBoundingClientRect').and.returnValue(new DOMRect(0, top, 200, 50));
+      timeline.append(row);
+    }
+    Object.assign(scrollElement, { getBoundingClientRect: () => new DOMRect(0, 80, 300, 400) });
+    const markRead = jasmine.createSpy('markConversationRead').and.resolveTo();
+    Object.assign(page, { threadReadFrame: null, threadTimelineElement: timeline,
+      privateChats: { isLocked: () => false, appLock: { isContentLocked: () => false } },
+      messages: () => [{ id: 'older' }, { id: 'current' }],
+      chat: { isUnreadMessage: () => true, markConversationRead: markRead } });
+    page.scheduleVisibleRead();
+    tick(17);
+    expect(markRead).not.toHaveBeenCalled();
+    focus.and.returnValue(true);
+    page.scheduleVisibleRead();
+    tick(17);
+    expect(markRead).toHaveBeenCalledOnceWith('current', new Set(['current']));
+  }));
+
   it('keeps the latest message visible when new rows or a smaller viewport change the layout', fakeAsync(() => {
     const { page, scrollElement, scrollToBottom } = fixture();
     scrollElement.scrollHeight += 100;

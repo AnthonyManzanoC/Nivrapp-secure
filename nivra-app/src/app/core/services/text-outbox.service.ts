@@ -30,6 +30,11 @@ export class TextOutboxService {
   private readonly zone = inject(NgZone);
   readonly entries = signal<QueuedText[]>([]);
   readonly storageError = signal('');
+  readonly recoveringStorage = signal(false);
+  readonly needsStorageRecovery = signal(false);
+  private restoreRetryAt = 0;
+  private restoreFailures = 0;
+  private protectedRows = 0;
   private scope = '';
   private sessionGeneration: number | undefined;
   private epoch = 0;
@@ -49,14 +54,24 @@ export class TextOutboxService {
     effect(() => {
       const session = this.auth.session();
       const generation = this.auth.sessionGeneration?.();
+      const locked = this.appLock.isContentLocked();
       const scope = session ? `${session.user.id}:text-outbox:v1:${session.device.id}` : '';
       untracked(() => {
-        if (scope === this.scope && generation === this.sessionGeneration) return;
+        if (scope === this.scope && generation === this.sessionGeneration) {
+          if (!locked && this.needsStorageRecovery()) void this.recoverStorage();
+          return;
+        }
         this.sessionGeneration = generation;
         this.scope = scope; const epoch = ++this.epoch;
         this.acknowledged.clear();
-        this.entries.set([]); this.storageError.set('');
-        this.restoring = scope ? this.restore(scope, epoch) : Promise.resolve();
+        this.entries.set([]);
+        this.storageError.set('');
+        this.recoveringStorage.set(false);
+        this.needsStorageRecovery.set(Boolean(scope));
+        this.restoreRetryAt = 0;
+        this.restoreFailures = 0;
+        this.protectedRows = 0;
+        this.restoring = scope && !locked ? this.restore(scope, epoch) : Promise.resolve();
       });
     });
     const wake = () => this.wake();
@@ -66,7 +81,7 @@ export class TextOutboxService {
     const connection = (navigator as Navigator & { connection?: EventTarget }).connection;
     connection?.addEventListener?.('change', resume);
     const timer = this.zone.runOutsideAngular(() => window.setInterval(() => {
-      if (this.entries().length) this.zone.run(wake);
+      if (this.entries().length || this.needsStorageRecovery()) this.zone.run(wake);
     }, 2000));
     this.destroyRef.onDestroy(() => {
       this.sender = undefined;
@@ -97,11 +112,12 @@ export class TextOutboxService {
       payload: { type: 'text', text: text.trim(), ...(policy.replyTo ? { replyTo: structuredClone(policy.replyTo) } : {}) },
     };
     return this.mutate(async () => {
+      if (this.needsStorageRecovery() && this.restoreRetryAt && !this.recoveringStorage()) await this.recoverStorage();
       await this.restoring;
       if (scope !== this.scope || generation !== this.auth.sessionGeneration?.()) throw new Error('La cuenta cambió antes de guardar el mensaje.');
       if (this.paused.has(`${scope}:${conversation.id}`)) throw new Error('Espera a que termine la acción del chat.');
-      if (this.storageError()) throw new Error(this.storageError());
-      if (this.entries().length >= 200) throw new Error('La cola tiene 200 mensajes pendientes. Espera o elimina uno antes de continuar.');
+      if (this.needsStorageRecovery()) throw new Error(this.storageError() || 'Desbloquea Nivra para abrir los mensajes pendientes.');
+      if (this.entries().length + this.protectedRows >= 200) throw new Error('La cola tiene 200 mensajes pendientes. Espera o elimina uno antes de continuar.');
       if (!this.allowed(entry)) throw new Error('Desbloquea el chat y comprueba los permisos antes de enviar.');
       this.prepareEntry?.(entry);
       entry.queueOrder = Math.max(Date.now() * 1000, ...this.entries().map(row => row.queueOrder + 1));
@@ -114,6 +130,13 @@ export class TextOutboxService {
       this.entries.update(rows => [...rows, entry]); this.wake(); return entry;
     });
   }
+  recipientReady(containsRecipient: (conversationId: string) => boolean): void {
+    this.entries.update(rows => rows.map(row => !row.blocked && row.retryAt > 0
+      && (row.lastFailure === 'recipient-keys' || row.lastFailure === 'encryption') && containsRecipient(row.conversationId)
+      ? { ...row, retryAt: 0 } : row));
+    this.wake();
+  }
+
   forConversation(id: string): QueuedText[] { return this.entries().filter(entry => entry.conversationId === id); }
 
   isRetiring(entry: QueuedText, now = Date.now()): boolean {
@@ -213,13 +236,13 @@ export class TextOutboxService {
     if (this.isRetiring(queued)) return queued.abandoning
       ? 'Cancelación pendiente de limpieza en el almacenamiento cifrado.'
       : 'El mensaje caducó. Nivra lo está retirando de la cola cifrada.';
-    if (queued.lastFailure === 'storage') return 'El mensaje sigue guardado. Vuelve a intentar cuando el almacenamiento cifrado esté disponible.';
+    if (queued.lastFailure === 'storage') return 'El mensaje sigue guardado. Nivra volverá a comprobar el almacenamiento cifrado.';
     if (queued.scheduledFor && !queued.scheduleStartedAt) return Date.parse(queued.scheduledFor) > Date.now()
       ? 'Programado en este dispositivo. Se enviará con esta cuenta abierta, desbloqueada y con conexión.'
       : 'Hora programada alcanzada. Esperando que esta cuenta y el chat estén abiertos y desbloqueados, con conexión y el cifrado preparado.';
     if (!queued.attempts) return navigator.onLine === false ? 'Sin conexión. El texto quedó guardado en este equipo y se enviará al recuperar la conexión.' : '';
     switch (queued.lastFailure) {
-      case 'recipient-keys': return 'Esperando a que tu contacto abra o actualice Nivra. El texto sigue guardado y se reintentará automáticamente.';
+      case 'recipient-keys': return 'Preparando el cifrado en el dispositivo de tu contacto. El texto sigue guardado y se reintentará automáticamente.';
       case 'encryption': return 'Preparando la conversación con tu contacto. El texto está guardado y el envío se reintentará automáticamente.';
       case 'protocol': return 'El servicio necesita una actualización para completar este envío. Tu texto sigue guardado.';
       case 'queue-full': return 'Hay mensajes pendientes. Nivra continuará enviándolos en orden cuando estén preparados.';
@@ -233,6 +256,10 @@ export class TextOutboxService {
   }
   wake(): void {
     if (!this.sender || !this.scope || this.sessionGeneration !== this.auth.sessionGeneration?.() || this.appLock.isContentLocked() || document.visibilityState === 'hidden') return;
+    if (this.needsStorageRecovery()) {
+      if (this.restoreRetryAt <= Date.now()) void this.recoverStorage();
+      return;
+    }
     const online = navigator.onLine !== false;
     const heads = new Map<string, QueuedText>();
     const now = Date.now();
@@ -301,23 +328,29 @@ export class TextOutboxService {
       if (epoch === this.epoch && !this.acknowledged.has(id)) this.entries.update(rows => rows.map(row => row.id === entry.id ? next : row));
     } catch {
       if (epoch === this.epoch && !this.acknowledged.has(id)) {
-        this.entries.update(rows => rows.map(row => row.id === entry.id ? { ...next, blocked: true, lastFailure: 'storage' } : row));
+        this.entries.update(rows => rows.map(row => row.id === entry.id ? { ...next, blocked: !transient, lastFailure: 'storage' } : row));
       }
     }
   }
-  private async restore(scope: string, epoch: number): Promise<void> {
+  recoverStorage(): Promise<void> {
+    if (!this.scope || this.recoveringStorage() || this.appLock.isContentLocked()
+      || this.sessionGeneration !== this.auth.sessionGeneration?.()) return this.restoring;
+    if (!this.needsStorageRecovery()) return this.restoring;
+    return this.restoring = this.restore(this.scope, this.epoch, true);
+  }
+
+  private async restore(scope: string, epoch: number, retry = false): Promise<void> {
+    this.recoveringStorage.set(true);
+    const current = () => epoch === this.epoch && this.sessionGeneration === this.auth.sessionGeneration?.()
+      && !this.appLock.isContentLocked();
     try {
+      if (retry && this.history.retryNativeStorage && !await this.history.retryNativeStorage()) throw new Error('Almacenamiento temporalmente inaccesible');
       const rows = await this.history.outboxMessages(scope);
-      if (rows.some(row => row.decryptError || row.status !== 'sending' || row.payload.type !== 'text' || typeof row.payload.text !== 'string' || !row.clientMessageId || !row.mine
-        || !Number.isSafeInteger((row as QueuedText).queueOrder) || !Number.isSafeInteger((row as QueuedText).attempts)
-        || !Number.isFinite((row as QueuedText).retryAt) || typeof (row as QueuedText).blocked !== 'boolean' || (row as QueuedText).abandoning!==undefined&&typeof(row as QueuedText).abandoning!=='boolean'
-        || `${row.senderUserId}:text-outbox:v1:${row.senderDeviceId}` !== scope
-        || !this.validSchedule(row as QueuedText) || row.payload['__nivraOutbox'] !== this.binding(row as QueuedText))) throw new Error('Invalid queue ownership');
-      if (epoch !== this.epoch) return;
-      // Earlier clients permanently blocked key/binding preparation errors as
-      // unknown status 0. Recheck those once with the current classifier,
-      // preserving the message ID and every identity/permission check.
-      for (const row of rows as QueuedText[]) {
+      if (!current()) return;
+      const valid = rows.filter((row): row is QueuedText => this.validStoredEntry(row as QueuedText, scope));
+      // An unverified record stays on disk and never participates in delivery.
+      // Other authenticated rows can still be sent with their original IDs.
+      for (const row of valid) {
         if (row.blocked && row.lastStatus === 0 && row.failureSchema !== 1
           && (row.lastFailure === undefined || row.lastFailure === 'unknown')) {
           row.blocked = false;
@@ -325,15 +358,34 @@ export class TextOutboxService {
           row.lastFailure = 'unknown';
           row.failureSchema = 1;
           await this.persist(scope, row);
-          if (epoch !== this.epoch) return;
+          if (!current()) return;
         }
       }
-      this.entries.set((rows as QueuedText[]).sort((a, b) => a.queueOrder - b.queueOrder));
+      this.protectedRows = rows.length - valid.length;
+      this.storageError.set(this.protectedRows ? 'Hay mensajes pendientes que este dispositivo aún no puede abrir. Se conservaron cifrados.' : '');
+      this.entries.set(valid.sort((a, b) => a.queueOrder - b.queueOrder));
+      this.needsStorageRecovery.set(false);
+      this.restoreRetryAt = 0;
+      this.restoreFailures = 0;
       this.resumeNetwork();
     } catch {
-      if (epoch === this.epoch) this.storageError.set('No se pudo abrir la cola cifrada. Reabre la cuenta; los datos locales se conservaron.');
+      if (!current()) return;
+      this.restoreRetryAt = Date.now() + this.network.retryDelayMs(this.restoreFailures++, 2000, 60_000);
+      this.storageError.set('La cola cifrada está temporalmente inaccesible. Nivra volverá a abrirla automáticamente.');
+    } finally {
+      if (epoch === this.epoch) this.recoveringStorage.set(false);
     }
   }
+
+  private validStoredEntry(row: QueuedText, scope: string): boolean {
+    return !row.decryptError && row.status === 'sending' && row.payload?.type === 'text' && typeof row.payload.text === 'string'
+      && !!row.clientMessageId && row.mine && Number.isSafeInteger(row.queueOrder) && Number.isSafeInteger(row.attempts)
+      && Number.isFinite(row.retryAt) && typeof row.blocked === 'boolean'
+      && (row.abandoning === undefined || typeof row.abandoning === 'boolean')
+      && (row.senderUserId + ":text-outbox:v1:" + row.senderDeviceId) === scope
+      && this.validSchedule(row) && row.payload['__nivraOutbox'] === this.binding(row);
+  }
+
   private failureKind(error: unknown, status: number): QueuedText['lastFailure'] {
     const code = (error as { code?: string } | null)?.code;
     if (code === 'recipient_keys_unavailable') return 'recipient-keys';
