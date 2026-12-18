@@ -11,6 +11,7 @@ interface PendingRead {
 }
 
 const validId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value);
+const READ_BATCH_SIZE = 100;
 
 @Injectable({ providedIn: 'root' })
 export class AccountReadOutboxService {
@@ -50,7 +51,7 @@ export class AccountReadOutboxService {
 
   async publish(conversationId: string, ids: string[]): Promise<void> {
     const owner = this.owner();
-    const added = ids.filter(validId).map(messageId => ({ conversationId, messageId }));
+    const added = [...new Set(ids.filter(validId))].map(messageId => ({ conversationId, messageId }));
     if (!owner?.current() || !validId(conversationId) || !added.length) return;
     try {
       await this.change(owner, pending => {
@@ -58,7 +59,9 @@ export class AccountReadOutboxService {
         return pending.concat(added.filter(row => !known.has(row.messageId)));
       });
     } catch {
-      if (owner.current()) await this.realtime.syncReadReceipts(conversationId, ids);
+      for (let offset = 0; offset < added.length && owner.current(); offset += READ_BATCH_SIZE) {
+        await this.realtime.syncReadReceipts(conversationId, added.slice(offset, offset + READ_BATCH_SIZE).map(row => row.messageId));
+      }
       return;
     }
     this.queueVersion++;
@@ -111,29 +114,43 @@ export class AccountReadOutboxService {
 
   private async flush(): Promise<void> {
     const owner = this.owner();
-    if (!this.mayHavePending || this.running || !owner?.current()
-      || document.visibilityState === 'hidden' || navigator.onLine === false) return;
+    const online = () => document.visibilityState !== 'hidden' && navigator.onLine !== false;
+    if (!this.mayHavePending || this.running || !owner?.current() || !online()) return;
     this.running = true;
+    const version = this.queueVersion;
     try {
-      const version = this.queueVersion;
       const pending = (await this.read(owner)).records;
-      this.mayHavePending = version !== this.queueVersion || pending.length > 0;
+      if (!owner.current()) return;
       const groups = new Map<string, string[]>();
       for (const row of pending) {
         const ids = groups.get(row.conversationId) ?? [];
-        if (ids.length < 100) ids.push(row.messageId);
+        ids.push(row.messageId);
         groups.set(row.conversationId, ids);
       }
+      const completed = new Set<string>();
       for (const [conversationId, ids] of groups) {
-        if (!owner.current()) return;
-        await this.realtime.syncReadReceipts(conversationId, ids);
-        const completed = new Set(ids);
-        await this.change(owner, records => records.filter(row => row.conversationId !== conversationId || !completed.has(row.messageId)));
+        for (let offset = 0; offset < ids.length; offset += READ_BATCH_SIZE) {
+          if (!owner.current()) return;
+          if (!online()) break;
+          const batch = ids.slice(offset, offset + READ_BATCH_SIZE);
+          try {
+            await this.realtime.syncReadReceipts(conversationId, batch);
+            for (const id of batch) completed.add(id);
+          } catch {
+            // Keep this chat's remaining IDs, but let independent chats progress.
+            break;
+          }
+        }
       }
+      if (completed.size) await this.change(owner, records => records.filter(row => !completed.has(row.messageId)));
+      this.mayHavePending = !owner.current() || version !== this.queueVersion || completed.size < pending.length;
     } catch {
       this.mayHavePending = true;
     } finally {
       this.running = false;
+      // A second viewport can publish while the previous request is in flight.
+      // Drain the new snapshot immediately, without spinning on a failed batch.
+      if (version !== this.queueVersion) await this.flush();
     }
   }
 }

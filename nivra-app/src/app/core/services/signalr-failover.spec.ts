@@ -31,6 +31,54 @@ describe('realtime failover and authenticated event scope', () => {
     service = TestBed.inject(SignalrService);
   });
   afterEach(async () => { service.ngOnDestroy(); await service.disconnect(); TestBed.resetTestingModule(); });
+  it('recovers after the first refresh fails during wake without another browser event', fakeAsync(() => {
+    auth.ensureFreshSession = jasmine.createSpy().and.returnValues(Promise.resolve(false), Promise.resolve(true));
+    void service.connect(); flushMicrotasks();
+    for (let i = 0; i < 20; i++) void service.connect();
+    tick(2499);
+    expect(build).not.toHaveBeenCalled();
+    tick(1);
+    expect(connection.start).toHaveBeenCalledTimes(1);
+    expect(service.connected()).toBeTrue();
+  }));
+  it('does not schedule authentication retries for revoked sessions', fakeAsync(() => {
+    auth.ensureFreshSession = jasmine.createSpy().and.resolveTo(false);
+    auth.lastRefreshFailedPermanently = () => true;
+    void service.connect(); tick(60000);
+    expect(auth.ensureFreshSession).toHaveBeenCalledTimes(1);
+    expect(build).not.toHaveBeenCalled();
+  }));
+  it('discards a failed refresh retry after the same device signs back in', fakeAsync(() => {
+    auth.ensureFreshSession = jasmine.createSpy().and.resolveTo(false);
+    void service.connect(); flushMicrotasks();
+    auth.sessionGeneration.update((value: number) => value + 2);
+    tick(60000);
+    expect(auth.ensureFreshSession).toHaveBeenCalledTimes(1);
+  }));
+  it('rejects events from the previous login even if the account and device match', async () => {
+    await service.connect();
+    const listener = jasmine.createSpy('event'); service.events$.subscribe(listener);
+    const previous = handlers.get('conversation.inboxState')!;
+    auth.sessionGeneration.update((value: number) => value + 2);
+    previous({ revision: 9 });
+    expect(listener).not.toHaveBeenCalled();
+    await service.connect();
+    expect(build).toHaveBeenCalledTimes(2);
+    expect(listener).toHaveBeenCalledOnceWith({ type: 'connected', payload: null });
+    listener.calls.reset();
+    handlers.get('conversation.inboxState')!({ revision: 10 });
+    expect(listener).toHaveBeenCalledOnceWith({ type: 'conversation.inboxState', payload: { revision: 10 } });
+  });
+  it('honors disconnect while an unsuccessful start is checking another server', fakeAsync(() => {
+    let finish!: (value: boolean) => void;
+    pool.recover.and.returnValue(new Promise<boolean>(resolve => finish = resolve));
+    connection.start.and.rejectWith({ statusCode: 503 });
+    void service.connect(); flushMicrotasks();
+    expect(pool.recover).toHaveBeenCalledTimes(1);
+    void service.disconnect(); finish(true); tick(60000);
+    expect(build).toHaveBeenCalledTimes(1);
+    expect(service.connected()).toBeFalse();
+  }));
   it('does not switch origin or rotate credentials for permissions, throttles or protocol errors', async () => {
     for (const statusCode of [403, 429, 426]) {
       connection.start.and.rejectWith({ statusCode }); await service.connect(); await service.disconnect();

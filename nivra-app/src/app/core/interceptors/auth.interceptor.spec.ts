@@ -118,12 +118,36 @@ describe('auth interceptor session and response authority', () => {
   });
 
   it('keeps a still usable access token available after a transient refresh failure', async () => {
+    auth.hasFreshAccessToken.and.callFake((skew?: number) => skew === 0);
     const next = jasmine.createSpy('next').and.returnValue(of(new HttpResponse({ body: {} })));
     await run(new HttpRequest('GET', `${baseUrl}/messages`), next);
 
     expect(next).toHaveBeenCalledTimes(1);
     expect((next.calls.first().args[0] as HttpRequest<unknown>).headers.get('Authorization')).toBe('Bearer existing-access');
     expect(auth.logout).not.toHaveBeenCalled();
+  });
+
+  it('defers an encrypted send with an expired token during a temporary refresh outage', async () => {
+    const next = jasmine.createSpy('next');
+    const request = new HttpRequest('POST', `${baseUrl}/messages`, { ciphertext: 'synthetic' });
+    await expectAsync(run(request, next)).toBeRejectedWith(jasmine.objectContaining({
+      status: 503, error: { code: 'SESSION_RENEWAL_PENDING' },
+    }));
+    expect(next).not.toHaveBeenCalled();
+    expect(auth.logout).not.toHaveBeenCalled();
+  });
+
+  it('keeps a 401 retryable when renewal is offline and final when renewal is denied', async () => {
+    auth.hasFreshAccessToken.and.returnValue(true);
+    const denied = new HttpErrorResponse({ status: 401 });
+    const next = jasmine.createSpy('next').and.returnValue(throwError(() => denied));
+    const request = new HttpRequest('POST', `${baseUrl}/messages`, { ciphertext: 'synthetic' });
+    await expectAsync(run(request, next)).toBeRejectedWith(jasmine.objectContaining({ status: 503 }));
+    expect(auth.logout).not.toHaveBeenCalled();
+    auth.lastRefreshFailedPermanently.and.returnValue(true);
+    await expectAsync(run(request, next)).toBeRejectedWith(denied);
+    expect(auth.logout).toHaveBeenCalledOnceWith(true);
+    expect(next).toHaveBeenCalledTimes(2);
   });
 
   it('uses the renewed token once without changing the pending mutation body', async () => {

@@ -31,6 +31,12 @@ export function authInterceptor(req: HttpRequest<unknown>, next: HttpHandlerFn) 
     ...(auth.accessToken() ? { Authorization: `Bearer ${auth.accessToken()}` } : {}),
     ...(deviceId ? { 'X-Nivra-Device-Id': deviceId } : {}),
   });
+  // An unavailable renewal service must not permanently reject an encrypted
+  // outbox item. No credentials or request body are included in this error.
+  const renewalPending = () => throwError(() => new HttpErrorResponse({
+    status: 503, statusText: 'Session renewal pending', url: req.url,
+    error: { code: 'SESSION_RENEWAL_PENDING' },
+  }));
   const handleError = (error: unknown): Observable<HttpEvent<unknown>> => {
     // A redirect does not transfer API authority to its final response origin.
     if (error instanceof HttpErrorResponse && error.url && !api.isTrustedUrl(error.url)) {
@@ -60,8 +66,9 @@ export function authInterceptor(req: HttpRequest<unknown>, next: HttpHandlerFn) 
           if (!refreshed) {
             if (auth.lastRefreshFailedPermanently()) {
               void auth.logout(true);
+              return throwError(() => error);
             }
-            return throwError(() => error);
+            return renewalPending();
           }
           const retry = req.clone({
             context: req.context.set(AUTH_RETRIED, true),
@@ -88,6 +95,7 @@ export function authInterceptor(req: HttpRequest<unknown>, next: HttpHandlerFn) 
               error: { code: 'SESSION_EXPIRED' },
             }));
           }
+          if (!auth.hasFreshAccessToken(0)) return renewalPending();
         }
         // Only transport failures may enter the refresh-on-401 handler. A rejected
         // local session must not send the pending body or start another renewal.

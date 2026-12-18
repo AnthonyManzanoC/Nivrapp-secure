@@ -156,7 +156,15 @@ export class AuthService implements OnDestroy {
   readonly deviceIdentityNeedsRelink = signal(false);
   readonly accessToken = computed(() => this.session()?.tokens.accessToken ?? '');
   readonly isAuthenticated = computed(() => Boolean(this.accessToken()));
-  readonly hasFreshAccessToken = computed(() => this.hasUsableAccessToken(this.session()));
+  // Wall time is not a signal. A cached computed stays true while a sleeping
+  // device's unchanged token expires, even after the app resumes.
+  hasFreshAccessToken(skewMs = TOKEN_REFRESH_SKEW_MS): boolean {
+    return this.hasUsableAccessToken(this.session(), skewMs);
+  }
+
+  refreshRetryRemainingMs(): number {
+    return Math.max(0, this.refreshBackoffUntil - Date.now());
+  }
 
   constructor() {
     void this.restoreProtectedSession();

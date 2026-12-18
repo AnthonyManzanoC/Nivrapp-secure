@@ -56,6 +56,7 @@ VaultViewCloseChecks.MapFixture(app);
 typeof(EndpointExtensions).GetMethod("MapAuthEndpoints",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static)!.Invoke(null,[app]);
 typeof(EndpointExtensions).GetMethod("MapDeviceAndKeyEndpoints",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static)!.Invoke(null,[app]);
 app.MapAccountHistorySyncEndpoints();
+app.MapHub<NivraHub>("/hubs/realtime");
 app.MapDeviceAuthorityEndpoints();
 typeof(EndpointExtensions).GetMethod("MapConversationAndMessageEndpoints",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static)!.Invoke(null,[app]);
 typeof(EndpointExtensions).GetMethod("MapMessageHistoryRecoveryEndpoints",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static)!.Invoke(null,[app]);

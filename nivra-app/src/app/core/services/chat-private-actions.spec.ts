@@ -139,6 +139,24 @@ describe('protected chats guard central message actions', () => {
     expect(h.service.api.post).not.toHaveBeenCalled();
   });
 
+  it('pauses a queued send if the protected chat relocks during encryption', async () => {
+    const h = harness(); h.grant.set('private');
+    h.service.encryptedRecipients.and.callFake(async () => { h.grant.set(null); return [{ ciphertext: 'sealed' }]; });
+    await expectAsync(h.service.sendPayload(h.conversation, h.message.payload, 'Text', null,
+      { queueManaged: true, clientMessageId: 'durable' }))
+      .toBeRejectedWith(jasmine.objectContaining({ code: 'delivery_locked', retryable: true }));
+    expect(h.service.api.post).not.toHaveBeenCalled();
+  });
+
+  it('keeps the real server rejection if the chat relocks after a queued HTTP attempt', async () => {
+    const h = harness(); h.grant.set('private');
+    const denied = { status: 403 };
+    h.service.api.post.and.callFake(() => { h.grant.set(null); return throwError(() => denied); });
+    await expectAsync(h.service.sendPayload(h.conversation, h.message.payload, 'Text', null,
+      { queueManaged: true, clientMessageId: 'rejected' })).toBeRejectedWith(denied);
+    expect(h.service.api.post).toHaveBeenCalledTimes(1);
+  });
+
   it('anchors a scheduled expiry only after recipient encryption is ready and before its HTTP request', async () => {
     const h = harness(); h.grant.set('private');
     const sealed = deferred<any[]>(), started = deferred();

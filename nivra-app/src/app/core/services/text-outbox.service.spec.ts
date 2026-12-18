@@ -124,6 +124,82 @@ describe('durable text outbox', () => {
     expect(service.entries()).toEqual([]);
   });
 
+  it('retries only the matching first contact when its proof arrives before the pending response', async () => {
+    const service = open();
+    const failures = new Map<string, (error: unknown) => void>();
+    const send = jasmine.createSpy().and.callFake((row: any) =>
+      new Promise((_resolve, reject) => failures.set(row.conversationId, reject)));
+    spyOn(TestBed.inject(NetworkPolicyService), 'deliveryConcurrency').and.returnValue(2);
+    service.configure(send, () => true); await settle();
+    const ready = await service.enqueue({ id: 'ready' } as any, 'Hola');
+    const waiting = await service.enqueue({ id: 'waiting' } as any, 'Otro chat');
+    service.recipientReady(id => id === 'ready');
+    service.recipientReady(id => id === 'ready');
+    send.and.resolveTo({});
+    for (const fail of failures.values()) fail({ retryable: true, code: 'recipient_keys_unavailable' });
+    await settle(); await settle();
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(send.calls.mostRecent().args[0].clientMessageId).toBe(ready.clientMessageId);
+    expect(service.entries().map(row => row.id)).toEqual([waiting.id]);
+    expect(disk.size).toBe(1);
+  });
+
+  it('retains a reconnect arriving while a failed send is still being saved', async () => {
+    const service = open(), send = jasmine.createSpy().and.rejectWith({ status: 0 });
+    const history = TestBed.inject(LocalHistoryService), put = history.putMessages.bind(history);
+    let finish!: () => void;
+    const writing = new Promise<void>(resolve => finish = resolve);
+    spyOn(history, 'putMessages').and.callFake(async (scope, rows, current) => {
+      if ((rows[0] as any).attempts) await writing;
+      await put(scope, rows, current);
+    });
+    service.configure(send, () => true); await settle();
+    const entry = await service.enqueue({ id: 'chat' } as any, 'Sin cobertura'); await settle();
+    send.and.resolveTo({});
+    window.dispatchEvent(new Event('online')); await settle();
+    expect(send).toHaveBeenCalledTimes(1);
+    finish(); await settle(); await settle();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.calls.mostRecent().args[0].clientMessageId).toBe(entry.clientMessageId);
+    expect(disk.size).toBe(0);
+  });
+
+  it('never lets early wake events override throttling or identity rejection', async () => {
+    const service = open();
+    const send = jasmine.createSpy().and.callFake(async (row: any) => {
+      service.recipientReady(id => id === row.conversationId);
+      window.dispatchEvent(new Event('online'));
+      if (row.conversationId === 'limit') throw { status: 429, headers: { get: () => '120' } };
+      throw { code: 'identity_changed' };
+    });
+    service.configure(send, () => true); await settle();
+    await service.enqueue({ id: 'limit' } as any, 'Conservar'); await settle();
+    await service.enqueue({ id: 'identity' } as any, 'Comprobar'); await settle();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(service.forConversation('limit')[0].retryAt).toBeGreaterThan(Date.now() + 100000);
+    expect(service.forConversation('identity')[0].blocked).toBeTrue();
+  });
+
+  it('retries an interrupted encryption on unlock without writing to a locked vault or changing IDs', async () => {
+    const service = open();
+    let interrupt!: (error: unknown) => void;
+    const send = jasmine.createSpy().and.returnValue(new Promise((_resolve, reject) => interrupt = reject));
+    service.configure(send, () => true); await settle();
+    const entry = await service.enqueue({ id: 'chat' } as any, 'Guardar primero');
+    const put = spyOn(TestBed.inject(LocalHistoryService), 'putMessages').and.callThrough();
+    locked.set(true); TestBed.flushEffects();
+    interrupt({ code: 'ratchet_locked', retryable: true }); await settle();
+    await expectAsync(service.enqueue({ id: 'chat' } as any, 'No encolar')).toBeRejected();
+    expect(put).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(service.entries()[0].blocked).toBeFalse();
+    send.and.resolveTo({});
+    locked.set(false); TestBed.flushEffects(); await settle();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.calls.mostRecent().args[0].clientMessageId).toBe(entry.clientMessageId);
+    expect(disk.size).toBe(0);
+  });
+
   it('rechecks legacy unknown failures once while leaving denied sends blocked after restart', async () => {
     let service = open(); const send = jasmine.createSpy().and.rejectWith(new Error('Old key lookup failure'));
     service.configure(send, () => true); await settle();

@@ -37,6 +37,13 @@ export class NetworkPolicyService {
   }
 
   probeTimeoutMs(): number { return this.readTimeoutMs() > 30_000 ? 10_000 : 5000; }
+  requestTimeoutMs(method: string, path: string): number {
+    const deadline = this.readTimeoutMs();
+    // A cold host may take longer than the normal read deadline. These
+    // mutations can rotate credentials and must never be replayed blindly.
+    return method.toUpperCase() === 'POST' && /^\/auth\/(login|refresh|register|register-private)$/.test(path)
+      ? Math.max(75_000, deadline) : deadline;
+  }
   preparationBudgetMs(): number { return this.readTimeoutMs() > 30_000 ? 1500 : 1000; }
   serverTimeoutMs(): number { return Math.min(180_000, Math.max(60_000, this.readTimeoutMs() * 2)); }
 

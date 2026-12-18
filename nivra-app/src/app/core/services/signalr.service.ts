@@ -48,9 +48,13 @@ export class SignalrService implements OnDestroy {
     this.events$.complete();
   }
 
-  connect(): Promise<void> {
+  private activeScope(): string {
     const session = this.auth.session();
-    const scope = session ? `${session.user.id}:${session.device.id}` : '';
+    return session ? `${session.user.id}:${session.device.id}:${this.auth.sessionGeneration?.() ?? 0}` : '';
+  }
+
+  connect(): Promise<void> {
+    const scope = this.activeScope();
     if (this.connection?.state === HubConnectionState.Connected && this.connectionScope === scope) return Promise.resolve();
     if (this.startPromise && this.startScope === scope) return this.startPromise;
     if (this.reconnectTimer !== null) {
@@ -59,23 +63,27 @@ export class SignalrService implements OnDestroy {
     }
     this.startScope = scope;
     const generation = this.connectionGeneration;
-    const operation = this.connectCore(generation, session?.user.id, session?.device.id).finally(() => {
+    const operation = this.connectCore(generation, scope).finally(() => {
       if (this.startPromise === operation) this.startPromise = null;
     });
     this.startPromise = operation;
     return operation;
   }
 
-  private async connectCore(generation: number, userId?: string, deviceId?: string): Promise<void> {
-    if (!await this.auth.ensureFreshSession()) {
+  private async connectCore(generation: number, scope: string): Promise<void> {
+    const fresh = await this.auth.ensureFreshSession().catch(() => false);
+    if (generation !== this.connectionGeneration || (scope && this.activeScope() !== scope)) return;
+    // After a long sleep a transient refresh failure happens before there
+    // is any transport to emit onclose. Keep one retry for this session.
+    if (!fresh) {
+      if (this.activeScope() && !this.auth.lastRefreshFailedPermanently?.()) {
+        this.scheduleReconnect(this.auth.refreshRetryRemainingMs?.() || undefined);
+      }
       return;
     }
-    const session = this.auth.session();
-    if (generation !== this.connectionGeneration || (userId && (session?.user.id !== userId || session?.device.id !== deviceId))) return;
+    const owner = this.activeScope();
     await this.pool.prepareForRequest();
-    if (generation !== this.connectionGeneration) return;
-    if (!session || this.auth.session()?.user.id !== session.user.id
-      || this.auth.session()?.device.id !== session.device.id) return;
+    if (generation !== this.connectionGeneration || !owner || this.activeScope() !== owner) return;
     const token = this.auth.accessToken();
     if (!token) {
       return;
@@ -83,7 +91,7 @@ export class SignalrService implements OnDestroy {
     this.clearReconnectTimer();
     if (
       this.connection &&
-      this.connectionScope === `${session.user.id}:${session.device.id}` &&
+      this.connectionScope === owner &&
       [HubConnectionState.Connected, HubConnectionState.Connecting, HubConnectionState.Reconnecting].includes(this.connection.state)
     ) {
       return;
@@ -109,16 +117,14 @@ export class SignalrService implements OnDestroy {
   }
 
   private async reconnectForEndpointChange(): Promise<void> {
-    const session = this.auth.session();
+    const scope = this.activeScope();
     const stopping = this.disconnect();
     const generation = this.connectionGeneration;
     await stopping;
     // A reconnect timer that fires while an old handshake is pending only joins
     // that old startPromise. Wait until it releases the connection slot first.
     await this.startPromise?.catch(() => undefined);
-    if (generation !== this.connectionGeneration || !session
-      || this.auth.session()?.user.id !== session.user.id
-      || this.auth.session()?.device.id !== session.device.id) return;
+    if (generation !== this.connectionGeneration || !scope || this.activeScope() !== scope) return;
     this.scheduleReconnect(0);
   }
 
@@ -272,7 +278,7 @@ export class SignalrService implements OnDestroy {
 
     this.bind(connection);
     this.connection = connection;
-    this.connectionScope = `${session.user.id}:${session.device.id}`;
+    this.connectionScope = this.activeScope();
     this.connectionState.set(connection.state);
 
     try {
@@ -290,26 +296,31 @@ export class SignalrService implements OnDestroy {
       const status = (error as { statusCode?: number })?.statusCode;
       const unauthorized = status === 401;
       const infrastructureFailure = status === undefined || [0, 502, 503, 504].includes(status);
-      if (!hasRefreshedToken && ((unauthorized && await this.auth.refreshToken()) || (infrastructureFailure && await this.pool.recover(endpoint))) && sameSession()) {
+      if (generation !== this.connectionGeneration || !sameSession()) return;
+      const recovered = !hasRefreshedToken && ((unauthorized && await this.auth.refreshToken()) ||
+        (infrastructureFailure && await this.pool.recover(endpoint)));
+      // An explicit disconnect or endpoint change can own the next start
+      // while this failed handshake is waiting for refresh or readiness.
+      if (generation !== this.connectionGeneration || !sameSession()) return;
+      if (recovered) {
         await this.openConnection(true);
         return;
       }
-      this.scheduleReconnect(status === 429 ? 30000 : undefined);
+      if (!unauthorized || !this.auth.lastRefreshFailedPermanently?.()) this.scheduleReconnect(status === 429 ? 30000 : undefined);
     }
   }
 
   private async ensureConnected(): Promise<void> {
-    const session = this.auth.session();
-    if (this.connection?.state === HubConnectionState.Connected && session && this.connectionScope === `${session.user.id}:${session.device.id}`) {
+    if (this.connection?.state === HubConnectionState.Connected && this.connectionScope && this.connectionScope === this.activeScope()) {
       return;
     }
     await this.connect();
   }
 
   private bind(connection: HubConnection): void {
-    const session = this.auth.session();
+    const scope = this.activeScope();
     const endpoint = this.api.url('/hubs/realtime');
-    const current = () => this.connection === connection && this.auth.session()?.user.id === session?.user.id && this.auth.session()?.device.id === session?.device.id;
+    const current = () => this.connection === connection && !!scope && this.activeScope() === scope;
     const forward = (type: string) => (payload: unknown) => { if (current()) this.events$.next({ type, payload }); };
     [
       'message.received',
@@ -457,14 +468,12 @@ export class SignalrService implements OnDestroy {
     if (this.reconnectTimer !== null || !this.auth.accessToken() || !this.network.onlineHint()) {
       return;
     }
-    const session = this.auth.session();
-    this.reconnectScope = session ? `${session.user.id}:${session.device.id}` : '';
+    this.reconnectScope = this.activeScope();
     const scope = this.reconnectScope;
     const delay = delayMs === 0 ? 0 : Math.max(delayMs ?? 0, this.network.retryDelayMs(this.reconnectAttempt++));
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
-      const current = this.auth.session();
-      if (!current || `${current.user.id}:${current.device.id}` !== scope) return;
+      if (!scope || this.activeScope() !== scope) return;
       void this.connect();
     }, delay);
   }

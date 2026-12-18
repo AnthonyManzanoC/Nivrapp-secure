@@ -66,6 +66,7 @@ export class ApiEndpointPool {
   private candidateCursor = 0;
   private lastSuccessfulOrigin = '';
   private lastSuccessfulAt = 0;
+  private successSequence = 0;
   private recoveryNotBefore = 0;
   private recoveryFailures = 0;
 
@@ -118,18 +119,23 @@ export class ApiEndpointPool {
     if (origin !== this.current() || !this.verified.has(origin)) return;
     this.lastSuccessfulOrigin = origin;
     this.lastSuccessfulAt = this.runtime.now();
+    this.successSequence++;
+    this.failedUntil.delete(origin);
   }
 
   private async prepareOnce(): Promise<void> {
     // Once recovered, validate the serving node instead of repeatedly contacting a
     // suspended primary. Keep the same cluster verification for every health check.
     const active = this.current();
+    const sequence = this.successSequence;
     if (active !== this.primary) {
-      if (this.compatible(await this.probe(active, this.network.probeTimeoutMs()))) return;
+      const health = await this.probe(active, this.network.probeTimeoutMs());
+      if (this.compatible(health) || (!health && sequence !== this.successSequence)) return;
       await this.recover(`${active}/health/ready`);
       return;
     }
     const health = await this.probe(this.primary, this.network.probeTimeoutMs());
+    if (this.current() !== active || (!health && sequence !== this.successSequence)) return;
     if (health) this.rememberPrimary(health);
     // Never interrupt a healthy node just because a background readiness check failed.
     const preferred = apiOrigin(this.runtime.preferred || '');
@@ -174,7 +180,10 @@ export class ApiEndpointPool {
       const health = await this.probe(origin, standbyProbeTimeoutMs);
       if (origin === this.primary && health) this.rememberPrimary(health);
       if (this.compatible(health)) { this.activate(origin); return true; }
-      this.failedUntil.set(origin, this.runtime.now() + 60000);
+      // No response during a cold start is inconclusive. The shared
+      // recovery backoff already spaces retries; keep the longer quarantine
+      // for a server that actually reported incompatible infrastructure.
+      if (health) this.failedUntil.set(origin, this.runtime.now() + 60000);
     }
     return false;
   }
@@ -258,7 +267,7 @@ export class ApiEndpointPool {
     const url = `${this.current()}${path.startsWith('/') ? path : `/${path}`}`;
     const send = (target: string) => {
       if (!isCurrent()) throw new Error('Session changed');
-      const ownDeadline = AbortSignal.timeout(this.network.readTimeoutMs());
+      const ownDeadline = AbortSignal.timeout(this.network.requestTimeoutMs(options.method ?? 'GET', new URL(target).pathname));
       const signal = options.signal ? AbortSignal.any([options.signal, ownDeadline]) : ownDeadline;
       const startedAt = this.runtime.now();
       return this.runtime.fetch(target, { ...options, credentials: 'omit', redirect: 'error', signal }).then(response => {

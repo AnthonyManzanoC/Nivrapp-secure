@@ -36,7 +36,7 @@ export function apiFailoverInterceptor(req: HttpRequest<unknown>, next: HttpHand
         if (event.ok) pool.reportSuccess(url);
       }
     }));
-    return limited ? response.pipe(timeout({ each: network.readTimeoutMs() })) : response;
+    return limited ? response.pipe(timeout({ each: network.requestTimeoutMs(req.method, path) })) : response;
   };
   return from(pool.prepareForRequest()).pipe(switchMap(() => {
     const target = pool.rewrite(req.url);

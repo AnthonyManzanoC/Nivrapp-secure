@@ -33,6 +33,15 @@ describe('bounded network policy', () => {
     hints = { effectiveType: 'slow-2g' };
     expect(network.readTimeoutMs()).toBe(120000);
   });
+  it('allows a bounded cold start only for non-replayable authentication writes', () => {
+    for (const path of ['/auth/register', '/auth/register-private', '/auth/login', '/auth/refresh']) {
+      expect(network.requestTimeoutMs('POST', path)).toBe(75000);
+      expect(network.requestTimeoutMs('GET', path)).toBe(30000);
+    }
+    expect(network.requestTimeoutMs('POST', '/messages')).toBe(30000);
+    hints = { effectiveType: 'slow-2g' };
+    expect(network.requestTimeoutMs('POST', '/auth/refresh')).toBe(120000);
+  });
   it('adapts when NetworkInformation is absent and expires the observed penalty', () => {
     expect(network.readTimeoutMs()).toBe(30000);
     network.recordTimeout();

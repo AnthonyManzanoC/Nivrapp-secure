@@ -347,12 +347,7 @@ export class ChatService implements OnDestroy {
         this.applyChatCleared(event.payload);
       }
       if (event.type === 'conversation.inboxState') {
-        const value = event.payload as { userId?: string; conversationId?: string; state?: unknown; markedRead?: boolean } | null;
-        const userId = this.auth.session()?.user.id;
-        if (userId && value?.userId === userId && typeof value.conversationId === 'string'
-          && this.applyConversationInboxState(value.conversationId, value.state) && value.markedRead === true) {
-          void this.refreshAccountReadState(value.conversationId).catch(() => undefined);
-        }
+        this.applyConversationInboxEvent(event.payload);
       }
       if (event.type === 'conversation.created') {
         const conversation = this.applyLocalConversationState([event.payload as Conversation])[0];
@@ -1289,7 +1284,7 @@ export class ChatService implements OnDestroy {
     const internalSummary = options.internalCallSummary === INTERNAL_CALL_SUMMARY
       && !!options.clientMessageId?.startsWith('call-summary:')
       && !!validatedCallSummary(options.clientMessageId, payload, conversation.id);
-    const requireAccess = () => { if (!internalSummary) this.assertPrivateChatUnlocked(conversation.id); };
+    const requireAccess = () => { if (!internalSummary) this.assertPrivateChatUnlocked(conversation.id, options.queueManaged); };
     requireAccess();
     const context = this.captureSendContext();
     const identity = await bounded(this.auth.ensureDeviceIdentity());
@@ -1349,7 +1344,9 @@ export class ChatService implements OnDestroy {
       response = await firstValueFrom(options.queueManaged ? sending.pipe(timeout(Math.max(1, deadline - Date.now()))) : sending);
     } catch (error) {
       this.assertSendContext(context);
-      requireAccess();
+      // The outbox rechecks access before every attempt. Preserve the actual
+      // server verdict even if the user left the protected chat during HTTP.
+      if (!options.queueManaged) requireAccess();
       if (hybrid && (error as HttpErrorResponse).status === 404 && !(error as HttpErrorResponse).error?.code) throw Object.assign(new Error('Este servidor necesita completar la actualización del cifrado. El mensaje sigue pendiente.'), { retryable: true, code: 'ratchet_protocol_unavailable' });
       if (options.queueManaged || !this.isTransientMessageSendError(error)) {
         throw error;
@@ -1905,15 +1902,16 @@ export class ChatService implements OnDestroy {
     const expectedRevision = conversation.inboxState?.revision ?? 0;
     try {
       const route = '/conversations/' + encodeURIComponent(conversationId) + '/inbox-state';
-      const state = await firstValueFrom(this.api.put<ConversationInboxState>(route, { action, expectedRevision })
+      const state = await firstValueFrom(this.api.put<ConversationInboxState & { read?: unknown }>(route, { action, expectedRevision })
         .pipe(timeout(this.chatReadTimeoutMs())));
       if (!this.isSendContextCurrent(owner)) return;
       this.applyConversationInboxState(conversationId, state);
-      if (action === 'read') await this.refreshAccountReadState(conversationId).catch(() => undefined);
+      if (action === 'read') await this.reconcileInboxRead(conversationId, state.read);
     } catch (error) {
       if (!this.isSendContextCurrent(owner)) return;
       if (error instanceof HttpErrorResponse && error.status === 409) {
         this.applyConversationInboxState(conversationId, error.error);
+        void this.refreshAccountReadState(conversationId).catch(() => undefined);
         throw new Error('El estado del chat cambió en otro dispositivo. Vuelve a elegir la opción.');
       }
       if (error instanceof HttpErrorResponse && error.status === 404) {
@@ -1923,11 +1921,36 @@ export class ChatService implements OnDestroy {
     }
   }
 
+  private applyConversationInboxEvent(payload: unknown): void {
+    const value = payload as { userId?: string; conversationId?: string; state?: unknown; markedRead?: boolean; read?: unknown } | null;
+    const userId = this.auth.session()?.user.id;
+    if (!userId || value?.userId !== userId || typeof value.conversationId !== 'string'
+      || !value.conversationId || !this.validConversationInboxState(value.state)) return;
+    this.applyConversationInboxState(value.conversationId, value.state);
+    // Reminder revisions can overtake a read in transit. The reminder must
+    // never roll back, but evidence for an exact read remains valid.
+    if (value.markedRead === true) void this.reconcileInboxRead(value.conversationId, value.read);
+  }
+
+  private async reconcileInboxRead(conversationId: string, read: unknown): Promise<void> {
+    const evidence = read as { at?: string; messageIds?: unknown } | null;
+    const session = this.auth.session();
+    if (session && Array.isArray(evidence?.messageIds) && typeof evidence.at === 'string' && Number.isFinite(Date.parse(evidence.at))) {
+      const at = evidence.at;
+      this.recordAccountReadState(evidence.messageIds.slice(0, 256)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 64)
+        .map(messageId => ({ messageId, conversationId, userId: session.user.id, deviceId: session.device.id, at, opened: false })));
+    }
+    // Older hosts and large conversations still reconcile any remaining
+    // locally unread IDs. Never infer a read from a wall-clock cutoff.
+    await this.refreshAccountReadState(conversationId).catch(() => undefined);
+  }
+
   private applyConversationInboxState(conversationId: string, state: unknown): boolean {
     if (!this.validConversationInboxState(state)) return false;
     const conversation = this.conversations().find(item => item.id === conversationId);
     if (!conversation || state.revision <= (conversation.inboxState?.revision ?? -1)) return false;
-    const next = { ...conversation, inboxState: state };
+    const next = { ...conversation, inboxState: { markedUnread: state.markedUnread, revision: state.revision } };
     this.conversations.update(items => items.map(item => item.id === conversationId ? next : item));
     const accountKey = this.localAccountKey();
     if (accountKey) void this.history.putConversations(accountKey, [next]).catch(() => undefined);
@@ -4987,8 +5010,12 @@ export class ChatService implements OnDestroy {
     }
   }
 
-  private assertPrivateChatUnlocked(conversationId: string): void {
-    if (this.privateChats?.isLocked(conversationId)) throw new Error('Desbloquea el chat protegido antes de continuar.');
+  private assertPrivateChatUnlocked(conversationId: string, queued = false): void {
+    if (this.privateChats?.isLocked(conversationId) || (queued && this.privateChats?.appLock?.isContentLocked?.())) {
+      const error = new Error('Desbloquea el chat protegido antes de continuar.');
+      if (queued) Object.assign(error, { retryable: true, code: 'delivery_locked' });
+      throw error;
+    }
   }
 
   private async encryptedRecipients(

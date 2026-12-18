@@ -14,6 +14,7 @@ import { SignalrService } from './signalr.service';
 interface HistoryPage { messages: AccountHistoryEnvelope[]; next: string; hasMore: boolean; recent?: AccountHistoryEnvelope[]; }
 interface Scan { account: string; conversation: string; before?: string; beforeId?: string; complete: boolean; }
 interface SyncOwner { userId: string; deviceId: string; assert: () => void; }
+class UnreadableArchiveRows extends Error {}
 const PAGE_SIZE = 8;
 const MAX_PAGES_PER_TURN = 3;
 const MAX_PENDING_RECENT = 32;
@@ -46,6 +47,9 @@ export class AccountHistorySyncService implements OnDestroy {
   private retryAt=0;
   private nextRestoreAt = 0;
   private restoreComplete = false;
+  // Volatile look-ahead only. The durable checkpoint stays before the
+  // first unverified row, and each turn retries that page first.
+  private lookAhead?: { root: string; blockedAfter: string; after: string };
   private remoteRestoreRequested = false;
   private readonly recentRemoteIds = new Set<string>();
   private remoteRestoreTimer: number | null = null;
@@ -128,6 +132,7 @@ export class AccountHistorySyncService implements OnDestroy {
       this.retryAt = 0;
       this.nextRestoreAt = 0;
       this.restoreComplete = false;
+      this.lookAhead = undefined;
       this.remoteRestoreRequested = false;
       this.recentRemoteIds.clear();
       this.lastRestoreAt = 0;
@@ -196,8 +201,9 @@ export class AccountHistorySyncService implements OnDestroy {
     if (this.running?.scope === scope || now < this.retryAt) return;
     // A locally confirmed registration starts with no older archive.
     // A sibling update can still wake recovery immediately.
-    const freshlyRegistered = this.auth.isFirstUseOfNewAccount?.() && !this.remoteRestoreRequested;
-    const restoreDue = !freshlyRegistered && now >= this.nextRestoreAt;
+    const freshlyRegistered = this.auth.isFirstUseOfNewAccount?.() === true;
+    const noPriorHistory = freshlyRegistered && !this.remoteRestoreRequested && !this.lastRestoreAt;
+    const restoreDue = !noPriorHistory && now >= this.nextRestoreAt;
     const captureDue = this.queued.size > 0 || !freshlyRegistered && (!this.scanPrepared
       || this.scans.some(scan => !scan.complete) || now > this.scanAt + 5 * MINUTE);
     if (!restoreDue && !captureDue) return;
@@ -221,15 +227,27 @@ export class AccountHistorySyncService implements OnDestroy {
           this.remoteRestoreRequested = false;
           this.cancelRemoteRestoreTimer();
           this.lastRestoreAt = Date.now();
-          const restored = await this.restore(root, owner, this.restoreLatestOnWake); owner.assert();
+          let restored: boolean;
+          try {
+            restored = await this.restore(root, owner, this.restoreLatestOnWake);
+          } catch (error) {
+            owner.assert();
+            // Invalid old ciphertext must not also strand new, locally
+            // readable messages on the sending device. Only flush live
+            // work here, never bypass an HTTP failure or a changed owner.
+            if (error instanceof UnreadableArchiveRows && this.queued.size) await this.capture(owner, false);
+            throw error;
+          }
+          owner.assert();
           this.restoreLatestOnWake = false;
           this.restoreComplete = restored;
           this.nextRestoreAt = Date.now() + (restored ? MINUTE : REALTIME_RESTORE_INTERVAL);
           if (!restored || this.recentRemoteIds.size) this.remoteRestoreRequested = true;
         }
-        if (captureDue) await this.capture(owner);
+        if (captureDue) await this.capture(owner, !freshlyRegistered);
         owner.assert();
-        this.state.set((this.restoreComplete || freshlyRegistered) && this.scans.every(scan => scan.complete) && !this.queued.size ? 'ready' : 'syncing');
+        this.state.set((this.restoreComplete || noPriorHistory) && !this.remoteRestoreRequested
+          && this.scans.every(scan => scan.complete) && !this.queued.size ? 'ready' : 'syncing');
       });
     }catch(error){
       // Older API versions and offline dependencies keep P2P/history recovery intact; never declare success.
@@ -255,6 +273,7 @@ export class AccountHistorySyncService implements OnDestroy {
     let saved=await this.history.readRatchetState(owner.userId,key);owner.assert();
     const checkpoint=saved?.state as {v?:number;root?:string;cursor?:string}|undefined;
     let cursor=checkpoint?.v===1&&checkpoint.root===root&&validCursor(checkpoint.cursor)?checkpoint.cursor:'0';
+    let blockedAfter: string | undefined;
     for(let turn=0;turn<MAX_PAGES_PER_TURN;turn++){
       const recentIds = [...this.recentRemoteIds].slice(-PAGE_SIZE);
       const parameters = new URLSearchParams({ after: cursor });
@@ -275,33 +294,50 @@ export class AccountHistorySyncService implements OnDestroy {
       }
       // Reveal current messages before opening older archive rows. The priority
       // batch never changes the durable cursor or replaces a live message.
-      await this.importRows(recent, owner);
-      await this.importRows(page.messages, owner);
+      const recentOk = await this.importRows(recent, owner);
+      const pageOk = await this.importRows(page.messages, owner);
       owner.assert();
-      for (const id of recentIds) this.recentRemoteIds.delete(id);
+      if (recentOk) for (const id of recentIds) this.recentRemoteIds.delete(id);
+      if (!pageOk || !recentOk || blockedAfter !== undefined) {
+        blockedAfter ??= cursor;
+        const prior = this.lookAhead;
+        cursor = prior?.root === root && prior.blockedAfter === blockedAfter && BigInt(prior.after) > BigInt(page.next)
+          ? prior.after : page.next;
+        this.lookAhead = { root, blockedAfter, after: cursor };
+        if (page.hasMore) continue;
+        break;
+      }
+      this.lookAhead = undefined;
       if(page.next!==cursor){
         const revision=await this.history.commitRatchetState(owner.userId,key,saved?.revision??0,{v:1,root,cursor:page.next});owner.assert();
         saved={revision,state:{v:1,root,cursor:page.next}};cursor=page.next;
       }
       if(!page.hasMore)return true;
     }
+    if (blockedAfter !== undefined) throw new UnreadableArchiveRows('Hay mensajes del historial pendientes de verificar.');
     return false;
   }
-  private async importRows(rows: AccountHistoryEnvelope[], owner: SyncOwner): Promise<void> {
-    if (!rows.length) return;
+  private async importRows(rows: AccountHistoryEnvelope[], owner: SyncOwner): Promise<boolean> {
+    if (!rows.length) return true;
     const messages: ChatMessageVm[] = [];
     for (const row of rows) {
-      messages.push(await this.identity.openHistory(row));
+      // Authentication is independent per envelope. Reject only the
+      // unreadable copy, but hold the checkpoint for a future retry.
+      try { messages.push(await this.identity.openHistory(row)); }
+      catch { owner.assert(); continue; }
       owner.assert();
     }
-    await this.archive.importMessages(messages);
-    owner.assert();
-    for (const message of messages) this.remember(message.id);
+    if (messages.length) {
+      await this.archive.importMessages(messages);
+      owner.assert();
+      for (const message of messages) this.remember(message.id);
+    }
+    return messages.length === rows.length;
   }
 
-  private async capture(owner = this.owner()):Promise<void>{
+  private async capture(owner = this.owner(), includeScan = true):Promise<void>{
     if(this.scanPrepared&&Date.now()>this.scanAt+5*MINUTE&&this.scans.every(scan=>scan.complete))this.scanPrepared=false;
-    if(!this.scanPrepared){
+    if(includeScan && !this.scanPrepared){
       const accounts=[...new Set([owner.userId,...await this.history.accountKeysForUser(owner.userId)])].filter(key=>key===owner.userId||key.startsWith(owner.userId+':'));owner.assert();
       const scans:Scan[]=[];
       const previous=new Map(this.scans.map(scan=>[JSON.stringify([scan.account,scan.conversation]),scan]));
@@ -317,6 +353,7 @@ export class AccountHistorySyncService implements OnDestroy {
     for(let turn=0;turn<MAX_PAGES_PER_TURN;turn++){
       let messages=[...this.queued.values()].filter(message=>!this.uploaded.has(message.id)).slice(0,PAGE_SIZE);
       if(!messages.length){
+        if (!includeScan) return;
         const scan=this.scans.find(value=>!value.complete);if(!scan)return;
         const options={limit:PAGE_SIZE,before:scan.before,beforeId:scan.beforeId};
         const [primary,deliveries]=await Promise.all([this.history.conversationMessagesPage(scan.account,scan.conversation,options),this.history.conversationMessagesPage(scan.account,'ratchet-receipt:'+scan.conversation,options)]);owner.assert();

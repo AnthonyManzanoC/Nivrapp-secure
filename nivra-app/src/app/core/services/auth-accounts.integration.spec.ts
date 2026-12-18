@@ -100,6 +100,19 @@ describe('add-account production flow integration', () => {
     await deleteDB(databaseName);
   }, 30_000);
 
+  it('rechecks expiry after sleep without requiring a session change', () => {
+    const slot = auth.session();
+    const expiry = Date.parse(slot!.tokens.accessTokenExpiresAt!);
+    const now = spyOn(Date, 'now').and.returnValue(expiry - 300_000);
+    expect(auth.hasFreshAccessToken()).toBeTrue();
+    now.and.returnValue(expiry - 10_000);
+    expect(auth.hasFreshAccessToken()).toBeFalse();
+    expect(auth.hasFreshAccessToken(0)).toBeTrue();
+    now.and.returnValue(expiry + 86_400_000);
+    expect(auth.hasFreshAccessToken(0)).toBeFalse();
+    expect(auth.session()).toBe(slot);
+  });
+
   async function openAddForm(): Promise<void> {
     await auth.beginAddAccount();
     harness.detectChanges();

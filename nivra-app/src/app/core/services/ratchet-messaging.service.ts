@@ -25,7 +25,7 @@ interface ContentFrame { key: string; iv: string; ciphertext: string; }
 interface PendingSend { conversationId: string; payloadHash: string; payload: ChatPayload; body: ContentFrame; targetsHash?: string; recipients?: RecipientCipherRequest[]; }
 interface ApplicationState { v: 1; registrationId: number; peers: Record<string, Peer>; outgoing: Record<string, PendingSend>; confirmed: Record<string, { conversationId: string; serverId: string }>; reservations?: Record<string, { conversationId: string; requestId: string }>; }
 interface MessageHeader { v: 4; alg: typeof ALGORITHM; senderDeviceId: string; recipientDeviceId: string; identityKey: string; registrationId: number; binding?: Binding; local?: boolean; payloadIv?: string; payloadCiphertext?: string; payloadRef?: 'message'; }
-type PendingRatchetCode = 'ratchet_preparing' | 'ratchet_protocol_unavailable' | 'ratchet_queue_full' | 'recipient_keys_unavailable';
+type PendingRatchetCode = 'ratchet_preparing' | 'ratchet_protocol_unavailable' | 'ratchet_queue_full' | 'recipient_keys_unavailable' | 'ratchet_locked';
 // A local encryption prerequisite is not an HTTP 503 from the message server.
 const pendingRatchet = (message: string, code: PendingRatchetCode = 'ratchet_preparing'): Error =>
   Object.assign(new Error(message), { retryable: true, code });
@@ -102,11 +102,17 @@ export class RatchetMessagingService implements OnDestroy {
   }
   private owner() {
     const session = this.auth.session();
-    if (!session || this.appLock.isContentLocked()) throw Error('Desbloquea Nivra para abrir el cifrado del dispositivo.');
+    if (!session) throw Error('Desbloquea Nivra para abrir el cifrado del dispositivo.');
+    const locked = () => pendingRatchet('Desbloquea Nivra para abrir el cifrado del dispositivo.', 'ratchet_locked');
+    if (this.appLock.isContentLocked()) throw locked();
     const generation = this.generation;
     const sessionGeneration = this.auth.sessionGeneration?.();
     const scope = JSON.stringify([session.user.id, session.device.id]);
-    const assert = () => { const now = this.auth.session(); if (sessionGeneration !== this.auth.sessionGeneration?.() || generation !== this.generation || this.appLock.isContentLocked() || now?.user.id !== session.user.id || now.device.id !== session.device.id) throw Error('La cuenta o el dispositivo cambió.'); };
+    const assert = () => {
+      const now = this.auth.session();
+      if (sessionGeneration !== this.auth.sessionGeneration?.() || now?.user.id !== session.user.id || now.device.id !== session.device.id) throw Error('La cuenta o el dispositivo cambió.');
+      if (generation !== this.generation || this.appLock.isContentLocked()) throw locked();
+    };
     return { userId: session.user.id, deviceId: session.device.id, alias: session.user.alias, scope, assert };
   }
   async signDeviceContinuity(targetIdentity:string):Promise<string>{
@@ -316,8 +322,9 @@ export class RatchetMessagingService implements OnDestroy {
 
   /** New messages always use the hybrid ratchet; unavailable peers remain queued. */
   async encrypt(conversationId: string, clientMessageId: string, payload: ChatPayload, targets: RatchetTarget[], fileObjectId: string | null, ephemeral = false): Promise<RecipientCipherRequest[] | null> {
+    const owner = this.owner();
     return this.run(async () => {
-      const owner = this.owner();
+      owner.assert();
       if (!await this.enabled()) {
         throw pendingRatchet('El servidor está preparando el cifrado actualizado. El mensaje queda pendiente y se enviará automáticamente cuando esté disponible.', 'ratchet_protocol_unavailable');
       }

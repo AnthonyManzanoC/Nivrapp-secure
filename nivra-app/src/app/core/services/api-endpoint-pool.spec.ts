@@ -229,6 +229,33 @@ describe('API endpoint pool isolation and failover', () => {
     finishProbe(new Response('', { status: 503 })); flushMicrotasks();
   }));
 
+  it('does not tear down a working connection because an older readiness probe timed out', async () => {
+    build('', pin);
+    let release!: (response: Response) => void;
+    fetcher.and.callFake((url: string) => url.startsWith(primary)
+      ? new Promise<Response>(resolve => release = resolve) : Promise.resolve(mockStandbyResponse()));
+    const preparing = pool.prepare();
+    pool.reportSuccess(primary + '/sync/bootstrap');
+    release(new Response('', { status: 503 }));
+    await preparing;
+    expect(pool.current()).toBe(primary);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('can reach a cold standby after backoff instead of ignoring it for an entire minute', async () => {
+    build('', pin);
+    fetcher.and.rejectWith(new TypeError('cold start'));
+    expect(await pool.recover(primary + '/messages')).toBeFalse();
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(await pool.recover(primary + '/messages')).toBeFalse();
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    now += 2100;
+    fetcher.and.callFake(async () => mockStandbyResponse());
+    expect(await pool.recover(primary + '/messages')).toBeTrue();
+    expect(pool.current()).toBe(backup);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+  });
+
   it('uses successful serving traffic instead of repeatedly probing a healthy node', async () => {
     build(); await pool.prepare(); fetcher.calls.reset();
     now += 45000; pool.reportSuccess(primary + '/messages');

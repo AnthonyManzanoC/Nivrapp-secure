@@ -45,6 +45,7 @@ export class TextOutboxService {
   private prepareEntry?: (entry: QueuedText) => void;
   private abandonEntry?: (entry: QueuedText) => Promise<void>;
   private readonly running = new Map<string, string>();
+  private readonly wakeHints = new Map<string, { recipient: boolean; network: boolean }>();
   private readonly tasks = new Map<string, Promise<void>>();
   private readonly paused = new Map<string, number>();
   private readonly acknowledged = new Set<string>();
@@ -59,6 +60,7 @@ export class TextOutboxService {
       untracked(() => {
         if (scope === this.scope && generation === this.sessionGeneration) {
           if (!locked && this.needsStorageRecovery()) void this.recoverStorage();
+          else if (!locked) this.wake();
           return;
         }
         this.sessionGeneration = generation;
@@ -118,7 +120,7 @@ export class TextOutboxService {
       if (this.paused.has(`${scope}:${conversation.id}`)) throw new Error('Espera a que termine la acción del chat.');
       if (this.needsStorageRecovery()) throw new Error(this.storageError() || 'Desbloquea Nivra para abrir los mensajes pendientes.');
       if (this.entries().length + this.protectedRows >= 200) throw new Error('La cola tiene 200 mensajes pendientes. Espera o elimina uno antes de continuar.');
-      if (!this.allowed(entry)) throw new Error('Desbloquea el chat y comprueba los permisos antes de enviar.');
+      if (this.appLock.isContentLocked() || !this.allowed(entry)) throw new Error('Desbloquea el chat y comprueba los permisos antes de enviar.');
       this.prepareEntry?.(entry);
       entry.queueOrder = Math.max(Date.now() * 1000, ...this.entries().map(row => row.queueOrder + 1));
       // Bind routing and privacy metadata inside the already encrypted payload,
@@ -131,9 +133,14 @@ export class TextOutboxService {
     });
   }
   recipientReady(containsRecipient: (conversationId: string) => boolean): void {
-    this.entries.update(rows => rows.map(row => !row.blocked && row.retryAt > 0
-      && (row.lastFailure === 'recipient-keys' || row.lastFailure === 'encryption') && containsRecipient(row.conversationId)
-      ? { ...row, retryAt: 0 } : row));
+    this.entries.update(rows => rows.map(row => {
+      const attempt = this.wakeHints.get(row.id);
+      const waiting = !row.blocked && row.retryAt > 0
+        && (row.lastFailure === 'recipient-keys' || row.lastFailure === 'encryption');
+      if ((!attempt && !waiting) || !containsRecipient(row.conversationId)) return row;
+      if (attempt) attempt.recipient = true;
+      return waiting ? { ...row, retryAt: 0 } : row;
+    }));
     this.wake();
   }
 
@@ -299,11 +306,16 @@ export class TextOutboxService {
       });
       return;
     }
+    // A peer can publish its proof (or a phone can reconnect) before the
+    // previous request has even returned. Keep that hint through the disk write.
+    this.wakeHints.set(entry.id, { recipient: false, network: false });
     try {
       await this.sender!(structuredClone(entry));
     } catch (error) {
       await this.mutate(() => this.recordFailure(entry.id, scope, epoch, error));
       return;
+    } finally {
+      this.wakeHints.delete(entry.id);
     }
     await this.acknowledge(entry, scope, epoch);
   }
@@ -312,6 +324,10 @@ export class TextOutboxService {
     // The sender may have durably frozen a scheduled TTL before a failed HTTP attempt.
     const entry = this.entries().find(row => row.id === id);
     if (!entry) return;
+    // Access was interrupted. The durable original can be rechecked on
+    // unlock with the same ID, without touching a locked vault.
+    const code = (error as { code?: string })?.code;
+    if ((code === 'ratchet_locked' || code === 'delivery_locked') && (this.appLock.isContentLocked() || !this.allowed(entry))) return;
     const status = Number((error as { status?: number })?.status);
     const transient = status === 0 || [408, 425, 429, 500, 502, 503, 504].includes(status)
       || (error as Error)?.name === 'TimeoutError' || (error as { retryable?: boolean })?.retryable === true;
@@ -323,14 +339,15 @@ export class TextOutboxService {
       lastStatus: Number.isFinite(status) ? status : 0,
       retryAt: Date.now() + Math.max(Math.min(300000, Number.isFinite(hintedDelay) ? hintedDelay : 0),
         this.network.retryDelayMs(entry.attempts, 2000, 60000)) };
-    try {
-      await this.persist(scope, next);
-      if (epoch === this.epoch && !this.acknowledged.has(id)) this.entries.update(rows => rows.map(row => row.id === entry.id ? next : row));
-    } catch {
-      if (epoch === this.epoch && !this.acknowledged.has(id)) {
-        this.entries.update(rows => rows.map(row => row.id === entry.id ? { ...next, blocked: !transient, lastFailure: 'storage' } : row));
-      }
-    }
+    let saved = true;
+    try { await this.persist(scope, next); } catch { saved = false; }
+    if (epoch !== this.epoch || this.acknowledged.has(id)) return;
+    const hint = this.wakeHints.get(id);
+    const ready = hint?.recipient && (next.lastFailure === 'recipient-keys' || next.lastFailure === 'encryption');
+    const connected = hint?.network && next.lastStatus === 0 && next.lastFailure !== 'identity';
+    if (transient && !retryAfter && (ready || connected)) next.retryAt = 0;
+    if (!saved) next.lastFailure = 'storage';
+    this.entries.update(rows => rows.map(row => row.id === id ? next : row));
   }
   recoverStorage(): Promise<void> {
     if (!this.scope || this.recoveringStorage() || this.appLock.isContentLocked()
@@ -428,6 +445,7 @@ export class TextOutboxService {
   private resumeNetwork(): void {
     if (document.visibilityState === 'hidden') return;
     if (navigator.onLine !== false) {
+      for (const attempt of this.wakeHints.values()) attempt.network = true;
       this.entries.update(rows => rows.map(row => !row.blocked && row.lastStatus === 0 ? { ...row, retryAt: 0 } : row));
     }
     this.wake();

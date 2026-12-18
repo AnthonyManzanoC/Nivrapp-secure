@@ -18,6 +18,8 @@ describe('account read synchronization', () => {
     Object.assign(service, {
       auth: { session, sessionGeneration: () => 1 },
       privateChats: { isLocked: () => false },
+      conversations: signal([conversation]),
+      localAccountKey: () => null,
       messagesByConversation: signal({ chat: messages }),
       pendingHistoryEnvelopes: new Map(),
       readReceiptSentIds: new Set(),
@@ -36,6 +38,46 @@ describe('account read synchronization', () => {
     });
     return { service, session };
   }
+
+  it('applies a late mark-read event by exact ID before decrypt without undoing a newer reminder', () => {
+    const { service } = harness();
+    const newer = { markedUnread: true, revision: 3 };
+    const earlier = { ...event, state: { markedUnread: false, revision: 2 }, markedRead: true,
+      read: { messageIds: ['first'], at } };
+    service.applyConversationInboxEvent({ ...event, state: newer });
+    service.applyConversationInboxEvent({ ...earlier, userId: 'stranger' });
+    expect(service.accountReadEvidence.size).toBe(0);
+    service.applyConversationInboxEvent(earlier);
+    service.upsertMessage(message);
+    service.upsertMessage({ ...message, id: 'concurrent' });
+    const rows: ChatMessageVm[] = service.messagesByConversation().chat;
+    expect(service.isUnreadMessage(rows.find(row => row.id === 'first'))).toBeFalse();
+    expect(service.isUnreadMessage(rows.find(row => row.id === 'concurrent'))).toBeTrue();
+    expect(service.conversations()[0].inboxState).toEqual(newer);
+    expect(service.api.post).not.toHaveBeenCalled();
+  });
+
+  it('reconciles older servers even after the chat index already applied the same inbox revision', async () => {
+    const { service } = harness([message]);
+    const state = { markedUnread: false, revision: 6 };
+    service.applyConversationInboxState('chat', state);
+    service.applyConversationInboxEvent({ ...event, state, markedRead: true });
+    await Promise.resolve();
+    expect(service.api.post).toHaveBeenCalledOnceWith('/messages/sync/read-state', { messageIds: ['first'] });
+    expect(service.hasUnreadConversation(service.conversations()[0])).toBeFalse();
+  });
+
+  it('uses private evidence from the HTTP reply immediately and never persists it as reminder metadata', async () => {
+    const { service } = harness([{ ...message, deleteAfterRead: true }]);
+    const state = { revision: 1, markedUnread: false };
+    service.api.put = jasmine.createSpy().and.returnValue(of({ ...state, read: { messageIds: ['first'], at } }));
+    await service.setConversationUnread('chat', false);
+    expect(service.hasUnreadConversation(service.conversations()[0])).toBeFalse();
+    expect(service.conversations()[0].inboxState).toEqual(state);
+    expect(service.isViewOnceOpened(service.messagesByConversation().chat[0])).toBeFalse();
+    expect(service.api.post).not.toHaveBeenCalled();
+    expect(service.sendReceipt).not.toHaveBeenCalled();
+  });
 
   it('keeps pending history out of the unread badge and preserves the sibling receipt through recovery', () => {
     const { service } = harness([{ ...message, decryptError: true }]);

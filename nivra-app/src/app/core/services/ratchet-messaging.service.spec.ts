@@ -111,6 +111,22 @@ describe('actual application Double Ratchet delivery', () => {
     expect(await bob.service.decrypt(response(alice,packets,id),packets[1])).toEqual(payload);
   },30000);
 
+  it('pauses pending encryption across a lock and never opens it under another account', async () => {
+    const alice = await client('alice'), bob = await client('bob');
+    const payload = { type: 'text', text: 'Conservar en la cuenta original' };
+    const enabled = spyOn(alice.service, 'enabled').and.callThrough();
+    const interrupted = alice.service.encrypt('chat-test', 'first', payload, [alice.target], null);
+    alice.service.appLock.isContentLocked = () => true;
+    await expectAsync(interrupted).toBeRejectedWith(jasmine.objectContaining({ code: 'ratchet_locked', retryable: true }));
+    alice.service.appLock.isContentLocked = () => false;
+    const switched = alice.service.encrypt('chat-test', 'first', payload, [alice.target], null);
+    alice.service.auth.session = () => bob.owner;
+    await expectAsync(switched).toBeRejectedWithError('La cuenta o el dispositivo cambió.');
+    expect(enabled).not.toHaveBeenCalled();
+    expect(alice.saved.size).toBe(0);
+    expect(bob.saved.size).toBe(0);
+  });
+
   it('delivers the same queued text after an online first-contact device registers and supplies its proof', async () => {
     const alice = await client('alice-new'), bob = await client('bob-new');
     await alice.service.pump();

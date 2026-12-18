@@ -91,6 +91,17 @@ describe('transport failover request semantics', () => {
     tick(30001); flushMicrotasks();
     expect(recover).toHaveBeenCalledTimes(1); expect(next).toHaveBeenCalledTimes(2); expect(response).toBeInstanceOf(HttpResponse);
   }));
+  it('lets a cold registration finish without sending a duplicate account request', fakeAsync(() => {
+    const response = new Subject<HttpResponse<unknown>>();
+    const next = jasmine.createSpy('next').and.returnValue(response);
+    let registered = false;
+    void run(request('POST', '/auth/register'), next).then(() => registered = true);
+    tick(55000);
+    expect(recover).not.toHaveBeenCalled();
+    response.next(new HttpResponse({ body: {} })); flushMicrotasks();
+    expect(registered).toBeTrue();
+    expect(next).toHaveBeenCalledTimes(1);
+  }));
   it('releases a stalled small mutation without replaying its body', fakeAsync(() => {
     const next = jasmine.createSpy('next').and.returnValue(concat(of({ type: HttpEventType.Sent }), NEVER));
     let failed = false;

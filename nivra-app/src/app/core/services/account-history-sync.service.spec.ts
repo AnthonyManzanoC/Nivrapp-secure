@@ -59,6 +59,88 @@ describe('automatic account history recovery boundaries',()=>{
     expect(archive.importMessages).toHaveBeenCalledWith([message]);
   });
 
+  it('uploads a first message without scanning nonexistent older history, then enables catch-up normally', async () => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    service.auth.isFirstUseOfNewAccount = () => true;
+    service.syncScope();
+    service.queued.set(message.id, message);
+    await service.pump();
+    expect(api.post).toHaveBeenCalledOnceWith('/account/history-sync', { messages: [{ messageId: message.id }] });
+    expect(api.get).not.toHaveBeenCalled();
+    expect(history.conversations).not.toHaveBeenCalled();
+    expect(history.conversationMessagesPage).not.toHaveBeenCalled();
+    expect(service.state()).toBe('ready');
+    service.auth.isFirstUseOfNewAccount = () => false;
+    await service.pump();
+    expect(api.get).toHaveBeenCalledTimes(1);
+    expect(history.conversations).toHaveBeenCalledOnceWith('alice');
+  });
+
+  it('recovers valid siblings of a damaged signed row and uploads live work without skipping the damaged row', async () => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    const root = await createAccountIdentity('alice');
+    const good = { ...message, id: 'other_device', payload: { type: 'text', text: 'Desde la otra sesión' } };
+    const older = await sealAccountHistory(root, { ...message, id: 'older' });
+    const current = await sealAccountHistory(root, good);
+    const damaged = { ...older, signature: current.signature };
+    identity.historyRoot = async () => root.rootKey;
+    identity.openHistory.and.callFake((row: AccountHistoryEnvelope) => openAccountHistory(root, row));
+    api.get.and.returnValue(of({ messages: [damaged, current], next: '2', hasMore: false }));
+    service.syncScope();
+    service.queued.set(message.id, message);
+    await service.pump();
+    expect(archive.importMessages).toHaveBeenCalledOnceWith([jasmine.objectContaining({ id: good.id, payload: good.payload })]);
+    expect(history.commitRatchetState).not.toHaveBeenCalled();
+    expect(service.uploaded.has(older.messageId)).toBeFalse();
+    expect(service.state()).toBe('unavailable');
+    expect(api.post).toHaveBeenCalledOnceWith('/account/history-sync', { messages: [{ messageId: message.id }] });
+    expect(history.conversations).not.toHaveBeenCalled();
+    api.get.and.returnValue(of({ messages: [older, current], next: '2', hasMore: false }));
+    service.retryAt = 0;
+    await service.pump();
+    expect(service.uploaded.has(older.messageId)).toBeTrue();
+    expect(history.commitRatchetState.calls.mostRecent().args[3].cursor).toBe('2');
+    expect(service.state()).toBe('ready');
+  });
+
+  it('keeps later pages moving across bounded turns without checkpointing over a bad signature', async () => {
+    let repaired = false;
+    const requested: number[] = [];
+    api.get.and.callFake((path: string) => {
+      const after = Number(new URL(path, 'https://fixture.test').searchParams.get('after'));
+      requested.push(after);
+      return of({ messages: [{ messageId: 'msg_' + after }], next: String(after + 1), hasMore: after < 4 });
+    });
+    identity.openHistory.and.callFake(async (row: AccountHistoryEnvelope) => {
+      if (!repaired && row.messageId === 'msg_0') throw Error('invalid signature');
+      return { ...message, id: row.messageId };
+    });
+    await expectAsync(service.restore('root')).toBeRejected();
+    await expectAsync(service.restore('root')).toBeRejected();
+    expect(requested).toEqual([0, 1, 2, 0, 3, 4]);
+    expect([...service.uploaded]).toEqual(['msg_1', 'msg_2', 'msg_3', 'msg_4']);
+    expect(history.commitRatchetState).not.toHaveBeenCalled();
+    repaired = true;
+    expect(await service.restore('root')).toBeFalse();
+    expect(requested.slice(-3)).toEqual([0, 1, 2]);
+    expect(history.commitRatchetState.calls.allArgs().map((args: any[]) => args[3].cursor)).toEqual(['1', '2', '3']);
+    expect(service.lookAhead).toBeUndefined();
+  });
+
+  it('aborts both import and upload if the active account changes while opening a row', async () => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    service.syncScope();
+    service.queued.set(message.id, message);
+    identity.openHistory.and.callFake(async () => {
+      generation.set(2);
+      throw Error('La cuenta cambió');
+    });
+    await service.pump();
+    expect(archive.importMessages).not.toHaveBeenCalled();
+    expect(api.post).not.toHaveBeenCalled();
+    expect(history.commitRatchetState).not.toHaveBeenCalled();
+  });
+
   it('commits a lossless cursor only after verified decryption and authoritative guarded hydration',async()=>{
     const order:string[]=[];
     identity.openHistory.and.callFake(async()=>{order.push('decrypt');return message;});archive.importMessages.and.callFake(async()=>order.push('import'));
