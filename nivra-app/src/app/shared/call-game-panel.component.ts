@@ -26,6 +26,8 @@ export class CallGamePanelComponent {
   @Output() catalogue = new EventEmitter<void>();
   readonly questionCount = TRIVIA_QUESTION_COUNT;
   readonly columns = [0, 1, 2, 3, 4, 5, 6];
+  readonly rows = [0, 1, 2, 3, 4, 5];
+  private lastPlay?: { key: string; time: number };
   readonly choices: Array<{ kind: CallGameKind; title: string; symbol: string; description: string }> = [
     { kind: 'tic-tac-toe', title: '3 en raya', symbol: '× ○', description: 'Forma una línea antes que tu rival.' },
     { kind: 'connect-four', title: '4 en línea', symbol: '● ●', description: 'Deja caer fichas y conecta cuatro.' },
@@ -41,6 +43,15 @@ export class CallGamePanelComponent {
   readonly isExtendedCallGame = isExtendedCallGame;
 
   remaining(): number { return this.state?.board.filter(cell => cell === null).length ?? 0; }
+  discCount(player: string): number { return this.state?.board.filter(cell => cell === player).length ?? 0; }
+
+  columnLabel(column: number): string {
+    const board = this.state?.board;
+    if (!board) return '';
+    const pieces = this.rows.map(row => board[row * 7 + column]).filter(Boolean).reverse();
+    const contents = pieces.length ? 'Desde abajo: ' + pieces.map(id => this.label(id)).join(', ') : 'Vacía';
+    return (board[column] ? 'Columna llena ' : 'Dejar ficha en columna ') + (column + 1) + '. ' + contents;
+  }
   readonly dotsCells = Array.from({length:25}, (_, index) => {
     const row = Math.floor(index / 5), col = index % 5;
     return row % 2 === 0 && col % 2 === 0 ? {kind:'dot',index:-1}
@@ -51,7 +62,10 @@ export class CallGamePanelComponent {
 
   legalMove(index: number): boolean {
     const s = this.state;
-    if (!s || s.board[index] !== null) return false;
+    if (!s || !Number.isInteger(index) || s.kind === 'trivia') return false;
+    if (s.kind === 'take-away') return index >= 1 && index <= 3 && index <= this.remaining();
+    if (s.board[index] !== null || (s.kind === 'dots-boxes' && index >= 12) ||
+        (s.kind === 'connect-four' && index >= this.columns.length)) return false;
     if (s.kind !== 'reversi') return true;
     return reversiFlips(s.board, index, this.currentUserId, s.playerIds.find(id => id !== this.currentUserId) || '').length > 0;
   }
@@ -105,13 +119,27 @@ export class CallGamePanelComponent {
   }
 
   move(index: number): void {
-    if (!this.state || !this.transportReady || !this.myTurn()) { return; }
+    if (!this.state || !this.transportReady || !this.myTurn() || !this.hasJoined() ||
+        !this.legalMove(index) || this.duplicatePlay(this.state)) return;
     this.action.emit({ type: 'move', gameId: this.state.id, expectedRevision: this.state.revision, index });
   }
 
   answer(optionIndex: number): void {
-    if (!this.state || !this.transportReady || !this.hasJoined() || this.hasAnswered() || this.state.status !== 'playing') { return; }
+    if (!this.state || !this.transportReady || !this.hasJoined() || this.hasAnswered() || this.state.status !== 'playing' ||
+        this.state.kind !== 'trivia' || !this.state.question || !Number.isInteger(optionIndex) ||
+        optionIndex < 0 || optionIndex >= this.state.question.options.length || this.duplicatePlay(this.state)) return;
     this.action.emit({ type: 'answer', gameId: this.state.id, expectedRevision: this.state.revision, optionIndex,
       round: this.state.round, questionIndex: this.state.questionIndex });
+  }
+
+  // A peer can answer the same question while our own response is still in flight.
+  // Suppress accidental double taps, but let a lost packet be retried.
+  private duplicatePlay(state: CallGameState): boolean {
+    const key = JSON.stringify([state.id, this.currentUserId, state.round, state.kind,
+      state.kind === 'trivia' ? state.questionIndex : state.revision]);
+    const time = performance.now();
+    if (this.lastPlay?.key === key && time - this.lastPlay.time < 600) return true;
+    this.lastPlay = { key, time };
+    return false;
   }
 }

@@ -325,6 +325,58 @@ describe('mobile tab swipe navigation', () => {
     expect(navigation).toHaveBeenCalledOnceWith('/app/world', { replaceUrl: true });
   });
 
+  it('keeps an accepted swipe when a second touch lands before Ionic finishes closing the row', async () => {
+    const row = host.querySelector<HTMLIonItemSlidingElement>('ion-item-sliding')!;
+    const item = row.querySelector<HTMLElement>('.row-target')!;
+    let finish!: () => void;
+    row.close = () => new Promise<void>(resolve => finish = resolve);
+    touch('touchstart', 320, 200, item); touch('touchmove', 90, 200, item); touch('touchend', 90, 200, item);
+    await Promise.resolve();
+    const preview = host.querySelector('[data-tab-preview="/app/world"]');
+    expect(preview).not.toBeNull();
+    touch('touchstart', 200);
+    expect(touch('touchend', 200).defaultPrevented).toBeTrue();
+    expect(host.querySelector('[data-tab-preview]')).toBe(preview);
+    finish(); await settle();
+    expect(navigation).toHaveBeenCalledOnceWith('/app/world', { replaceUrl: true });
+    expect(host.querySelector('[data-tab-preview]')).toBeNull();
+  });
+
+  it('accepts a fresh gesture after resume and ignores the old row close when it eventually resolves', async () => {
+    const row = host.querySelector<HTMLIonItemSlidingElement>('ion-item-sliding')!;
+    const item = row.querySelector<HTMLElement>('.row-target')!;
+    const pending: Array<() => void> = [];
+    row.close = () => new Promise<void>(resolve => pending.push(resolve));
+    const begin = () => {
+      touch('touchstart', 320, 200, item); touch('touchmove', 90, 200, item); touch('touchend', 90, 200, item);
+    };
+    begin(); await Promise.resolve();
+    visibility.and.returnValue('hidden'); document.dispatchEvent(new Event('visibilitychange'));
+    expect(host.querySelector('[data-tab-preview]')).toBeNull();
+    visibility.and.returnValue('visible'); document.dispatchEvent(new Event('visibilitychange'));
+    begin(); await Promise.resolve();
+    expect(pending.length).toBe(2);
+    const current = host.querySelector('[data-tab-preview="/app/world"]');
+    expect(current).not.toBeNull();
+    pending[0](); await Promise.resolve(); await Promise.resolve();
+    expect(navigation).not.toHaveBeenCalled();
+    expect(host.querySelector('[data-tab-preview]')).toBe(current);
+    pending[1](); await settle();
+    expect(navigation).toHaveBeenCalledOnceWith('/app/world', { replaceUrl: true });
+    expect(host.querySelector('[data-tab-preview]')).toBeNull();
+  });
+
+  it('accepts an intentional touch on the new tab immediately after the swipe', async () => {
+    const now = spyOn(performance, 'now').and.returnValue(1000);
+    await swipe(320, 50);
+    expect(router.url).toBe('/app/world');
+    now.and.returnValue(1080);
+    touch('touchstart', 150); touch('touchend', 150);
+    const click = new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 });
+    target.dispatchEvent(click);
+    expect(click.defaultPrevented).toBeFalse();
+  });
+
   it('coexists with real Ionic row options without activating an action or closing a short row gesture', async () => {
     fixture.destroy();
     const ionic = TestBed.createComponent(IonicSwipeHost); ionic.detectChanges(); await ionic.whenStable();

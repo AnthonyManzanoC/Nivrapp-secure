@@ -1047,6 +1047,81 @@ describe('call session isolation', () => {
     expect(service.error()).toContain('No se pudo confirmar');
   });
 
+  it('does not log a delayed hangup in the next session, including returning to the same account', async () => {
+    const generation = signal(1);
+    (service as any).auth.sessionGeneration = generation;
+    const summary = spyOn<any>(service, 'recordCallSystemOnce').and.resolveTo();
+    for (const failed of [false, true]) {
+      const response = new Subject<CallSession>();
+      api.post.and.returnValue(response);
+      service.activeCall.set(invitation);
+      const pending = service.end();
+      generation.update(value => value + 2);
+      if (failed) response.error({ status: 0 });
+      else response.next({ ...invitation, status: 'Ended' });
+      await pending;
+      expect(service.error()).toBe('');
+    }
+    expect(summary).not.toHaveBeenCalled();
+    expect((service as any).addHistory).not.toHaveBeenCalled();
+  });
+
+  it('never releases a new call action when an old room end response arrives', async () => {
+    const response = new Subject<CallSession>();
+    api.post.and.returnValue(response);
+    const group = { ...invitation, isGroupRoom: true, status: 'Active', initiatorUserId: 'me' };
+    service.activeCall.set(group); service.phase.set('connected');
+    const summary = spyOn<any>(service, 'recordCallSystemOnce').and.resolveTo();
+    const pending = service.endGroupForEveryone();
+    expect(api.post).toHaveBeenCalledTimes(1);
+    (service as any).cleanup({ remember: false });
+    service.activeCall.set({ ...invitation, id: 'new-call' });
+    (service as any).callActionInFlight = true;
+    response.next({ ...group, status: 'Ended' }); await pending;
+    expect(service.activeCall()?.id).toBe('new-call');
+    expect((service as any).callActionInFlight).toBeTrue();
+    expect(summary).not.toHaveBeenCalled();
+    expect((service as any).addHistory).not.toHaveBeenCalled();
+  });
+
+  it('does not send a delayed group leave from a different account', async () => {
+    service.activeCall.set({ ...invitation, isGroupRoom: true, status: 'Active' });
+    let finish!: () => void;
+    spyOn<any>(service, 'sendCallSignal').and.returnValue(new Promise<void>(resolve => finish = resolve));
+    const pending = service.end();
+    (service as any).auth.session.set({ user: { id: 'other' }, device: { id: 'other-device' } });
+    finish(); await pending;
+    expect(api.post).not.toHaveBeenCalled();
+    expect((service as any).addHistory).not.toHaveBeenCalled();
+  });
+
+  it('isolates fresh call history from unowned global entries and keeps the durable store on cache failure', () => {
+    const read = spyOn(Storage.prototype, 'getItem').and.callFake(key => key === 'nivra.callHistory' ? JSON.stringify([invitation]) : null);
+    expect((service as any).loadHistory()).toEqual([]);
+    expect(read).not.toHaveBeenCalledWith('nivra.callHistory');
+    spyOn(Storage.prototype, 'setItem').and.throwError('QuotaExceededError');
+    const durable = spyOn(TestBed.inject(LocalHistoryService), 'putCalls').and.resolveTo();
+    expect(() => (service as any).saveHistory([invitation])).not.toThrow();
+    expect(durable).toHaveBeenCalledWith('me', [invitation]);
+  });
+
+  it('does not ring, claim or resume a missed or rejected call when endedAt was omitted', async () => {
+    const claim = spyOn<any>(service, 'claimCall').and.resolveTo(true);
+    const hint = JSON.stringify({ userId: 'me', callId: invitation.id });
+    spyOn(Storage.prototype, 'getItem').and.callFake(key => key === 'nivra.callRecoveryHint' ? hint : null);
+    spyOn(Storage.prototype, 'removeItem');
+    for (const status of ['Missed', 'Rejected', 'Busy', 'Failed', 'Canceled', 'Cancelled']) {
+      const stale = { ...invitation, status };
+      api.get.and.returnValue(of(stale));
+      await (service as any).receiveIncoming(stale);
+      await (service as any).restoreCallRecoveryHint('me');
+      await service.rejoin(stale.id);
+      expect(service.activeCall()).toBeNull();
+      expect(service.resumableCall()).toBeNull();
+    }
+    expect(claim).not.toHaveBeenCalled();
+  });
+
   it('keeps a just-answered call when the server refuses its late ring timeout', async () => {
     const outgoing = { ...invitation, initiatorUserId: 'me' };
     api.post.and.returnValue(of({ ...outgoing, status: 'Active' }));

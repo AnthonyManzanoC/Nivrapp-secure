@@ -112,6 +112,7 @@ export class CallsPage {
   private actionAfterDismiss: { account: string; callId: string; run: () => void } | null = null;
   private audioRouteCallId: string | null = null;
   callExitBusy = false;
+  private exitRevision = 0;
   private exitCallId: string | null = null;
   get callQuery(): string { return this.searchQuery(); }
   set callQuery(value: string) { this.searchQuery.set(value); this.historyLimit.set(40); }
@@ -216,7 +217,9 @@ export class CallsPage {
         this.pinnedParticipantId = this.calls.activeCall()?.type === 'Video' ? this.calls.activeScreenShareStreamId() : null;
         this.callQuery = '';
         this.historyFilter.set('all');
-        if (this.exitModalOpen && callId !== this.exitCallId) this.closeExitModal();
+        this.exitRevision++;
+        this.callExitBusy = false;
+        this.closeExitModal();
         if (this.audioRoutesOpen && callId !== this.audioRouteCallId) this.closeAudioRoutes();
         this.revealCallChrome();
       });
@@ -374,16 +377,17 @@ export class CallsPage {
   }
 
   async endActive(): Promise<void> {
-    if (this.callExitBusy) return;
+    const call = this.calls.activeCall();
+    if (!call || this.callExitBusy || !this.pageActive) return;
     this.videoSwapped = false;
     this.pinnedParticipantId = null;
     this.revealCallChrome();
-    if (this.calls.isGroupCall(this.calls.activeCall()) && this.calls.canEndGroupForEveryone()) {
-      this.exitCallId = this.calls.activeCall()?.id ?? null;
+    if (this.calls.isGroupCall(call) && this.calls.canEndGroupForEveryone()) {
+      this.exitCallId = call.id;
       this.exitModalOpen = true;
       return;
     }
-    await this.leaveActive();
+    await this.runExitAction(() => this.calls.end(call.id));
   }
 
   closeExitModal(): void {
@@ -393,18 +397,27 @@ export class CallsPage {
   }
 
   async leaveActive(): Promise<void> {
-    if (this.callExitBusy) return;
-    const callId = this.exitCallId ?? this.calls.activeCall()?.id;
-    this.callExitBusy = true;
-    try { await this.calls.end(callId); }
-    finally { this.callExitBusy = false; this.closeExitModal(); }
+    const callId = this.exitCallId;
+    if (!this.exitModalOpen || !callId || this.calls.activeCall()?.id !== callId) return;
+    await this.runExitAction(() => this.calls.end(callId));
   }
 
   async endForEveryone(): Promise<void> {
-    if (this.callExitBusy || !this.exitCallId || this.calls.activeCall()?.id !== this.exitCallId || !this.calls.canEndGroupForEveryone()) return;
+    if (!this.exitModalOpen || !this.exitCallId || this.calls.activeCall()?.id !== this.exitCallId || !this.calls.canEndGroupForEveryone()) return;
+    await this.runExitAction(() => this.calls.endGroupForEveryone());
+  }
+
+  private async runExitAction(run: () => Promise<void>): Promise<void> {
+    if (this.callExitBusy || !this.pageActive) return;
+    const revision = ++this.exitRevision;
     this.callExitBusy = true;
-    try { await this.calls.endGroupForEveryone(); }
-    finally { this.callExitBusy = false; this.closeExitModal(); }
+    try { await run(); }
+    finally {
+      if (revision === this.exitRevision) {
+        this.callExitBusy = false;
+        this.closeExitModal();
+      }
+    }
   }
 
   async toggleScreenShare(): Promise<void> {

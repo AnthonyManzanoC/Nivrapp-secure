@@ -126,6 +126,108 @@ describe('Chats actions and scoped search', () => {
     expect(chat.searchPeople).not.toHaveBeenCalled();
   }));
 
+  it('matches a known alias and Nivra number offline without indexing protected or group members', () => {
+    chat.conversationProfile = jasmine.createSpy().and.returnValue({ alias: 'sofia', nivraNumber: '481032' });
+    (page as any).privateChats = { isProtected: (id: string) => id === 'archived' };
+    page.setSearchScope('chats');
+    for (const term of ['@sofia', 'SOFÍA', '481032']) {
+      page.onSearchChange(term);
+      expect(page.matchingConversations().map(item => item.id)).toEqual(['family']);
+    }
+    chat.isGroup = () => true;
+    expect(page.matchingConversations()).toEqual([]);
+    expect(chat.searchPeople).not.toHaveBeenCalled();
+  });
+
+  it('keeps the chosen search scope visible after keyboard deletion or whitespace and clears it when leaving', fakeAsync(() => {
+    page.onSearchFocus();
+    page.setSearchScope('people');
+    page.onSearchChange('name');
+    page.onSearchChange('   ');
+    expect(page.showRecentSearches).toBeTrue();
+    expect(page.recentCollapsed).toBeFalse();
+    expect(page.searchScope).toBe('people');
+    page.onSearchChange('other');
+    page.ionViewWillLeave();
+    tick(500);
+    expect(chat.searchPeople).not.toHaveBeenCalled();
+    expect(page.searchScope).toBe('all');
+    expect(page.query).toBe('');
+    expect(page.showRecentSearches).toBeFalse();
+  }));
+
+  it('submits the latest value immediately and avoids a second request when the debounce would fire', fakeAsync(() => {
+    page.onSearchChange('ma');
+    page.onSearchChange('maría');
+    page.submitSearch(new KeyboardEvent('keydown', { key: 'Enter' }));
+    expect(chat.searchPeople).toHaveBeenCalledOnceWith('maría');
+    tick(500);
+    expect(chat.searchPeople).toHaveBeenCalledTimes(1);
+    expect(page.searching).toBeFalse();
+  }));
+
+  it('handles Android back only on the active chat list and below Ionic overlay priority', () => {
+    const register = jasmine.createSpy('register');
+    const back = new CustomEvent('ionBackButton', { detail: { register } });
+    page.onSearchFocus();
+    router.url = '/app/contacts';
+    page.onChatBack(back);
+    router.url = '/app/chats/family';
+    page.onChatBack(back);
+    expect(register).not.toHaveBeenCalled();
+    router.url = '/app/chats?from=home';
+    page.onChatBack(back);
+    expect(register).toHaveBeenCalledOnceWith(10, jasmine.any(Function));
+    register.calls.mostRecent().args[1]();
+    expect(page.showRecentSearches).toBeFalse();
+    page.onChatBack(back);
+    expect(register).toHaveBeenCalledTimes(1);
+  });
+
+  it('cannot reopen a dismissed search or overwrite a later choice when a delayed create returns', async () => {
+    const pending = deferred<any>();
+    chat.createDirectConversation.and.returnValues(pending.promise, Promise.resolve({ id: 'newer' }));
+    page.onSearchFocus();
+    const first = page.startConversation({ id: 'first', alias: 'first' } as any);
+    page.closeSearch();
+    expect(page.startingPersonId).toBe('');
+    page.onSearchFocus();
+    await page.startConversation({ id: 'second', alias: 'second' } as any);
+    pending.resolve({ id: 'older' });
+    await first;
+    expect(router.navigate).toHaveBeenCalledOnceWith(['/app/chats', 'newer']);
+    expect(page.recentSearches.map(person => person.id)).toEqual(['second']);
+  });
+
+  it('never selects a canceled, superseded or previous-account chat after navigation finishes', async () => {
+    chat.selectConversation = jasmine.createSpy('select');
+    const pending = deferred<boolean>();
+    const previous = deferred<boolean>();
+    router.navigate.and.returnValues(Promise.resolve(false), pending.promise, Promise.resolve(true), previous.promise);
+    await page.openConversation('canceled');
+    const older = page.openConversation('older');
+    await page.openConversation('current');
+    pending.resolve(true);
+    await older;
+    const stale = page.openConversation('before-switch');
+    auth.sessionGeneration.set(1);
+    previous.resolve(true);
+    await stale;
+    expect(chat.selectConversation).toHaveBeenCalledOnceWith('current');
+  });
+
+  it('starts each account in All and ignores malformed or repeated recent entries', () => {
+    page.setSearchScope('people');
+    localStorage.setItem('nivra_recent_searches.ux-other', JSON.stringify([
+      null, { id: 'empty' }, { id: 'shape', alias: 'x', displayName: {} },
+      { id: 'valid', alias: 'sofia' }, { id: 'valid', alias: 'duplicate' },
+    ]));
+    auth.session.set({ user: { id: 'ux-other', alias: 'other' }, device: { id: 'other-device' } });
+    TestBed.flushEffects();
+    expect(page.recentSearches.map(person => person.alias)).toEqual(['sofia']);
+    expect(page.searchScope).toBe('all');
+  });
+
   it('requires confirmation for bulk deletion and stops before the next chat when the account changes', async () => {
     page.selectedChatIds.set(new Set(['family', 'archived']));
     await page.runBulkChatAction('delete');

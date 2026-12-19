@@ -82,6 +82,8 @@ interface LiveKitPublicationLike {
 const CALL_RING_TIMEOUT_MS = 45_000;
 const VIDEO_UPGRADE_RESPONSE_TIMEOUT_MS = 30_000;
 const CALL_RECOVERY_HINT_KEY = 'nivra.callRecoveryHint';
+const TERMINAL_CALL_STATUSES = new Set(['Ended', 'Rejected', 'Cancelled', 'Canceled', 'Missed', 'Busy', 'Failed']);
+const isTerminalCall = (call: CallSession): boolean => Boolean(call.endedAt) || TERMINAL_CALL_STATUSES.has(call.status);
 const MAX_ICE_RESTART_ATTEMPTS = 3;
 const MAX_PENDING_ICE_CANDIDATES = 128;
 const CALL_SIGNAL_POLL_MS = 1_500;
@@ -677,21 +679,19 @@ export class CallsService implements OnDestroy {
       return;
     }
     if (activeBeforeEnd?.id !== callId) { return; }
+    const scope = this.callAccountScope();
     this.cleanup({ remember: false });
     try {
-    const call = await firstValueFrom(this.api.post<CallSession>(`/calls/${encodeURIComponent(callId)}/end`, { clientSessionId: this.callSignalSessionId }));
-    const callLog = {
-      ...(activeBeforeEnd?.id === call.id ? activeBeforeEnd : {}),
-      ...call,
-      endedAt: call.endedAt || new Date().toISOString(),
-    };
-    await this.recordCallSystemOnce(callLog, 'call-ended', this.durationMsForCall(callLog));
-    this.forgetGroupRoom(callLog);
-    if (call.id === this.activeCall()?.id) {
-      this.cleanup({ remember: false });
-    }
-    this.addHistory(call);
+      const call = await firstValueFrom(this.api.post<CallSession>(`/calls/${encodeURIComponent(callId)}/end`, { clientSessionId: this.callSignalSessionId }));
+      // Release media immediately, but never let a delayed acknowledgement write
+      // the previous user's history, send a chat summary, or close a new call.
+      if (scope !== this.callAccountScope() || call.id !== callId) return;
+      const callLog = { ...activeBeforeEnd, ...call, endedAt: call.endedAt || new Date().toISOString() };
+      this.forgetGroupRoom(callLog);
+      this.addHistory(callLog);
+      await this.recordCallSystemOnce(callLog, 'call-ended', this.durationMsForCall(callLog));
     } catch {
+      if (scope !== this.callAccountScope()) return;
       this.addHistory({ ...activeBeforeEnd, status: 'Ended', endedAt: new Date().toISOString() });
       if (!this.activeCall()) {
         this.error.set('La llamada se cerró en este dispositivo. No se pudo confirmar el cierre con el servidor.');
@@ -708,19 +708,21 @@ export class CallsService implements OnDestroy {
   async endGroupForEveryone(): Promise<void> {
     const call = this.activeCall();
     if (!call || !this.canEndGroupForEveryone() || this.callActionInFlight) return;
+    const current = this.currentCallGuard(call);
     this.callActionInFlight = true;
     try {
       const ended = await firstValueFrom(this.api.post<CallSession>(`/calls/${encodeURIComponent(call.id)}/end`, {
         clientSessionId: this.callSignalSessionId, reason: 'end-for-all',
       }));
+      if (!current() || ended.id !== call.id) return;
       this.forgetGroupRoom(ended);
-      if (this.activeCall()?.id === call.id) this.cleanup({ remember: false });
+      this.cleanup({ remember: false });
       this.addHistory(ended);
       await this.recordCallSystemOnce(ended, 'call-ended', this.durationMsForCall(ended));
     } catch (error) {
-      if (this.activeCall()?.id === call.id) this.error.set(error instanceof Error ? error.message : 'No se pudo finalizar la sala. Inténtalo otra vez.');
+      if (current()) this.error.set(error instanceof Error ? error.message : 'No se pudo finalizar la sala. Inténtalo otra vez.');
     } finally {
-      this.callActionInFlight = false;
+      if (current()) this.callActionInFlight = false;
     }
   }
 
@@ -746,7 +748,7 @@ export class CallsService implements OnDestroy {
     const call = await firstValueFrom(this.api.get<CallSession>(`/calls/${encodeURIComponent(callId)}`));
     if (!isCurrent() || this.activeCall()) return;
     if (incomingOnly && (call.initiatorUserId === session.user.id || !call.participantUserIds?.includes(session.user.id))) return;
-    if (call.status === 'Ended' || call.endedAt) {
+    if (isTerminalCall(call)) {
       this.addHistory(call);
       return;
     }
@@ -1100,7 +1102,7 @@ export class CallsService implements OnDestroy {
       const call = await firstValueFrom(this.api.get<CallSession | null>(`/calls/active/${encodeURIComponent(id)}`));
       if (!current()) return null;
       if ((this.groupRoomRevisions.get(id) ?? 0) !== revision) return this.activeGroupRoomForConversation(id);
-      if (!call || call.status === 'Ended' || call.endedAt) {
+      if (!call || isTerminalCall(call)) {
         this.forgetGroupRoom({ id: '', conversationId: id, groupId: id } as CallSession);
         return null;
       }
@@ -1810,7 +1812,7 @@ export class CallsService implements OnDestroy {
     if (!current?.id || !nextCall?.id || current.id !== nextCall.id) {
       return;
     }
-    if (nextCall.endedAt || ['Ended','Missed','Rejected','Busy','Cancelled','Canceled'].includes(nextCall.status)) {
+    if (isTerminalCall(nextCall)) {
       const waiting = this.isWaitingForAnswer();
       const incoming = current.initiatorUserId !== this.currentUserId();
       const kind = nextCall.status === 'Busy' ? 'busy' : nextCall.status === 'Rejected' ? 'rejected' : 'missed';
@@ -2044,7 +2046,7 @@ export class CallsService implements OnDestroy {
   }
 
   private async receiveIncoming(call: CallSession): Promise<void> {
-    if (!call?.id || call.status === 'Ended' || call.endedAt || this.dismissedCallIds.has(call.id)) {
+    if (!call?.id || isTerminalCall(call) || this.dismissedCallIds.has(call.id)) {
       return;
     }
     const currentUserId = this.currentUserId();
@@ -2169,7 +2171,7 @@ export class CallsService implements OnDestroy {
         clientSessionId: this.callSignalSessionId,
       }));
       if (!isCurrent()) return;
-      if (resumed.endedAt || resumed.status === 'Ended') {
+      if (isTerminalCall(resumed)) {
         this.resumableCall.set(null);
         this.error.set('La llamada ya finalizó.');
         return;
@@ -2220,8 +2222,7 @@ export class CallsService implements OnDestroy {
       }
       const call = await firstValueFrom(this.api.get<CallSession>(`/calls/${encodeURIComponent(callId)}`)).catch(() => null);
       if (!isCurrent() || this.activeCall() || !call || call.initiatorUserId === session.user.id
-        || !call.participantUserIds?.includes(session.user.id) || call.endedAt
-        || ['Ended', 'Rejected', 'Cancelled', 'Canceled', 'Missed', 'Busy', 'Failed'].includes(call.status)) return;
+        || !call.participantUserIds?.includes(session.user.id) || isTerminalCall(call)) return;
       if (this.ownedElsewhere(call)) this.resumableCall.set(call);
       else await this.receiveIncoming(call);
       if (this.activeCall()?.id === callId && this.phase() === 'ringing' && event.showQuickReplies) this.quickRepliesOpen.set(true);
@@ -2333,19 +2334,17 @@ export class CallsService implements OnDestroy {
     let hint: { userId?: string; callId?: string } | null = null;
     try {
       hint = JSON.parse(localStorage.getItem(CALL_RECOVERY_HINT_KEY) || 'null');
-    } catch {
-      localStorage.removeItem(CALL_RECOVERY_HINT_KEY);
-    }
-    if (!hint?.callId || hint.userId !== userId) {
-      if (hint?.userId !== userId) localStorage.removeItem(CALL_RECOVERY_HINT_KEY);
-      return;
-    }
+      if (!hint?.callId || hint.userId !== userId) {
+        if (hint) localStorage.removeItem(CALL_RECOVERY_HINT_KEY);
+        return;
+      }
+    } catch { return; }
     const lookup = JSON.stringify([scope, hint.callId]);
     this.recoveryLookupInFlight = lookup;
     try {
       const call = await firstValueFrom(this.api.get<CallSession>(`/calls/${encodeURIComponent(hint.callId)}`));
       if (this.callAccountScope() !== scope || this.activeCall() || this.resumableCall()) return;
-      if (call.endedAt || call.status === 'Ended' || call.status === 'Rejected' || call.status === 'Cancelled') {
+      if (isTerminalCall(call)) {
         localStorage.removeItem(CALL_RECOVERY_HINT_KEY);
       } else {
         // User initiated: never take a live call away from another tab or device.
@@ -2364,8 +2363,8 @@ export class CallsService implements OnDestroy {
     if (!session) return;
     const call = await firstValueFrom(this.api.get<CallSession>(`/calls/${encodeURIComponent(callId)}`)).catch(() => null);
     if (this.callAccountScope() !== scope || this.activeCall()) return;
-    if (!call || call.initiatorUserId === session.user.id || !call.participantUserIds?.includes(session.user.id) || call.endedAt ||
-      (!this.isGroupCall(call) && call.status !== 'Ringing') || ['Ended','Rejected','Missed','Busy','Failed','Cancelled','Canceled'].includes(call.status)) {
+    if (!call || call.initiatorUserId === session.user.id || !call.participantUserIds?.includes(session.user.id) || isTerminalCall(call) ||
+      (!this.isGroupCall(call) && call.status !== 'Ringing')) {
       return;
     }
     const normalized = this.withGroupRoomMetadata(call, call.conversationId ?? call.groupId ?? null, this.isGroupCall(call));
@@ -3760,18 +3759,22 @@ export class CallsService implements OnDestroy {
 
   private async leaveGroupCallLocally(call: CallSession): Promise<void> {
     const endedAt = new Date().toISOString();
+    const scope = this.callAccountScope();
+    const current = () => scope === this.callAccountScope() && this.activeCall()?.id !== call.id;
     this.cleanup({ remember: false });
     try {
-    await Promise.all(this.otherParticipantIds(call).map((userId) =>
-      this.sendCallSignal(call, userId, 'left', { left: true, at: endedAt }).catch(() => undefined)));
-    const updated = await firstValueFrom(this.api.post<CallSession>(`/calls/${encodeURIComponent(call.id)}/leave`, {
-      clientSessionId: this.callSignalSessionId,
-    }));
-    if (updated.endedAt || updated.status === 'Ended') { this.forgetGroupRoom(updated); }
-    else { this.rememberGroupRoom(updated); }
-    this.addHistory({ ...call, status: 'Ended', endedAt });
+      await Promise.all(this.otherParticipantIds(call).map((userId) =>
+        this.sendCallSignal(call, userId, 'left', { left: true, at: endedAt }).catch(() => undefined)));
+      if (!current()) return;
+      const updated = await firstValueFrom(this.api.post<CallSession>(`/calls/${encodeURIComponent(call.id)}/leave`, {
+        clientSessionId: this.callSignalSessionId,
+      }));
+      if (!current() || updated.id !== call.id) return;
+      if (isTerminalCall(updated)) { this.forgetGroupRoom(updated); }
+      else { this.rememberGroupRoom(updated); }
+      this.addHistory({ ...call, status: 'Ended', endedAt });
     } catch {
-      if (!this.activeCall()) {
+      if (current() && !this.activeCall()) {
         this.error.set('Saliste de la llamada, pero no se pudo avisar al servidor. Puedes volver a entrar cuando tengas conexión.');
       }
     }
@@ -4012,13 +4015,11 @@ export class CallsService implements OnDestroy {
     if (!call?.id) {
       return;
     }
-    if (call.endedAt || ['Ended', 'Rejected', 'Cancelled', 'Canceled', 'Busy', 'Missed', 'Failed'].includes(call.status)) {
+    if (isTerminalCall(call)) {
       try {
         const hint = JSON.parse(localStorage.getItem(CALL_RECOVERY_HINT_KEY) || 'null') as { callId?: string } | null;
         if (hint?.callId === call.id) localStorage.removeItem(CALL_RECOVERY_HINT_KEY);
-      } catch {
-        localStorage.removeItem(CALL_RECOVERY_HINT_KEY);
-      }
+      } catch { /* Storage may be disabled while a call is still usable. */ }
     }
     this.history.update((items) => {
       const next = [call, ...items.filter((item) => item.id !== call.id)].slice(0, 80);
@@ -4027,33 +4028,32 @@ export class CallsService implements OnDestroy {
     });
   }
 
-  private callHistoryStorageKey(): string {
+  private callHistoryStorageKey(): string | null {
     const userId = this.auth.session()?.user.id;
-    return userId ? `nivra.callHistory.${userId}` : 'nivra.callHistory';
+    return userId ? `nivra.callHistory.${userId}` : null;
   }
 
   private loadHistory(): CallSession[] {
+    // Older global snapshots have no owner. Never import them into a fresh
+    // account on a shared device. The scoped persistent store loads separately.
+    const key = this.callHistoryStorageKey();
+    if (!key) return [];
     try {
-      const scoped = JSON.parse(localStorage.getItem(this.callHistoryStorageKey()) || 'null') as CallSession[] | null;
-      if (Array.isArray(scoped)) {
-        return scoped.slice(0, 80);
-      }
-      const legacy = JSON.parse(localStorage.getItem('nivra.callHistory') || '[]') as CallSession[];
-      return Array.isArray(legacy) ? legacy.slice(0, 80) : [];
+      const scoped = JSON.parse(localStorage.getItem(key) || 'null') as CallSession[] | null;
+      return Array.isArray(scoped) ? scoped.slice(0, 80) : [];
     } catch {
       return [];
     }
   }
 
   private saveHistory(items: CallSession[]): void {
-    if (!this.auth.session()?.user.id) {
-      return;
-    }
-    localStorage.setItem(this.callHistoryStorageKey(), JSON.stringify(items.slice(0, 80)));
+    const key = this.callHistoryStorageKey();
     const accountKey = this.localAccountKey();
-    if (accountKey) {
-      void this.historyStore.putCalls(accountKey, items.slice(0, 80)).catch(() => undefined);
-    }
+    if (!key || !accountKey) return;
+    const snapshot = items.slice(0, 80);
+    try { localStorage.setItem(key, JSON.stringify(snapshot)); }
+    catch { /* A full or disabled preview cache must not interrupt a call. */ }
+    void this.historyStore.putCalls(accountKey, snapshot).catch(() => undefined);
   }
 
   private async loadPersistentHistory(): Promise<void> {
@@ -4294,7 +4294,7 @@ export class CallsService implements OnDestroy {
     if (!call || !this.isGroupCall(call) || !call.conversationId) {
       return;
     }
-    if (call.endedAt || call.status === 'Ended') { this.forgetGroupRoom(call); return; }
+    if (isTerminalCall(call)) { this.forgetGroupRoom(call); return; }
     const previous = this.activeGroupRoomForConversation(call.conversationId);
     if (previous && previous.call.id !== call.id && Date.parse(previous.startedAt) > Date.parse(call.startedAt)) return;
     this.groupRoomRevisions.set(call.conversationId, (this.groupRoomRevisions.get(call.conversationId) ?? 0) + 1);

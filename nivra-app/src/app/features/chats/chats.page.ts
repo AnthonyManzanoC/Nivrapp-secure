@@ -6,6 +6,7 @@ import { PrivateChatLockService } from '../../core/services/private-chat-lock.se
 import { NavigationEnd, Router, RouterOutlet } from '@angular/router';
 import {
   ActionSheetController,
+  type BackButtonEvent,
   IonAvatar,
   IonButton,
   IonContent,
@@ -222,6 +223,7 @@ export class ChatsPage implements OnDestroy {
   readonly storyReactionOptions = ['\u2764\uFE0F', '\u{1F602}', '\u{1F62E}', '\u{1F622}', '\u{1F44F}', '\u{1F525}'];
   private timer: number | null = null;
   private searchSeq = 0;
+  private openChatSeq = 0;
   private routeSub?: Subscription;
   private readonly defaultStoryDurationMs = 5000;
   private storyProgressDurationMs = this.defaultStoryDurationMs;
@@ -309,14 +311,10 @@ export class ChatsPage implements OnDestroy {
       const scope = this.searchContext();
       if (scope !== this.accountScope) {
         this.accountScope = scope;
-        this.searchSeq += 1;
-        if (this.timer !== null) window.clearTimeout(this.timer);
-        this.timer = null;
+        this.invalidateSearch();
         this.query = '';
-        this.searchResults = [];
-        this.searching = false;
-        this.searchError = '';
-        this.startingPersonId = '';
+        this.searchScope = 'all';
+        this.recentCollapsed = true;
         this.syncNotice = '';
         this.clearSyncNoticeTimer();
         this.refreshing = false;
@@ -736,21 +734,32 @@ export class ChatsPage implements OnDestroy {
   }
 
   closeSearch(): void {
-    void this.chatSearchInput?.getInputElement().then(input => input.blur());
-    this.clearSearch();
+    this.invalidateSearch();
+    this.query = '';
     this.hideRecent();
     this.searchScope = 'all';
+    const seq = this.searchSeq;
+    void this.chatSearchInput?.getInputElement().then(input => {
+      if (this.alive && seq === this.searchSeq && !this.showRecentSearches) input.blur();
+    });
+  }
+
+  @HostListener('document:ionBackButton', ['$event'])
+  onChatBack(event: Event): void {
+    if (this.detailActive || !/^\/app\/chats\/?(?:[?#]|$)/.test(this.router.url)) return;
+    if (!this.query.trim() && !this.showRecentSearches) return;
+    // Ionic overlays keep their higher priority. Close search before routing
+    // away or minimizing the Android app at the top of the chat list.
+    (event as BackButtonEvent).detail.register(10, () => this.feedbackZone.run(() => this.closeSearch()));
   }
 
   ionViewWillLeave(): void {
     this.resetChatSelection();
     this.resetNativeStoryGesture();
-    this.showRecentSearches = false;
-    this.recentCollapsed = true;
     this.chatMenuOpen = false;
     this.pendingMenuAction = null;
     this.closeConversationMenu();
-    this.invalidateSearch();
+    this.closeSearch();
   }
 
   onSearchFocus(): void {
@@ -762,17 +771,28 @@ export class ChatsPage implements OnDestroy {
     }
   }
 
-  onSearchChange(): void {
+  onSearchChange(value: string | null = this.query): void {
+    this.query = value ?? '';
     this.invalidateSearch();
     this.syncNotice = '';
-    if (this.query.trim().length >= 2) {
-      this.showRecentSearches = false;
-      this.recentCollapsed = true;
-    }
+    this.showRecentSearches = !this.query.trim();
+    this.recentCollapsed = !this.showRecentSearches;
     if (this.query.trim().length >= 2 && this.searchScope !== 'chats') {
+      const scope = this.searchContext();
+      const seq = this.searchSeq;
       this.searching = true;
-      this.timer = window.setTimeout(() => { this.timer = null; void this.search(); }, 280);
+      this.timer = window.setTimeout(() => {
+        this.timer = null;
+        if (seq === this.searchSeq && this.isCurrentScope(scope)) void this.search();
+      }, 280);
     }
+  }
+
+  submitSearch(event: Event): void {
+    if ((event as KeyboardEvent).isComposing) return;
+    event.preventDefault();
+    if (this.timer !== null || this.searchError) void this.search();
+    void this.chatSearchInput?.getInputElement().then(input => input.blur());
   }
 
   setSearchScope(scope: ChatSearchScope): void {
@@ -783,13 +803,18 @@ export class ChatsPage implements OnDestroy {
 
   matchingConversations(): Conversation[] {
     if (this.searchScope === 'people') return [];
-    const term = this.normalizeSearch(this.query);
-    if (!term) return [];
     const visible = [...this.chat.chatFolderConversations('all'), ...this.chat.chatFolderConversations('archived')];
-    return rankConversationTitles(visible, term, conversation => this.chat.conversationTitle(conversation));
+    if (!this.query.trim()) return this.showRecentSearches && this.searchScope === 'chats' ? visible : [];
+    return rankConversationTitles(visible, this.query, conversation => this.chat.conversationTitle(conversation), conversation => {
+      if (this.chat.isGroup(conversation) || this.privateChats.isProtected(conversation.id)) return [];
+      const person = this.chat.conversationProfile?.(conversation);
+      return [person?.alias, person?.alias && '@' + person.alias, person?.nivraNumber];
+    });
   }
 
   async search(): Promise<void> {
+    if (this.timer !== null) window.clearTimeout(this.timer);
+    this.timer = null;
     const term = this.query.trim();
     if (term.length < 2 || this.searchScope === 'chats') {
       this.searchResults = [];
@@ -819,15 +844,13 @@ export class ChatsPage implements OnDestroy {
 
   private invalidateSearch(): void {
     this.searchSeq += 1;
+    this.openChatSeq += 1;
+    this.startingPersonId = '';
     if (this.timer !== null) window.clearTimeout(this.timer);
     this.timer = null;
     this.searchResults = [];
     this.searching = false;
     this.searchError = '';
-  }
-
-  private normalizeSearch(value: string): string {
-    return value.trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase();
   }
 
   private searchContext(): string {
@@ -871,7 +894,12 @@ export class ChatsPage implements OnDestroy {
   }
 
   async openConversation(conversationId: string): Promise<void> {
-    await this.router.navigate(['/app/chats', conversationId]);
+    const scope = this.searchContext();
+    const seq = ++this.openChatSeq;
+    this.startingPersonId = '';
+    const opened = await this.router.navigate(['/app/chats', conversationId]);
+    if (!opened || !this.isCurrentScope(scope) || seq !== this.openChatSeq) return;
+    if (this.query.trim() || this.showRecentSearches) this.closeSearch();
     void this.chat.selectConversation(conversationId);
   }
 
@@ -882,7 +910,13 @@ export class ChatsPage implements OnDestroy {
   onConversationRowClick(conversation: Conversation, event: MouseEvent): void {
     if (this.selectionActive() || event.shiftKey) {
       this.toggleChatSelection(conversation.id);
-    } else if (this.communityById().has(conversation.id) && !this.privateChats.isProtected(conversation.id)) {
+      return;
+    }
+    this.openChatRow(conversation);
+  }
+
+  openChatRow(conversation: Conversation): void {
+    if (this.communityById().has(conversation.id) && !this.privateChats.isProtected(conversation.id)) {
       this.openCommunities(conversation.id);
     } else {
       void this.openConversation(conversation.id);
@@ -1631,28 +1665,27 @@ export class ChatsPage implements OnDestroy {
   async startConversation(person: UserSummary): Promise<void> {
     if (this.startingPersonId) return;
     const scope = this.searchContext();
+    const seq = ++this.openChatSeq;
+    const current = () => this.isCurrentScope(scope) && seq === this.openChatSeq;
     this.startingPersonId = person.id;
     this.searchError = '';
     try {
       const conversation = await this.chat.createDirectConversation(person);
-      if (!this.isCurrentScope(scope)) return;
+      if (!current()) return;
+      const opened = await this.router.navigate(['/app/chats', conversation.id]);
+      if (!opened || !current()) return;
       this.rememberRecent(person);
       this.closeSearch();
-      await this.router.navigate(['/app/chats', conversation.id]);
     } catch {
-      if (this.isCurrentScope(scope)) this.searchError = this.tr('CHATS.OPEN_CHAT_ERROR', 'No se pudo abrir el chat. Vuelve a intentarlo.');
+      if (current()) this.searchError = this.tr('CHATS.OPEN_CHAT_ERROR', 'No se pudo abrir el chat. Vuelve a intentarlo.');
     } finally {
-      if (this.isCurrentScope(scope)) this.startingPersonId = '';
+      if (current()) this.startingPersonId = '';
     }
   }
 
   clearSearch(): void {
-    this.invalidateSearch();
-    this.query = '';
-    this.searchResults = [];
-    this.searching = false;
-    this.showRecentSearches = true;
-    this.recentCollapsed = false;
+    this.onSearchChange('');
+    void this.chatSearchInput?.setFocus();
   }
 
   removeRecent(person: UserSummary, event: Event): void {
@@ -1835,7 +1868,15 @@ export class ChatsPage implements OnDestroy {
     try {
       const scoped = JSON.parse(localStorage.getItem(this.recentKey()) || 'null') as UserSummary[] | null;
       if (Array.isArray(scoped)) {
-        return scoped;
+        const ids = new Set<string>();
+        return scoped.filter(person => {
+          if (typeof person?.id !== 'string' || !person.id.trim() || ids.has(person.id)
+            || typeof person.alias !== 'string' || !person.alias.trim()
+            || (person.displayName != null && typeof person.displayName !== 'string')
+            || (person.phone != null && typeof person.phone !== 'string')) return false;
+          ids.add(person.id);
+          return true;
+        }).slice(0, 8);
       }
       // The old unscoped key may belong to another account on a shared device.
       return [];

@@ -207,6 +207,27 @@ describe('call video presentation', () => {
     expect(page.exitModalOpen).toBeFalse();
     await page.endForEveryone();
     expect(calls.endGroupForEveryone).not.toHaveBeenCalled();
+    await page.leaveActive();
+    expect(calls.end).not.toHaveBeenCalled();
+  });
+
+  it('lets the next call hang up immediately without a delayed old request releasing its controls', async () => {
+    const finishes: Array<() => void> = [];
+    calls.end.and.callFake(() => new Promise<void>(resolve => finishes.push(resolve)));
+    const first = page.endActive();
+    await page.endActive();
+    expect(calls.end).toHaveBeenCalledOnceWith('call');
+    calls.activeCall.set({ id: 'next-call', type: 'Voice' });
+    TestBed.flushEffects();
+    expect(page.callExitBusy).toBeFalse();
+    const next = page.endActive();
+    expect(calls.end).toHaveBeenCalledWith('next-call');
+    finishes[0](); await first;
+    expect(page.callExitBusy).toBeTrue();
+    await page.endActive();
+    expect(calls.end).toHaveBeenCalledTimes(2);
+    finishes[1](); await next;
+    expect(page.callExitBusy).toBeFalse();
   });
 
   it('refreshes a reused remote stream when its video track starts receiving', () => {

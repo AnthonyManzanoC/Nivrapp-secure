@@ -1,8 +1,75 @@
 import { TestBed } from '@angular/core/testing';
 import { CallGamePanelComponent } from './call-game-panel.component';
-import { applyCallGameAction, createCallGame } from '../core/games/call-game-engine';
+import { CallGameKind, applyCallGameAction, createCallGame } from '../core/games/call-game-engine';
 
 describe('CallGamePanelComponent', () => {
+  function playing(kind: CallGameKind, component = new CallGamePanelComponent()) {
+    const game = createCallGame(kind, 'game', 'host');
+    const joined = applyCallGameAction(game, 'guest', { type: 'join', gameId: game.id, expectedRevision: 0 }).state;
+    component.state = applyCallGameAction(joined, 'host', { type: 'start', gameId: game.id, expectedRevision: 1 }).state;
+    component.transportReady = true;
+    component.currentUserId = 'host';
+    return component;
+  }
+
+  it('drops a disc from anywhere in the column, with one accessible target per column', () => {
+    const fixture = TestBed.createComponent(CallGamePanelComponent);
+    const panel = playing('connect-four', fixture.componentInstance);
+    const sent = spyOn(panel.action, 'emit');
+    panel.state!.board[0] = 'guest';
+    fixture.detectChanges();
+    const columns = fixture.nativeElement.querySelectorAll('.four-board button') as NodeListOf<HTMLButtonElement>;
+    expect(columns.length).toBe(7);
+    expect(columns[0].disabled).toBeTrue();
+    expect(columns[0].ariaLabel).toContain('llena');
+    panel.move(0);
+    panel.move(7);
+    columns[5].querySelector<HTMLElement>('.four-cell:last-child')!.click();
+    expect(sent).toHaveBeenCalledOnceWith({ type: 'move', gameId: 'game', expectedRevision: 2, index: 5 });
+  });
+
+  it('counts the flipped discs and ignores illegal choices in Reversi', () => {
+    const panel = playing('reversi');
+    const sent = spyOn(panel.action, 'emit');
+    panel.move(0);
+    panel.move(14);
+    expect(sent).not.toHaveBeenCalled();
+    const legal = panel.state!.board.findIndex((_, i) => panel.legalMove(i));
+    panel.move(legal);
+    expect(sent).toHaveBeenCalledTimes(1);
+    panel.state = applyCallGameAction(panel.state!, 'host', sent.calls.mostRecent().args[0]!).state;
+    expect([panel.discCount('host'), panel.discCount('guest')]).toEqual([4, 1]);
+    expect(panel.myTurn()).toBeFalse();
+  });
+
+  it('allows retries after packet loss and immediate extra turns on a new revision', () => {
+    const panel = playing('dots-boxes');
+    const clock = spyOn(performance, 'now').and.returnValue(100);
+    const sent = spyOn(panel.action, 'emit');
+    panel.move(12);
+    panel.move(3);
+    panel.move(4);
+    expect(sent).toHaveBeenCalledTimes(1);
+    clock.and.returnValue(800);
+    panel.move(3);
+    panel.state!.revision++;
+    panel.move(4);
+    expect(sent).toHaveBeenCalledTimes(3);
+  });
+
+  it('avoids a second answer when a peer changes the revision but the question is unchanged', () => {
+    const panel = playing('trivia');
+    const sent = spyOn(panel.action, 'emit');
+    panel.answer(-1);
+    panel.answer(0);
+    panel.state!.revision++;
+    panel.answer(1);
+    expect(sent).toHaveBeenCalledTimes(1);
+    panel.state!.questionIndex++;
+    panel.answer(1);
+    expect(sent).toHaveBeenCalledTimes(2);
+  });
+
   it('offers ten games and enables the extended boards only with compatible peers', async () => {
     await TestBed.configureTestingModule({ imports: [CallGamePanelComponent] }).compileComponents();
     const fixture = TestBed.createComponent(CallGamePanelComponent);

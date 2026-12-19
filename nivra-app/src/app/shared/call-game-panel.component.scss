@@ -39,10 +39,10 @@
   background: var(--game-surface);
 }
 
-header { position: sticky; top: 0; z-index: 2; background: var(--game-surface); padding-bottom: 10px; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 20px; }
+header { position: sticky; top: 0; z-index: 2; background: var(--game-surface); padding-bottom: 6px; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
 h2, h3, strong { color: var(--game-text); }
 h2 { margin: 5px 0 0; font-size: 25px; line-height: 1.15; }
-button { font: inherit; cursor: pointer; color: var(--game-text); }
+button { font: inherit; cursor: pointer; color: var(--game-text); touch-action: manipulation; }
 button:disabled { cursor: default; opacity: .55; }
 button:focus-visible { outline: 3px solid var(--game-accent-strong); outline-offset: 3px; }
 
@@ -63,23 +63,28 @@ button:focus-visible { outline: 3px solid var(--game-accent-strong); outline-off
 .connection-note { background: rgba(239, 196, 107, .16); }
 .game-error { color: var(--game-danger); background: rgba(217, 45, 32, .12); font-size: 13px; font-weight: 700; }
 
-.game-selection { display: grid; gap: 12px; margin: 22px 0; }
+.intro { margin: 0; }
+.game-selection { display: grid; gap: 8px; margin: 14px 0; }
+.game-selection .connection-note { margin: 8px 0 0; }
 .game-choice {
   display: grid;
-  grid-template-columns: 56px minmax(0, 1fr) 14px;
+  grid-template-columns: 48px minmax(0, 1fr) 12px;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
   width: 100%;
-  padding: 16px;
+  padding: 12px;
+  transition: background .16s, transform .16s;
   border: 1px solid var(--game-border);
   border-radius: 16px;
   text-align: left;
   background: var(--game-surface-subtle);
 }
 .game-choice:not(:disabled):hover { border-color: var(--game-accent); background: color-mix(in srgb, var(--game-accent-strong) 10%, var(--game-surface)); }
-.game-choice strong { display: block; font-size: 17px; }
-.game-choice small { display: block; margin-top: 5px; color: var(--game-muted); line-height: 1.35; font-size: 12px; }
-.game-art { display: grid; place-items: center; height: 56px; border-radius: 14px; color: var(--game-accent); background: color-mix(in srgb, var(--game-accent-strong) 14%, var(--game-surface)); font-size: 24px; font-weight: 900; white-space: nowrap; }
+.game-choice:disabled { opacity: 1; color: var(--game-muted); background: var(--game-surface); }
+.game-choice:disabled .game-art { color: var(--game-muted-quiet); background: var(--game-surface-subtle); }
+.game-choice strong { display: block; color: inherit; font-size: 16px; }
+.game-choice small { display: block; margin-top: 3px; color: var(--game-muted); line-height: 1.35; font-size: 13px; }
+.game-art { display: grid; place-items: center; height: 48px; border-radius: 14px; color: var(--game-accent); background: linear-gradient(145deg,rgba(30,211,167,.22),rgba(67,120,221,.13)); font-size: 21px; font-weight: 900; white-space: nowrap; }
 .choice-arrow { color: var(--game-muted-quiet); font-size: 26px; }
 
 .round-head, .trivia-progress { display: flex; justify-content: space-between; gap: 8px; color: var(--game-muted); font-size: 12px; margin-bottom: 12px; }
@@ -107,13 +112,15 @@ button:focus-visible { outline: 3px solid var(--game-accent-strong); outline-off
 .extended-board { grid-template-columns: repeat(4, minmax(0, 1fr)); width: min(100%, 302px); gap: 5px; }
 .extended-board button { border-radius: 10px; font-size: clamp(24px, 6vw, 38px); touch-action: manipulation; }
 .extended-board button:is(.player-one, .player-two) { background: color-mix(in srgb, var(--player-color) 18%, var(--game-surface)); border-color: var(--player-color); color: var(--game-text); }
-.drop-columns, .four-board { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; }
-.drop-columns { margin: 0 10px 7px; }
-.drop-columns button { border: 0; min-height: 44px; border-radius: 7px; padding: 6px 0; background: color-mix(in srgb, var(--game-accent-strong) 15%, var(--game-surface)); color: var(--game-accent); font-size: 19px; }
-.four-board { padding: 10px; border: 1px solid var(--game-border); border-radius: 16px; background: var(--game-surface-subtle); }
+.four-board { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); max-width: 390px; margin: auto; padding: 6px; border: 1px solid var(--game-border); border-radius: 16px; background: var(--game-surface-subtle); }
+.four-board button { display: grid; gap: 6px; min-width: 0; border: 0; border-radius: 10px; padding: 3px; background: transparent; opacity: 1; }
+.four-board button:enabled:is(:hover, :focus-visible, :active) { background: color-mix(in srgb, var(--game-accent-strong) 22%, transparent); }
+.drop-arrow { line-height: 36px; color: var(--game-accent); font-size: 22px; font-weight: 700; }
+.four-board button:disabled .drop-arrow { opacity: .35; }
 .four-cell { aspect-ratio: 1; display: grid; place-items: center; min-width: 0; border-radius: 50%; box-shadow: inset 0 2px 5px rgba(0, 0, 0, .14); background: var(--game-surface); }
 .four-cell.player-one, .four-cell.player-two { background: var(--player-color); box-shadow: inset 0 1px 2px rgba(255, 255, 255, .45); }
-.four-cell i { color: #14271f; font-size: 17px; font-style: normal; font-weight: 900; }
+.four-cell i { color: #fff; font-size: 19px; font-style: normal; font-weight: 900; }
+.four-cell.player-one { --player-color: #087554; }
 
 .trivia-question { margin: 30px 0; color: var(--game-text); text-align: center; font-size: clamp(28px, 8vw, 42px); line-height: 1.16; }
 .trivia-options { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
@@ -138,18 +145,23 @@ button:focus-visible { outline: 3px solid var(--game-accent-strong); outline-off
 .game-choice:not(:disabled):active, .take-actions button:not(:disabled):active { transform:scale(.97); }
 .game-choice:focus-visible, .call-games button:focus-visible { outline:3px solid var(--game-accent); outline-offset:3px; }
 @media(prefers-reduced-motion:reduce){.token-pile span{transition:none}}
-.game-selection { gap:10px; }
-.game-choice { border-radius:20px; transition:background .16s,transform .16s; }
-.game-choice:hover:enabled { transform:translateY(-2px); background:rgba(30,211,167,.12); }
-.game-art { background:linear-gradient(145deg,rgba(30,211,167,.22),rgba(67,120,221,.13)); border-radius:16px; }
 .board-hint { font-size:12px; color:var(--game-muted); line-height:1.5; }
-.reversi-board { grid-template-columns:repeat(6,minmax(0,1fr)); gap:4px; padding:8px; background:#0c4939; border-radius:16px; }
-.reversi-board button { aspect-ratio:1; min-height:0; border-radius:50%; font-size:24px; }
-.reversi-board button.legal-move:enabled { background:rgba(96,236,174,.2); border:1px dashed #59d9ad; }
+.disc-count { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.reversi-board { grid-template-columns: repeat(6,minmax(0,1fr)); gap: 2px; padding: 8px; background: #0b4739; border-radius: 16px; }
+.reversi-board button { display: grid; place-items: center; min-width: 0; border: 0; border-radius: 5px; background: #146450; opacity: 1; }
+.reversi-board button.legal-move:enabled { background: #208066; }
+.reversi-board button.legal-move:enabled::before { content: ''; width: 24%; aspect-ratio: 1; background: #c6ffdf; border-radius: 50%; }
+.reversi-board button.legal-move:enabled:is(:hover,:focus-visible) { background: #369b77; outline: 2px solid #fff; outline-offset: -3px; }
+.disc { display: grid; place-items: center; width: 82%; aspect-ratio: 1; border-radius: 50%; font-size: 19px; box-shadow: 0 2px 3px #001c1680; }
+.player-one .disc { background: radial-gradient(circle at 35% 20%,#435864,#0b1823 75%); color: #fff; }
+.player-two .disc { background: radial-gradient(circle at 35% 20%,#fff,#d6e3e4); color: #14271f; }
 .hex-board { grid-template-columns:repeat(5,minmax(0,1fr)); gap:3px; padding:12px; border-block:3px solid #31d6a4; border-inline:3px solid #70a5f1; border-radius:12px; }
 .hex-board button { aspect-ratio:1; min-height:0; border-radius:12px; clip-path:polygon(25% 0,75% 0,100% 50%,75% 100%,25% 100%,0 50%); }
 .hex-board button.legal-move:enabled { border-color:rgba(132,222,195,.5); }
-@media(prefers-reduced-motion:reduce) { .game-choice { transition:none; } }
+@media(prefers-reduced-motion:reduce) {
+  .game-choice { transition:none; }
+  .game-choice:not(:disabled):active, .take-actions button:not(:disabled):active { transform: none; }
+}
 .dots-board { display:grid; grid-template-columns:44px 1fr 44px 1fr 44px; grid-template-rows:44px 64px 44px 64px 44px; align-items:stretch; justify-items:stretch; padding:8px; border-radius:22px; background:var(--game-surface-subtle); border:1px solid var(--game-border); }
 .dots-dot { width:10px; height:10px; border-radius:50%; background:var(--game-text); place-self:center; }
 .dots-edge { position:relative; border:0; background:transparent; min-width:44px; min-height:44px; border-radius:12px; cursor:pointer; }

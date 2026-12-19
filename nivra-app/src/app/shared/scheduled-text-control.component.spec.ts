@@ -29,11 +29,34 @@ describe('scheduled text control', () => {
   });
   it('closes and clears the native top-layer dialog on app lock and account/chat replacement', () => {
     const component = fixture.componentInstance;
-    component.show(); locked.set(true); TestBed.flushEffects(); fixture.detectChanges();
+    component.show(); locked.set(true); fixture.detectChanges();
     expect(fixture.nativeElement.querySelector('dialog').open).toBeFalse(); expect(component.localTime).toBe('');
-    locked.set(false); TestBed.flushEffects(); component.show();
+    locked.set(false); fixture.detectChanges(); component.show();
     fixture.componentRef.setInput('context', 'bob:browser:another-chat'); fixture.detectChanges();
     expect(fixture.nativeElement.querySelector('dialog').open).toBeFalse(); expect(component.localTime).toBe('');
+  });
+  it('offers the first valid whole minute and keeps a selected date when opened twice', () => {
+    const component = fixture.componentInstance;
+    spyOn(Date, 'now').and.returnValue(new Date(2026, 11, 18, 15, 25, 57).getTime());
+    component.show();
+    expect(component.minimum).toBe('2026-12-18T15:27');
+    component.delay(10);
+    component.show();
+    expect(component.localTime).toBe('2026-12-18T15:35');
+  });
+
+  it('asks for confirmation after a zone change and ignores stale submissions after close', () => {
+    const component = fixture.componentInstance, scheduled = jasmine.createSpy();
+    component.schedule.subscribe(scheduled);
+    component.show();
+    component.zone = 'previous zone';
+    component.submit();
+    expect(scheduled).not.toHaveBeenCalled();
+    expect(component.error).toContain('zona horaria');
+    component.submit();
+    component.submit();
+    expect(scheduled).toHaveBeenCalledTimes(1);
+    expect(component.error).toBe('');
   });
   it('never schedules an invalid or already passed date and preserves the form for correction', () => {
     const component = fixture.componentInstance, scheduled = jasmine.createSpy(); component.schedule.subscribe(scheduled);

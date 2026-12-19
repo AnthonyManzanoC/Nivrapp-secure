@@ -3,7 +3,7 @@ import { Component, ElementRef, EventEmitter, Input, OnChanges, OnDestroy, Outpu
 import { FormsModule } from '@angular/forms';
 import { AppLockService } from '../core/services/app-lock.service';
 import { QueuedText } from '../core/services/text-outbox.service';
-import { localScheduleInput, parseLocalScheduleInput, scheduledMessageTime } from '../core/utils/message-schedule';
+import { MAX_MESSAGE_SCHEDULE_DELAY_MS, MIN_MESSAGE_SCHEDULE_DELAY_MS, localScheduleInput, parseLocalScheduleInput, scheduledMessageTime } from '../core/utils/message-schedule';
 import { TranslatePipe } from '../core/pipes/translate.pipe';
 
 @Component({
@@ -63,7 +63,7 @@ export class ScheduledTextControlComponent implements OnChanges, OnDestroy {
   private readonly lock = inject(AppLockService);
   private previousContext = '';
   readonly headingId = 'schedule-heading-' + crypto.randomUUID();
-  readonly zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   localTime = '';
   minimum = '';
   maximum = '';
@@ -72,16 +72,32 @@ export class ScheduledTextControlComponent implements OnChanges, OnDestroy {
   ngOnChanges(): void { if (!this.canSchedule || this.previousContext !== this.context) this.close(); this.previousContext = this.context; }
   ngOnDestroy(): void { this.close(); }
   show(): void {
-    if (!this.canSchedule || this.lock.isContentLocked()) return;
+    if (!this.canSchedule || this.lock.isContentLocked() || this.dialog?.nativeElement.open) return;
     const now = Date.now(); this.localTime = localScheduleInput(now + 3600000);
-    this.minimum = localScheduleInput(now + 60000); this.maximum = localScheduleInput(now + 30 * 86400000); this.error = '';
+    this.zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    // The picker only offers whole minutes. Rounding down can offer a time
+    // fewer than 30 seconds away that the outbox must reject.
+    this.minimum = localScheduleInput(Math.ceil((now + MIN_MESSAGE_SCHEDULE_DELAY_MS) / 60000) * 60000);
+    this.maximum = localScheduleInput(now + MAX_MESSAGE_SCHEDULE_DELAY_MS);
+    this.error = '';
     this.dialog?.nativeElement.showModal();
   }
-  close(): void { this.dialog?.nativeElement.close(); this.localTime = ''; this.error = ''; }
+  close(): void {
+    this.localTime = '';
+    this.error = '';
+    const dialog = this.dialog?.nativeElement;
+    if (dialog?.open) dialog.close();
+  }
   delay(minutes: number): void { this.localTime = localScheduleInput(Date.now() + minutes * 60000); this.error = ''; }
   tomorrow(): void { const date = new Date(Date.now()); date.setDate(date.getDate() + 1); date.setHours(9, 0, 0, 0); this.localTime = localScheduleInput(date.getTime()); this.error = ''; }
   submit(): void {
+    if (!this.dialog?.nativeElement.open) return;
     if (!this.canSchedule || this.lock.isContentLocked()) { this.close(); return; }
+    if (Intl.DateTimeFormat().resolvedOptions().timeZone !== this.zone) {
+      this.zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      this.error = 'Cambió tu zona horaria. Revisa la hora local antes de confirmar.';
+      return;
+    }
     try { const at = parseLocalScheduleInput(this.localTime); scheduledMessageTime(at); this.schedule.emit(at); this.close(); }
     catch (error) { this.error = error instanceof Error ? error.message : 'Elige una fecha y hora válidas.'; }
   }

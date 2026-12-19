@@ -172,6 +172,25 @@ async function main() {
     assert.equal(await evaluate("(async()=>getComputedStyle(await document.querySelector('.search-box ion-input').getInputElement()).outlineStyle)()"),'none','native input must not draw a rectangle inside the search pill');
     assert(await evaluate("document.querySelector('.search-box').getBoundingClientRect().top < 40"),'search uses the top of the screen');
     await capture('mobile-search');
+    const checkSearchEntry = async size => {
+      await evaluate("(async()=>{const input=await document.querySelector('.search-box ion-input').getInputElement();input.focus()})()");
+      await call('Input.insertText', { text: 'sofia' });
+      await waitFor("document.querySelector('.search-conversation')?.textContent.includes('Sofía Martínez')");
+      await waitFor("!document.querySelector('.search-results .search-progress')");
+      assert.equal(await evaluate("document.querySelectorAll('.search-results .empty, .search-results .search-retry').length"), 0,
+        'a local match is not accompanied by a contradictory empty state');
+      assert(await evaluate(`(() => {
+        const box = document.querySelector('.search-box');
+        const [back, input, clear] = ['.search-back', 'ion-input', '.search-clear'].map(s => box.querySelector(s).getBoundingClientRect());
+        const bounds = box.getBoundingClientRect();
+        return box.querySelectorAll('button').length === 2 && back.right <= input.left + 1 && input.right <= clear.left + 1
+          && clear.right <= bounds.right + 1 && Math.abs(clear.top - back.top) < 3 && bounds.height < 70;
+      })()`), 'the query and the only clear button fit on one row');
+      await capture(size + '-search-query');
+      await tap('.search-box .search-clear');
+      await waitFor("!document.querySelector('.search-box .search-clear') && !!document.querySelector('.chats-page.search-active')");
+    };
+    await checkSearchEntry('mobile');
     await evaluate("localStorage.setItem('nivra_recent_searches.preview-owner',JSON.stringify([{id:'peer-1',alias:'sofia',displayName:'Sofía Martínez',isDiscoverable:true}]))");
     await call('Page.navigate',{url:base+'/app/chats?theme=light&recent=1'});
     await waitFor("!!document.querySelector('.search-box ion-input')");
@@ -252,16 +271,50 @@ async function main() {
     assert.notEqual(await evaluate("getComputedStyle(document.querySelector('.side-head')).display"),'none','desktop preserves its split layout');
     assert.notEqual(await evaluate("getComputedStyle(document.querySelector('.new-chat-button')).display"),'none','desktop keeps the new-chat shortcut');
     await capture('desktop-search');
+    await checkSearchEntry('desktop');
     await viewport(390,844,true);
+    // The preview includes a peer that has not confirmed extended boards.
+    // All ten titles remain visible, with only those two boards unavailable.
+    const waitForGames = async () => {
+      await waitFor("!!document.querySelector('.game-selection .game-choice strong')");
+      const choices = await evaluate(`[...document.querySelectorAll('.game-selection .game-choice')].map(button => ({
+        title: button.querySelector('strong').textContent.trim(),
+        disabled: button.disabled, reason: button.getAttribute('aria-describedby')
+      }))`);
+      assert.deepEqual(choices.map(choice => choice.title).sort(), [
+        '3 en raya', '4 en línea', 'Cinco en línea', 'La última ficha', 'Reto de cálculo',
+        'Reversi', 'Hex', 'Puntos y cajas', 'Islas de luz', 'Cruce de ecos',
+      ].sort(), 'the complete catalogue is shown without duplicate games');
+      assert.deepEqual(choices.filter(choice => choice.disabled).map(choice => choice.title).sort(),
+        ['Cruce de ecos', 'Islas de luz'], 'only extended boards wait for compatible participants');
+      assert(choices.filter(choice => choice.disabled).every(choice => choice.reason === 'new-game-availability')
+        && await evaluate("!!document.querySelector('#new-game-availability')?.textContent.trim()"),
+        'unavailable games explain their compatibility requirement');
+    };
     await call('Page.navigate',{url:base+'/app/games?theme=light'});
-    await waitFor("document.querySelectorAll('.game-choice').length===8");
+    await waitForGames();
     await evaluate("document.querySelector('.preview-controls').style.display='none'");
     await capture('mobile-games');
     await evaluate("[...document.querySelectorAll('.game-choice')].find(button=>button.textContent.includes('Reversi')).click()");
     await waitFor("document.querySelectorAll('.reversi-board button').length===36");
+    assert.equal(await evaluate("document.querySelectorAll('.reversi-board button:enabled').length"),4);
+    const discCounts = () => evaluate("[...document.querySelectorAll('.disc-count')].map(el => parseInt(el.textContent,10))");
+    assert.deepEqual(await discCounts(), [2,2]);
     await capture('mobile-reversi');
+    await tap('.reversi-board button:enabled');
+    await waitFor("document.querySelectorAll('.reversi-board .player-one').length===4");
+    assert.deepEqual(await discCounts(), [4,1]);
+    assert.equal(await evaluate("document.querySelectorAll('.reversi-board button:enabled').length"),0);
+    await call('Page.navigate',{url:base+'/app/games?theme=dark'});
+    await waitForGames();
+    await evaluate("document.querySelector('.preview-controls').style.display='none';[...document.querySelectorAll('.game-choice')].find(button=>button.textContent.includes('4 en línea')).click()");
+    await waitFor("document.querySelectorAll('.four-board button:enabled').length===7");
+    await tap('.four-board button:nth-child(4) .four-cell:last-child');
+    await waitFor("!!document.querySelector('.four-board button:nth-child(4) .four-cell:last-child.player-one')");
+    assert.equal(await evaluate("document.querySelectorAll('.four-board button:enabled').length"),0);
+    await capture('mobile-four-in-line');
     await call('Page.navigate',{url:base+'/app/games?theme=light'});
-    await waitFor("document.querySelectorAll('.game-choice').length===8");
+    await waitForGames();
     await evaluate("document.querySelector('.preview-controls').style.display='none';[...document.querySelectorAll('.game-choice')].find(button=>button.textContent.includes('Puntos')).click()");
     await waitFor("document.querySelectorAll('.dots-board button').length===12");
     await capture('mobile-dots');

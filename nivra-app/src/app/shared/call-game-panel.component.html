@@ -13,17 +13,17 @@
     @if (activeGameAvailable) {
       <button class="primary-game-action" type="button" (click)="resume.emit()">Volver a la partida del grupo</button>
     }
-    <p class="intro">Elige un juego para invitar a quienes están en la llamada. Los tableros son para dos y el reto de cálculo admite hasta doce personas.</p>
-    @if (transportReady && !extendedBoardsReady) {
-      <p class="connection-note" id="new-game-availability">Islas de luz y Cruce de ecos se habilitan cuando los equipos conectados confirman que tienen la versión actual de NIVRAPP.</p>
-    }
+    <p class="intro">Juega en pareja o invita hasta 12 personas al reto de cálculo.</p>
     <div class="game-selection">
       @for (choice of choices; track choice.kind) {
+        @if (transportReady && !extendedBoardsReady && choice.kind === 'light-islands') {
+          <p class="connection-note" id="new-game-availability">Estos dos juegos requieren que todos tengan una versión compatible de Nivra.</p>
+        }
         <button type="button" [disabled]="!canCreate(choice.kind)" (click)="choose(choice.kind)" class="game-choice"
           [attr.aria-describedby]="transportReady && !extendedBoardsReady && isExtendedCallGame(choice.kind) ? 'new-game-availability' : null">
           <span class="game-art" aria-hidden="true">{{ choice.symbol }}</span>
           <span><strong>{{ choice.title }}</strong><small>{{ choice.description }}</small></span>
-          <span class="choice-arrow" aria-hidden="true">›</span>
+          @if (canCreate(choice.kind)) { <span class="choice-arrow" aria-hidden="true">›</span> }
         </button>
       }
     </div>
@@ -35,8 +35,12 @@
           @if (state.kind === 'trivia') { <span class="player-dot" aria-hidden="true"></span> }
           @else { <span class="player-marker" aria-hidden="true">{{ symbol(playerId) }}</span> }
           <strong>{{ label(playerId) }}</strong>
-          @if (state.kind === 'trivia' || state.kind === 'dots-boxes' || isExtendedCallGame(state.kind)) { <b>{{ state.scores[playerId] || 0 }}</b> }
-          @if (state.hostUserId === playerId) { <small>Anfitrión</small> }
+          @if (state.kind === 'reversi' && state.status !== 'lobby') {
+            <b class="disc-count">{{ discCount(playerId) }} {{ discCount(playerId) === 1 ? 'ficha' : 'fichas' }}</b>
+          } @else {
+            @if (state.kind === 'trivia' || state.kind === 'dots-boxes' || isExtendedCallGame(state.kind)) { <b>{{ state.scores[playerId] || 0 }}</b> }
+            @if (state.hostUserId === playerId) { <small>Anfitrión</small> }
+          }
         </div>
       }
     </div>
@@ -67,25 +71,30 @@
       <div class="take-actions">@for(count of [1,2,3]; track count){<button type="button" (click)="move(count)" [disabled]="!transportReady || !myTurn() || remaining() < count">Retirar {{ count }}</button>}</div>
     } @else if (state.kind === 'tic-tac-toe' || state.kind === 'gomoku' || state.kind === 'reversi' || state.kind === 'hex' || isExtendedCallGame(state.kind)) {
       @if (state.kind === 'hex') { <p class="board-hint">× une arriba y abajo · ○ une izquierda y derecha. Las casillas se conectan en seis direcciones.</p> }
-      @if (state.kind === 'reversi') { <p class="board-hint">Encierra fichas rivales entre las tuyas. Las casillas resaltadas son tus jugadas disponibles.</p> }
+      @if (state.kind === 'reversi') { <p class="board-hint">Encierra fichas rivales para voltearlas. Los puntos indican dónde puedes jugar en tu turno.</p> }
       @if (isExtendedCallGame(state.kind)) { <p class="board-hint">{{ rules() }}</p> }
       <div class="tic-board" [class.gomoku-board]="state.kind === 'gomoku'" [class.reversi-board]="state.kind === 'reversi'" [class.hex-board]="state.kind === 'hex'" [class.extended-board]="isExtendedCallGame(state.kind)" role="group" [attr.aria-label]="title()">
         @for (cell of state.board; track $index; let index = $index) {
           <button type="button" [class.player-one]="cell && cell === state.playerIds[0]" [class.player-two]="cell && cell === state.playerIds[1]"
             [class.legal-move]="myTurn() && legalMove(index)" [disabled]="!transportReady || !myTurn() || !legalMove(index)" (click)="move(index)"
-            [attr.aria-label]="'Casilla ' + (index + 1) + ', ' + (cell ? label(cell) : 'libre')">{{ symbol(cell) }}</button>
+            [attr.aria-label]="'Casilla ' + (index + 1) + ', ' + (cell ? label(cell) : 'libre')">
+            @if (state.kind === 'reversi' && cell) { <span class="disc" aria-hidden="true">{{ symbol(cell) }}</span> }
+            @else { {{ symbol(cell) }} }
+          </button>
         }
       </div>
     } @else if (state.kind === 'connect-four') {
-      <div class="drop-columns" aria-label="Elegir columna">
-        @for (column of columns; track column) {
-          <button type="button" (click)="move(column)" [disabled]="!transportReady || !myTurn() || !!state.board[column]" [attr.aria-label]="'Dejar ficha en columna ' + (column + 1)">↓</button>
-        }
-      </div>
       <div class="four-board" role="group" aria-label="Tablero de cuatro en línea">
-        @for (cell of state.board; track $index; let index = $index) {
-          <span class="four-cell" [class.player-one]="cell && cell === state.playerIds[0]" [class.player-two]="cell && cell === state.playerIds[1]" role="img"
-            [attr.aria-label]="'Casilla ' + (index + 1) + ', ' + (cell ? label(cell) : 'libre')"><i aria-hidden="true">{{ symbol(cell) }}</i></span>
+        @for (column of columns; track column) {
+          <button type="button" (click)="move(column)" [disabled]="!transportReady || !myTurn() || !!state.board[column]"
+            [attr.aria-label]="columnLabel(column)">
+            <span class="drop-arrow" aria-hidden="true">{{ state.board[column] ? '–' : '↓' }}</span>
+            @for (row of rows; track row) {
+              @let cell = state.board[row * 7 + column];
+              <span class="four-cell" [class.player-one]="cell && cell === state.playerIds[0]" [class.player-two]="cell && cell === state.playerIds[1]"
+                aria-hidden="true"><i>{{ symbol(cell) }}</i></span>
+            }
+          </button>
         }
       </div>
     } @else if (state.question && state.status === 'playing') {

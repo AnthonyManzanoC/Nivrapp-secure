@@ -32,9 +32,8 @@
   .chat-folders button { min-height: 40px; }
   .list .conversation-item::part(native) { min-height: 82px; }
 }
-.search-back { display:none; }
-.search-start { display:grid; justify-items:center; gap:12px; padding:48px 24px; text-align:center; color:var(--nivra-muted); }
-.search-start ion-icon { font-size:32px; color:var(--ion-color-primary); }
+.search-start { display:grid; justify-items:center; gap:10px; padding:clamp(16px, 5dvh, 44px) 20px; text-align:center; color:var(--nivra-muted); }
+.search-start ion-icon { font-size:26px; padding:14px; border-radius:50%; color:var(--nivra-brand-2); background:var(--nivra-selection); }
 .search-start strong { color:var(--nivra-text); font-size:15px; }
 .search-start p { margin:0; font-size:13px; line-height:1.6; }
 .recent-actions button { min-height:36px; border-radius:20px; }

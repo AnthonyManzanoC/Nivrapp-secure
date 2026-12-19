@@ -114,27 +114,24 @@
       @if (storyPublishNotice) { <p [appTransientNotice]="storyPublishNotice" (noticeExpired)="storyPublishNotice=''" class="story-publish-notice" role="status">{{ storyPublishNotice }}</p> }
 
       @if (!query.trim() && !showRecentSearches && !selectionActive()) { <app-notification-permission-prompt /> }
-      <div class="search-panel">
+      <div class="search-panel" role="search" [attr.aria-label]="'CHATS.SEARCH' | translate:'Buscar'">
         <div class="search-box">
           @if (query.trim() || showRecentSearches) {
             <button class="search-back" type="button" (click)="closeSearch()" aria-label="Volver a Chats"><ion-icon name="arrow-back-outline" aria-hidden="true"></ion-icon></button>
           } @else {
             <ion-icon class="search-symbol" name="search-outline" aria-hidden="true"></ion-icon>
           }
-          <ion-input #chatSearchInput mode="ios" [(ngModel)]="query" (ionFocus)="onSearchFocus()" (ionInput)="onSearchChange()" (keydown.escape)="closeSearch()" [placeholder]="'CHATS.SEARCH_PLACEHOLDER' | translate:'Busca chats, alias o ID Nivra'" [attr.aria-label]="'CHATS.SEARCH_PLACEHOLDER' | translate:'Busca chats, alias o ID Nivra'" [maxlength]="256" autocomplete="off" autocorrect="off" enterkeyhint="search"></ion-input>
+          <ion-input #chatSearchInput mode="ios" [ngModel]="query" (ngModelChange)="onSearchChange($event)" (ionFocus)="onSearchFocus()" (keydown.enter)="submitSearch($event)" (keydown.escape)="closeSearch()" [placeholder]="'CHATS.SEARCH_PLACEHOLDER' | translate:'Busca chats, alias o ID Nivra'" [attr.aria-label]="'CHATS.SEARCH_PLACEHOLDER' | translate:'Busca chats, alias o ID Nivra'" [maxlength]="256" autocomplete="off" autocorrect="off" enterkeyhint="search"></ion-input>
           @if (query) {
             <button class="search-clear" type="button" (click)="clearSearch()" [attr.aria-label]="'CHATS.CLEAR_SEARCH' | translate:'Limpiar búsqueda'"><ion-icon name="close-outline" aria-hidden="true"></ion-icon></button>
           }
         </div>
         @if (query.trim() || showRecentSearches) {
-          <div class="search-scopes" [attr.aria-label]="'CHATS.SEARCH_SCOPE' | translate:'Dónde buscar'">
+          <div class="search-scopes" role="group" [attr.aria-label]="'CHATS.SEARCH_SCOPE' | translate:'Dónde buscar'">
             <button type="button" [class.selected]="searchScope === 'all'" [attr.aria-pressed]="searchScope === 'all'" (click)="setSearchScope('all')">{{ 'CHATS.ALL' | translate:'Todos' }}</button>
             <button type="button" [class.selected]="searchScope === 'chats'" [attr.aria-pressed]="searchScope === 'chats'" (click)="setSearchScope('chats')"><ion-icon name="chatbubble-ellipses-outline" aria-hidden="true"></ion-icon>{{ 'CHATS.TITLE' | translate:'Chats' }}</button>
             <button type="button" [class.selected]="searchScope === 'people'" [attr.aria-pressed]="searchScope === 'people'" (click)="setSearchScope('people')"><ion-icon name="person-outline" aria-hidden="true"></ion-icon>{{ 'CHATS.SEARCH_PEOPLE' | translate:'Personas' }}</button>
           </div>
-          @if (!query.trim()) {
-            <p class="search-hint">{{ 'CHATS.SEARCH_HINT' | translate:'Busca un chat por su nombre o encuentra a alguien por su alias o ID.' }}</p>
-          }
         }
         @if (callAlertsNotice) { <p [appTransientNotice]="callAlertsNotice" (noticeExpired)="callAlertsNotice=''" class="search-hint" role="status">{{ callAlertsNotice }}</p> }
         @if (syncNotice) { <p [appTransientNotice]="syncNotice" (noticeExpired)="syncNotice=''" class="sync-notice" role="status">{{ syncNotice }}</p> }
@@ -146,22 +143,24 @@
       </div>
       </div>
 
-      @if (query.trim()) {
+      @if (query.trim() || (showRecentSearches && searchScope === 'chats')) {
         <ion-list class="list search-results" lines="none">
-          @if (searchScope !== 'people') {
-            <h2 class="search-section-title">{{ 'CHATS.SEARCH_LOCAL' | translate:'Tus conversaciones' }} <span>{{ matchingConversations().length }}</span></h2>
-            @for (conversation of matchingConversations(); track conversation.id) {
-              <ion-item button class="list-item search-conversation" (click)="openConversation(conversation.id)">
+          @let matches = matchingConversations();
+          @if (searchScope === 'chats' || matches.length) {
+            <h2 class="search-section-title">{{ 'CHATS.SEARCH_LOCAL' | translate:'Tus conversaciones' }} <span>{{ matches.length }}</span></h2>
+            @for (conversation of matches; track conversation.id) {
+              <ion-item button [detail]="false" class="list-item search-conversation" (click)="openChatRow(conversation)">
                 @if (chat.conversationPhoto(conversation)) { <img slot="start" class="avatar avatar-img" [src]="chat.conversationPhoto(conversation)" alt=""> }
                 @else { <ion-avatar slot="start" class="avatar">{{ chat.avatarLabel(conversation) }}</ion-avatar> }
                 <ion-label class="item-copy"><strong>{{ chat.conversationTitle(conversation) }}</strong><small>{{ chat.conversationSubtitle(conversation) }}</small></ion-label>
-                <ion-icon slot="end" name="chevron-forward-outline" aria-hidden="true"></ion-icon>
+                @if (chat.hasUnreadConversation(conversation)) { <span class="conversation-unread-dot" slot="end" role="img" [attr.aria-label]="'CHATS.UNREAD_TAG' | translate:'No leído'"></span> }
+                @else { <ion-icon slot="end" name="chevron-forward-outline" aria-hidden="true"></ion-icon> }
               </ion-item>
             } @empty {
               <p class="search-empty-inline">{{ 'CHATS.SEARCH_NO_CHATS' | translate:'No hay conversaciones con ese nombre.' }}</p>
             }
           }
-          @if (searchScope !== 'chats') {
+          @if (searchScope !== 'chats' && (!matches.length || searching || searchError || searchResults.length)) {
             <h2 class="search-section-title">{{ 'CHATS.SEARCH_PEOPLE' | translate:'Personas' }}</h2>
             @if (query.trim().length < 2) {
               <p class="search-empty-inline">{{ 'CHATS.SEARCH_MIN_CHARACTERS' | translate:'Escribe al menos 2 caracteres para buscar personas.' }}</p>
@@ -171,7 +170,7 @@
               <div class="search-retry" role="alert"><p [appTransientNotice]="searchError" [appNoticeDuration]="15000">{{ searchError }}</p><button type="button" (click)="search()">{{ 'COMMON.RETRY' | translate:'Reintentar' }}</button></div>
             } @else {
               @for (person of searchResults; track person.id) {
-                <ion-item button class="list-item" (click)="startConversation(person)" [disabled]="!!startingPersonId">
+                <ion-item button [detail]="false" class="list-item" (click)="startConversation(person)" [disabled]="!!startingPersonId">
                   @if (person.profilePhotoDataUrl) { <img slot="start" class="avatar avatar-img" [src]="person.profilePhotoDataUrl" alt=""> }
                   @else { <ion-avatar slot="start" class="avatar">{{ (person.displayName || person.phone || person.alias).slice(0, 2).toUpperCase() }}</ion-avatar> }
                   <ion-label class="item-copy"><strong>{{ person.displayName || person.phone || person.alias }}</strong><small>{{ person.phone || '@' + person.alias }}</small></ion-label>
@@ -184,16 +183,13 @@
             }
           }
         </ion-list>
-      } @else if (query.length < 2 && showRecentSearches && !recentCollapsed) {
+      } @else if (showRecentSearches && !recentCollapsed) {
         <div class="recent-searches">
           @if (recentSearches.length) {
           <div class="recent-head">
-            <span>{{ 'CHATS.RECENT_SEARCHES' | translate:'Busquedas recientes' }}</span>
+            <span>{{ 'CHATS.RECENT_SEARCHES' | translate:'Búsquedas recientes' }}</span>
             <div class="recent-actions">
-              <button type="button" class="close-recents" (click)="closeSearch()" [attr.aria-label]="'CHATS.CLOSE_RECENT' | translate:'Cerrar busquedas recientes'">
-                <ion-icon name="close-outline"></ion-icon>
-              </button>
-              <button type="button" class="clear-recents" (click)="clearRecent()" [attr.aria-label]="'CHATS.DELETE_RECENT' | translate:'Eliminar busquedas recientes'">
+              <button type="button" class="clear-recents" (click)="clearRecent()" [attr.aria-label]="'CHATS.DELETE_RECENT' | translate:'Eliminar búsquedas recientes'">
                 <ion-icon name="trash-outline" aria-hidden="true"></ion-icon>
                 {{ 'CHATS.DELETE_ALL_RECENT' | translate:'Eliminar todo' }}
               </button>
@@ -203,7 +199,7 @@
             @for (person of recentSearches; track person.id) {
               @if (chat.profileSummary(person); as recentPerson) {
                 <div class="recent-tile">
-                  <button type="button" class="recent-open" (click)="startConversation(recentPerson)">
+                  <button type="button" class="recent-open" [disabled]="!!startingPersonId" (click)="startConversation(recentPerson)">
                     @if (recentPerson.profilePhotoDataUrl) {
                       <img class="avatar large avatar-img" [src]="recentPerson.profilePhotoDataUrl" alt="">
                     } @else {
@@ -212,15 +208,19 @@
                     <strong>{{ recentPerson.displayName || recentPerson.phone || recentPerson.alias }}</strong>
                     <small>{{ recentPerson.phone || '@' + recentPerson.alias }}</small>
                   </button>
-                  <button type="button" class="recent-remove" (click)="removeRecent(recentPerson, $event)" [attr.aria-label]="'CHATS.REMOVE_RECENT_SEARCH' | translate:'Quitar busqueda reciente'">
-                    <ion-icon name="close-outline"></ion-icon>
+                  <button type="button" class="recent-remove" [disabled]="startingPersonId === person.id" (click)="removeRecent(recentPerson, $event)" [attr.aria-label]="('CHATS.REMOVE_RECENT_SEARCH' | translate:'Quitar búsqueda reciente') + ' · ' + (recentPerson.displayName || recentPerson.alias)">
+                    @if (startingPersonId === person.id) { <ion-spinner name="crescent" aria-hidden="true"></ion-spinner> }
+                    @else { <ion-icon name="close-outline" aria-hidden="true"></ion-icon> }
                   </button>
                 </div>
               }
             }
           </div>
           } @else {
-            <div class="search-start"><ion-icon name="search-outline" aria-hidden="true"></ion-icon><strong>Encuentra tu próxima conversación</strong><p>Busca entre tus chats o escribe un alias o ID Nivra.</p></div>
+            <div class="search-start"><ion-icon [name]="searchScope === 'people' ? 'person-outline' : 'search-outline'" aria-hidden="true"></ion-icon>
+              <strong>{{ searchScope === 'people' ? ('CHATS.SEARCH_PEOPLE' | translate:'Personas') : ('CHATS.SEARCH_PLACEHOLDER' | translate:'Busca chats, alias o ID Nivra') }}</strong>
+              <p>{{ searchScope === 'people' ? ('CHATS.SEARCH_MIN_CHARACTERS' | translate:'Escribe al menos 2 caracteres para buscar personas.') : ('CHATS.SEARCH_HINT' | translate:'Busca un chat por su nombre o encuentra a alguien por su alias o ID.') }}</p>
+            </div>
           }
         </div>
       } @else {

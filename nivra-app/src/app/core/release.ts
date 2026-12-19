@@ -1,4 +1,4 @@
-export const NIVRA_VERSION = '11.0.2';
+export const NIVRA_VERSION = '11.0.3';
 export const NIVRA_CALL_PROTOCOL = 2;
 export const NIVRA_PUBLIC_SITE_URL = 'https://nivrapp-secure.vercel.app';
 export const NIVRA_UPDATE_URL = 'https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/latest';

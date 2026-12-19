@@ -43,7 +43,7 @@ export class TabSwipeDirective implements OnChanges, OnDestroy {
   private readonly mobileLayout = window.matchMedia('(max-width: 768px)');
   private touch: TabTouch | null = null;
   private destroyed = false;
-  private navigating = false;
+  private navigating: TabTouch | null = null;
   private generation = 0;
   private suppressClickUntil = 0;
   private preview: TabPreview | null = null;
@@ -51,9 +51,8 @@ export class TabSwipeDirective implements OnChanges, OnDestroy {
   private ownDestination = '';
   private readonly routeEvents = this.router.events.subscribe(event => {
     if (!(event instanceof NavigationStart) || event.url === this.ownDestination) return;
-    this.clearPreview();
+    this.abortGesture();
     if (this.available()) this.captureCurrent();
-    this.touch = null; ++this.generation;
     if (this.tabIndex(event.url) < 0) this.snapshots.clear();
   });
 
@@ -94,14 +93,28 @@ export class TabSwipeDirective implements OnChanges, OnDestroy {
   }
 
   private readonly reset = (): void => {
-    this.touch = null; ++this.generation; this.clearPreview(); this.snapshots.clear();
+    this.abortGesture();
+    this.snapshots.clear();
   };
 
-  private abortGesture(): void { this.touch = null; ++this.generation; this.clearPreview(); }
+  private abortGesture(): void {
+    this.touch = null;
+    this.navigating = null;
+    this.ownDestination = '';
+    ++this.generation;
+    this.clearPreview();
+  }
 
   private readonly start = (event: TouchEvent): void => {
+    // A completed swipe owns its animation until navigation settles or a
+    // lifecycle, route or account change explicitly cancels its generation.
+    if (this.navigating) return;
     this.abortGesture();
-    if (this.navigating || event.touches.length !== 1 || !this.available() || this.hasOverlay()) return;
+    if (event.touches.length !== 1) return;
+    // A new physical touch on the destination isn't the previous swipe's
+    // synthetic click, even when the user taps within 350 ms.
+    this.suppressClickUntil = 0;
+    if (!this.available() || this.hasOverlay()) return;
     const path = event.composedPath().filter(node => node instanceof Element) as Element[];
     if (this.protectedSurface(path) || this.editing()) return;
     const point = event.touches[0];
@@ -148,6 +161,10 @@ export class TabSwipeDirective implements OnChanges, OnDestroy {
   }
 
   private readonly end = (event: TouchEvent): void => {
+    if (this.navigating) {
+      if (this.preview && event.cancelable && !this.hasOverlay()) event.preventDefault();
+      return;
+    }
     const touch = this.touch;
     this.touch = null;
     if (!touch || event.touches.length || !this.sameContext(touch) || this.hasOverlay() || this.editing()) { this.clearPreview(); return; }
@@ -166,7 +183,7 @@ export class TabSwipeDirective implements OnChanges, OnDestroy {
     if (!destination) { void this.finishProgress(false); return; }
     if (event.cancelable) event.preventDefault();
     this.suppressClickUntil = performance.now() + 350;
-    this.navigating = true;
+    this.navigating = touch;
     const generation = this.generation;
     // Let the row finish its own touchend before closing it. No ionSwipe action
     // is dispatched here and normal short row gestures never enter this path.
@@ -185,7 +202,15 @@ export class TabSwipeDirective implements OnChanges, OnDestroy {
       if (!navigated || this.destroyed || this.tabSwipeScope !== touch.scope || this.router.url !== destination) return;
     } catch {
       // A cancelled route or detached row leaves the usual tab buttons usable.
-    } finally { this.ownDestination = ''; this.clearPreview(); this.navigating = false; }
+    } finally {
+      // A delayed Ionic close can finish after a suspend/resume or a switch
+      // of account. It must never remove a newer gesture's preview.
+      if (this.navigating === touch) {
+        this.ownDestination = '';
+        this.clearPreview();
+        this.navigating = null;
+      }
+    }
   }
 
   private viewport(): HTMLElement { return this.host.querySelector<HTMLElement>('.route-stage') ?? this.host; }

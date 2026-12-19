@@ -395,6 +395,21 @@ ion-popover.chats-actions-popover { --width: 250px; --background: var(--nivra-pa
   color: var(--nivra-muted);
   background: rgba(255, 255, 255, .055);
 }
+.search-box button ion-icon { font-size: 20px; }
+.search-results .list-item::part(native) { min-height: 66px; padding: 9px 10px; gap: 10px; }
+.search-results .list-item .avatar, .recent-open .avatar.large {
+  width: 44px;
+  height: 44px;
+  margin: 0;
+  border-radius: 50%;
+  color: var(--nivra-brand-2);
+  background: var(--nivra-selection);
+  font-size: 14px;
+  font-weight: 700;
+}
+.search-results .list-item ion-icon[slot=end] { margin-inline: 8px; color: var(--nivra-muted); font-size: 18px; }
+.search-results .conversation-unread-dot { margin-inline: 12px; }
+.search-results .list-item ion-label { margin: 0; }
 
 .chat-list-shell {
   flex: 1;
@@ -797,7 +812,8 @@ time {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
   gap: 8px;
-  overflow: hidden;
+  overflow: auto;
+  overscroll-behavior-y: contain;
   padding: 2px 14px 18px;
 }
 
@@ -849,65 +865,63 @@ time {
   font-size: 12px;
   font-weight: 600;
 }
-.recent-head button:focus-visible {
+.recent-head button:focus-visible,
+.recent-open:focus-visible,
+.recent-remove:focus-visible {
   outline: 2px solid var(--nivra-brand);
   outline-offset: -2px;
 }
 
 .recent-row {
   min-width: 0;
-  display: flex;
-  gap: 10px;
-  overflow-x: auto;
-  overflow-y: hidden;
-  overscroll-behavior-x: contain;
-  scroll-snap-type: x mandatory;
-  padding: 4px 2px 10px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  padding-block-end: var(--ion-safe-area-bottom, env(safe-area-inset-bottom, 0px));
 }
 
 .recent-tile {
-  position: relative;
-  flex: 0 0 88px;
-  min-width: 88px;
-  scroll-snap-align: start;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 44px;
+  align-items: center;
+  gap: 4px;
 }
 
 .recent-open {
-  width: 100%;
+  min-width: 0;
   border: 1px solid transparent;
-  border-radius: 8px;
-  padding: 10px 4px 8px;
+  border-radius: 14px;
+  padding: 10px 6px;
   display: grid;
-  justify-items: center;
-  gap: 6px;
-  text-align: center;
+  grid-template-columns: 44px minmax(0, 1fr);
+  align-items: center;
+  gap: 2px 12px;
+  text-align: start;
+  cursor: pointer;
   color: var(--nivra-text);
   background: transparent;
-  transition: background .16s ease, border-color .16s ease, transform .16s ease;
+  transition: background .16s ease, border-color .16s ease;
 }
 
+.recent-open .avatar { grid-row: span 2; }
+.recent-open strong { font-size: 15px; font-weight: 650; }
+.recent-open small { font-size: 13px; }
+.recent-open:disabled { cursor: progress; }
 .recent-open:hover,
 .recent-open:focus-visible {
-  transform: translateY(-1px);
   border-color: var(--nivra-line);
-  background: rgba(255, 255, 255, .052);
-  outline: 0;
+  background: var(--nivra-bg-3);
 }
 
 .recent-remove {
-  position: absolute;
-  top: 4px;
-  right: 4px;
-  width: 24px;
-  height: 24px;
-  opacity: 0;
-  transition: opacity .16s ease;
+  width: 44px;
+  height: 44px;
+  cursor: pointer;
+  font-size: 18px;
+  background: transparent;
 }
-
-.recent-tile:hover .recent-remove,
-.recent-tile:focus-within .recent-remove {
-  opacity: 1;
-}
+.recent-remove ion-spinner { width: 18px; height: 18px; }
+.recent-remove:hover { color: var(--nivra-brand-2); background: var(--nivra-selection); }
 
 .recent-open strong,
 .recent-open small {

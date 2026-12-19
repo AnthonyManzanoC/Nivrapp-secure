@@ -3,7 +3,7 @@ namespace Nivra.Api.Services;
 public static class ClientCompatibility
 {
     public const int CallProtocol = 2;
-    public const string Version = "11.0.2";
+    public const string Version = "11.0.3";
     public const string UpdateUrl = "https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/latest";
 
     public static bool RequiresCallProtocol(PathString path, string method)
