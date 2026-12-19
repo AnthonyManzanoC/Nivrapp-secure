@@ -19,7 +19,7 @@ async function closeProtectedNotifications(previousScopes) {
     const data = normalizeData(notification.data || {});
     const scope = state?.scopes?.find(item => item.userId === data.recipientUserId && item.deviceId === data.recipientDeviceId);
     const prior = Array.isArray(previousScopes) ? previousScopes.find(item => item?.userId === data.recipientUserId && item?.deviceId === data.recipientDeviceId) : null;
-    if (scope && protectedPreview(scope, data) && (!prior || !protectedPreview(prior, data))) notification.close();
+    if ((!scope && prior) || (scope && protectedPreview(scope, data) && (!prior || !protectedPreview(prior, data)))) notification.close();
   }
 }
 
@@ -44,12 +44,17 @@ self.addEventListener('notificationclick', (event) => {
   })());
 });
 
+let firebaseBackgroundBound = false;
 self.addEventListener('push', (event) => {
   const payload = readStandardWebPushPayload(event);
   const data = normalizeData(payload?.data || payload || {});
-  if (data.nivraWebPush !== '1') {
-    return;
-  }
+  // Continue to handle data-only deliveries when a cold worker cannot load
+  // the Firebase scripts. Never interpret a fallback payload as an account action.
+  const fallback = !firebaseBackgroundBound && payload?.data && !payload.notification
+    && (payload.from || payload.fcmMessageId || payload.message_id)
+    && ['message', 'incoming-call', 'missed-call', 'call-answered-elsewhere', 'end-call',
+      'call-ended', 'call-rejected', 'call-timeout', 'call-failed'].includes(normalizeType(data.type));
+  if (data.nivraWebPush !== '1' && !fallback) return;
   event.waitUntil(showNivraNotification(data).catch(() => undefined));
 });
 
@@ -83,8 +88,10 @@ try {
 
   messaging.onBackgroundMessage((payload) => {
     const data = normalizeData(payload.data || {});
+    if (data.nivraWebPush === '1') return;
     return showNivraNotification(data).catch(() => undefined);
   });
+  firebaseBackgroundBound = true;
 } catch {
   // Standard Web Push must keep working even if Firebase's worker runtime is unavailable.
 }
@@ -96,34 +103,54 @@ async function showNivraNotification(data) {
   if (!registeredScope(state, data)) return;
   const clientsList = await clients.matchAll({ type: 'window', includeUncontrolled: true });
   const type = normalizeType(data.type);
-  if (type === 'call-answered-elsewhere') {
-    if (!data.callId || !data.answeredByDeviceId || data.answeredByDeviceId === data.recipientDeviceId) return;
+  const incoming = type === 'incoming-call';
+  const expired = () => (incoming || type === 'message') && Number(data.expiresAt) > 0 && Number(data.expiresAt) <= Date.now();
+  if (expired() || (incoming && (data.callerUserId || data.initiatorUserId) === data.recipientUserId)) return;
+  const answered = type === 'call-answered-elsewhere';
+  if (answered && (!data.callId || !data.answeredByDeviceId || data.answeredByDeviceId === data.recipientDeviceId)) return;
+  if (data.callId && (answered || ['end-call', 'call-ended', 'call-rejected', 'call-timeout', 'call-failed', 'missed-call'].includes(type))) {
     await rememberSilencedRing(data);
     for (const notification of await self.registration.getNotifications()) {
-      if (ringKey(normalizeData(notification.data || {})) === ringKey(data)) notification.close();
+      const previous = normalizeData(notification.data || {});
+      if (normalizeType(previous.type) === 'incoming-call' && ringKey(previous) === ringKey(data)) notification.close();
     }
-    for (const client of clientsList) client.postMessage({ type: 'nivra.push.received', intent: 'receive', data });
-    return;
+    if (type !== 'missed-call') {
+      notifyClients(clientsList, data);
+      return;
+    }
   }
-  const incoming = type === 'incoming-call' || type === 'incomingcall';
   if (incoming && await isSilencedRing(data)) return;
   if (normalizeType(data.type) === 'force-wipe' && data.code === 'FORCE_WIPE') {
     await markPendingWipe(data);
-    for (const client of clientsList) client.postMessage({ type: 'nivra.push.received', intent: 'receive', data });
+    notifyClients(clientsList, data);
     return;
   }
   const visible = clientsList.filter(client => client.focused || client.visibilityState === 'visible');
   // B's visible tab cannot suppress A's notice. Require exact-scope acknowledgement.
   const acknowledged = await Promise.all(visible.map(client => deliverReceipt(client, data)));
   if (acknowledged.some(Boolean)) return;
+  if (type === 'message' && data.messageId) {
+    const shown = await self.registration.getNotifications().catch(() => []);
+    if (shown.some(({ data: prior }) => prior?.messageId === data.messageId &&
+      prior.conversationId === data.conversationId && prior.recipientUserId === data.recipientUserId &&
+      prior.recipientDeviceId === data.recipientDeviceId)) return;
+  }
   const visual = await visualForData(data, state);
   if (incoming && await isSilencedRing(data)) return;
+  const latest = await readPushState();
+  if (!registeredScope(latest, data) || expired()) return;
+  const active = activeScope(latest, data);
+  const scope = latest.scopes.find(item => item.userId === data.recipientUserId && item.deviceId === data.recipientDeviceId);
+  if (!active || protectedPreview(scope, data)) {
+    visual.title = 'Nivra';
+    visual.body = genericBody(type);
+  }
   await self.registration.showNotification(visual.title, {
     body: visual.body, tag: visual.tag, data,
     icon: '/assets/icon/favicon.png', badge: '/assets/icon/favicon.png',
     requireInteraction: visual.requireInteraction,
-    renotify: visual.requireInteraction,
-    actions: visual.type === 'incoming-call' && activeScope(state, data)
+    renotify: visual.requireInteraction || (type === 'message' && !!data.messageId),
+    actions: visual.type === 'incoming-call' && active
       ? [{ action: 'accept', title: 'Contestar' }, { action: 'decline', title: 'Rechazar' }] : []
   });
 }
@@ -152,6 +179,13 @@ async function rememberSilencedRing(data) {
   } finally { db.close(); }
 }
 
+function notifyClients(windows, data) {
+  for (const client of windows) {
+    try { client.postMessage({ type: 'nivra.push.received', intent: 'receive', data }); }
+    catch { /* A tab can close after matchAll. */ }
+  }
+}
+
 function deliverReceipt(client, data) {
   return new Promise(resolve => {
     const channel = new MessageChannel();
@@ -160,7 +194,10 @@ function deliverReceipt(client, data) {
       if (event.data?.handled !== true) return;
       clearTimeout(timer); channel.port1.close(); resolve(true);
     };
-    client.postMessage({ type: 'nivra.push.received', intent: 'receive', data }, [channel.port2]);
+    try { client.postMessage({ type: 'nivra.push.received', intent: 'receive', data }, [channel.port2]); }
+    catch {
+      clearTimeout(timer); channel.port1.close(); channel.port2.close(); resolve(false);
+    }
   });
 }
 
@@ -383,7 +420,8 @@ function readStandardWebPushPayload(event) {
 }
 
 function normalizeType(type) {
-  return String(type || '').replace(/_/g, '-').toLowerCase();
+  const value = String(type || '').replace(/_/g, '-').toLowerCase();
+  return value === 'incomingcall' ? 'incoming-call' : value;
 }
 
 function b64bytes(value) {

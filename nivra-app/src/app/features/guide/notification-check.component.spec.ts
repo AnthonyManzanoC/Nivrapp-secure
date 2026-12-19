@@ -1,5 +1,5 @@
 import { signal } from '@angular/core';
-import { TestBed } from '@angular/core/testing';
+import { fakeAsync, flushMicrotasks, TestBed, tick } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import { Capacitor } from '@capacitor/core';
 import { TranslateService } from '../../core/services/translate.service';
@@ -74,5 +74,86 @@ describe('notification diagnosis lifecycle', () => {
     push.refreshStatus.and.rejectWith(new Error('offline'));
     await panel.check(); expect(panel.checked()).toBeTrue(); expect(panel.busy()).toBeFalse(); expect(panel.reachable()).toBeFalse();
     await panel.check(true); expect(push.requestPermissionAndRegister).toHaveBeenCalledTimes(1);
+  });
+
+  it('follows the live registration after revocation or background repair without another button press', async () => {
+    push.registeredOnServer.set(true);
+    const panel = create(); TestBed.flushEffects(); await Promise.resolve();
+    expect(panel.registered()).toBeTrue();
+    push.registeredOnServer.set(false);
+    expect(panel.registered()).toBeFalse();
+    push.registeredOnServer.set(true);
+    expect(panel.registered()).toBeTrue();
+    push.refreshStatus.and.resolveTo(false);
+    await panel.check();
+    expect(panel.registered()).toBeNull();
+  });
+
+  it('automatically rechecks once after returning from settings and never asks for a new permission', fakeAsync(() => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    spyOn(Capacitor, 'getPlatform').and.returnValue('android');
+    push.permission.set('denied');
+    const fixture = TestBed.createComponent(NotificationCheckComponent);
+    fixture.detectChanges(); flushMicrotasks(); fixture.detectChanges();
+    const panel = fixture.componentInstance;
+    expect(panel.blocked()).toBeTrue();
+    const native = TestBed.inject(NativeDeviceService);
+    fixture.nativeElement.querySelector('button.primary').click(); flushMicrotasks();
+    expect(native.openNotificationSettings).toHaveBeenCalledOnceWith('app');
+    push.refreshStatus.and.callFake(async () => { push.permission.set('granted'); return true; });
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('focus'));
+    tick(300); flushMicrotasks();
+    expect(push.refreshStatus).toHaveBeenCalledTimes(2);
+    expect(panel.permissionOk()).toBeTrue();
+    expect(push.requestPermissionAndRegister).not.toHaveBeenCalled();
+    window.dispatchEvent(new Event('focus'));
+    fixture.destroy();
+    tick(500);
+    expect(push.refreshStatus).toHaveBeenCalledTimes(2);
+  }));
+
+  it('does not confuse a failed permission or registration attempt with an unreachable server', async () => {
+    spyOn(Capacitor, 'getPlatform').and.returnValue('android');
+    push.requestPermissionAndRegister.and.rejectWith(new Error('private plugin detail'));
+    const panel = create(); TestBed.flushEffects(); await Promise.resolve();
+    await panel.check(true);
+    expect(panel.reachable()).toBeTrue();
+    expect(panel.registered()).toBeFalse();
+    expect(panel.notice()).toBe('COMMON.ACTION_ERROR');
+    push.callChannelEnabled.set(false);
+    await panel.check(true);
+    expect(push.requestPermissionAndRegister).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows the delivery limitation outside the collapsed test and avoids cloud registration claims on Windows', async () => {
+    const fixture = TestBed.createComponent(NotificationCheckComponent);
+    Object.defineProperty(fixture.componentInstance, 'desktop', { value: true });
+    push.registeredOnServer.set(true);
+    fixture.detectChanges(); await fixture.whenStable(); fixture.detectChanges();
+    const root = fixture.nativeElement as HTMLElement;
+    expect(root.querySelectorAll('li').length).toBe(3);
+    expect(root.textContent).toContain('Avisos en Windows');
+    expect(root.textContent).not.toContain('Registro de este dispositivo');
+    expect(root.querySelector('.limit')?.textContent).toContain('no garantizan la entrega');
+    expect(root.querySelector('details .limit')).toBeNull();
+  });
+
+  it('never carries a late settings failure or registration attempt across accounts', async () => {
+    spyOn(Capacitor, 'getPlatform').and.returnValue('android');
+    const panel = create(); TestBed.flushEffects(); await Promise.resolve();
+    let reject!: (reason: Error) => void;
+    const native = TestBed.inject(NativeDeviceService);
+    (native.openNotificationSettings as jasmine.Spy).and.returnValue(new Promise<void>((_, fail) => reject = fail));
+    const old = panel.settings('calls');
+    session.set(null);
+    TestBed.flushEffects();
+    reject(new Error('previous account'));
+    await old;
+    await panel.check(true);
+    expect(panel.notice()).toBe('');
+    expect(panel.checked()).toBeFalse();
+    expect(push.requestPermissionAndRegister).not.toHaveBeenCalled();
+    expect(push.refreshStatus).toHaveBeenCalledTimes(1);
   });
 });

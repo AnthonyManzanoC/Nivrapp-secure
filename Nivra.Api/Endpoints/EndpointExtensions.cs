@@ -4344,18 +4344,13 @@ public static partial class EndpointExtensions
                 string.IsNullOrWhiteSpace(request.Token) || request.Token.Length > 32768 ||
                 (provider != "fcm" && provider != "webpush"))
                 return Results.Unauthorized();
-            var session = await store.FindSessionByRefreshHashAsync(tokenService.HashOpaqueToken(request.RefreshToken), timeProvider.GetUtcNow(), cancellationToken);
-            var user = session is null ? null : await store.GetUserAsync(session.UserId, cancellationToken);
-            var device = session is null ? null : await store.GetDeviceAsync(session.DeviceId, cancellationToken);
-            if (!NativePushRegistrationPolicy.IsAllowed(session, user, device, request.UserId, request.DeviceId, timeProvider.GetUtcNow()))
-                return Results.Unauthorized();
             var push = new PushTokenRecord
             {
-                Id = NivraIds.NewId("psh"), UserId = session!.UserId, DeviceId = session.DeviceId,
+                Id = NivraIds.NewId("psh"), UserId = request.UserId, DeviceId = request.DeviceId,
                 Provider = provider, TokenHash = tokenService.HashOpaqueToken(request.Token.Trim()),
                 TokenCiphertext = pushNotifications.ProtectToken(request.Token.Trim()), CreatedAt = timeProvider.GetUtcNow()
             };
-            if (!await store.TryRenewNativePushTokenAsync(push, cancellationToken)) return Results.Unauthorized();
+            if (!await store.TryRenewNativePushTokenAsync(push, tokenService.HashOpaqueToken(request.RefreshToken), cancellationToken)) return Results.Unauthorized();
             return Results.Ok(new { registered = true, fcmReady = pushNotifications.IsFcmConfigured });
         }).RequireRateLimiting("auth");
 

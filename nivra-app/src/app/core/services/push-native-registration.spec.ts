@@ -170,11 +170,51 @@ describe('saved account push registration and routing', () => {
     session.set(account()); await flush();
     nativePermissions.check.and.resolveTo({ receive: 'prompt' });
     const permission = nativePermissions.request.and.resolveTo({ receive: 'granted' });
-    spyOn(service, 'refreshStatus').and.resolveTo(false);
+    const status = spyOn(service, 'refreshStatus').and.resolveTo(false);
+    spyOn<any>(service, 'initializeNativeFirebase').and.rejectWith(new Error('offline'));
     expect(await service.requestPermissionAndRegister()).toBeFalse();
+    expect(status).not.toHaveBeenCalled();
     expect(permission).toHaveBeenCalledTimes(1);
     expect(service.permission()).toBe('granted');
     expect(service.nativeBackgroundReady()).toBeFalse();
+  });
+
+  it('schedules recovery after an offline registration even with an old token on file', async () => {
+    session.set(account()); credentials.set([account()]); await flush();
+    spyOnProperty(document, 'visibilityState').and.returnValue('visible');
+    nativePermissions.check.and.resolveTo({ receive: 'granted' });
+    service.tokenId.set('previous'); service.registeredOnServer.set(true); service.serverReady.set(true);
+    native.syncPushRegistrations.and.rejectWith(new Error('bridge restarting'));
+    expect(await service.initialize()).toBeFalse();
+    expect(service.permission()).toBe('granted');
+    expect(service.nativeBackgroundReady()).toBeFalse();
+    expect((service as any).nativeRepairTimer).not.toBeNull();
+    expect(api.get).not.toHaveBeenCalled();
+  });
+
+  it('keeps a fresh registration when an older diagnostic finishes late', async () => {
+    session.set(account()); await flush();
+    const status = new Subject<any>();
+    api.get.and.returnValue(status);
+    api.post.and.returnValue(of({ id: 'fresh', fcmReady: true }));
+    const check = service.refreshStatus();
+    await (service as any).registerServerToken('token');
+    status.next({ hasRegistration: false, fcmReady: false }); status.complete();
+    expect(await check).toBeTrue();
+    expect(service.registeredOnServer()).toBeTrue();
+    expect(service.serverReady()).toBeTrue();
+  });
+
+  it('alerts for distinct messages in one chat while coalescing socket and push delivery', async () => {
+    credentials.set([account()]); session.set(account()); await flush();
+    const toast = spyOn<any>(service, 'showForegroundToast').and.resolveTo();
+    spyOn<any>(service, 'isAppInteractive').and.returnValue(true);
+    const data = { type: 'message', recipientUserId: 'alice', recipientDeviceId: 'phone-alice',
+      conversationId: 'chat', tag: 'chat', messageId: 'first' };
+    await (service as any).handlePushData(data, 'web-fcm');
+    await (service as any).handlePushData(data, 'realtime');
+    await (service as any).handlePushData({ ...data, messageId: 'second' }, 'web-fcm');
+    expect(toast).toHaveBeenCalledTimes(2);
   });
 
   it('detects app-level and message-channel settings without confusing them with FCM registration', async () => {
@@ -355,6 +395,29 @@ describe('saved account push registration and routing', () => {
     expect(session().user.id).toBe('bob'); expect(service.lastMessage()).toBeNull();
   });
 
+  it('keeps late calls silent after hangup and rejects expired message deliveries', async () => {
+    credentials.set([account()]); session.set(account()); await flush();
+    const toast = spyOn<any>(service, 'showForegroundToast').and.resolveTo();
+    spyOn<any>(service, 'isAppInteractive').and.returnValue(true);
+    const recipient = { recipientUserId: 'alice', recipientDeviceId: 'phone-alice' };
+    await (service as any).handlePushData({ ...recipient, type: 'end_call', callId: 'old' }, 'native-fcm');
+    await (service as any).handlePushData({ ...recipient, type: 'incoming_call', callId: 'old' }, 'realtime');
+    await (service as any).handlePushData({ ...recipient, type: 'message', messageId: 'expired',
+      expiresAt: String(Date.now() - 1) }, 'native-fcm');
+    expect(toast).not.toHaveBeenCalled();
+    await (service as any).handlePushData({ ...recipient, type: 'incoming_call', callId: 'new' }, 'realtime');
+    expect(toast).toHaveBeenCalledTimes(1);
+  });
+
+  it('refreshes web push configuration after an offline fallback and shares simultaneous lookups', async () => {
+    const load = spyOn<any>(service, 'loadWebFirebaseConfig').and.returnValues(
+      Promise.resolve(null), Promise.resolve({ webPushPublicKey: 'current' }));
+    const config = () => (service as any).resolveWebFirebaseConfig();
+    expect(await Promise.all([config(), config()])).toEqual([null, null]);
+    expect((await config()).webPushPublicKey).toBe('current');
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
   it('shows a generic desktop notice and switches the exact saved account only after its actual click', async () => {
     (Capacitor.isNativePlatform as jasmine.Spy).and.returnValue(false);
     credentials.set([account(), account('bob')]); session.set(account('bob'));
@@ -370,6 +433,7 @@ describe('saved account push registration and routing', () => {
     try {
       await (service as any).handlePushData({ type: 'message', messageId: 'm-a', recipientUserId: 'alice', recipientDeviceId: 'phone-alice', conversationId: 'chat-a' }, 'desktop-inactive');
       expect(notices.length).toBe(1); expect(notices[0].title).toBe('Nivra'); expect(notices[0].options.body).toBe('Nueva actividad en tu otra cuenta');
+      expect(notices[0].options.renotify).toBeTrue();
       expect(switchAccount).not.toHaveBeenCalled(); expect(service.lastMessage()).toBeNull();
       notices[0].onclick(); await delivery.calls.mostRecent().returnValue;
       expect(switchAccount).toHaveBeenCalledOnceWith('alice', 'phone-alice'); expect(service.lastMessage()?.data?.['nivraRouteIntent']).toBe('tap');

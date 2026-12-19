@@ -13,7 +13,6 @@ import { ContactSyncService } from './contact-sync.service';
 import { CryptoService } from './crypto.service';
 import { NivraApiService } from './nivra-api.service';
 import { NativeDeviceService } from './native-device.service';
-import { SignalrService } from './signalr.service';
 import { DeviceWipeService } from './device-wipe.service';
 import { CallsService } from './calls.service';
 import { DesktopInactivePushService } from './desktop-inactive-push.service';
@@ -53,7 +52,6 @@ export class PushService {
   private readonly contactSync = inject(ContactSyncService);
   private readonly crypto = inject(CryptoService);
   private readonly nativeDevice = inject(NativeDeviceService);
-  private readonly realtime = inject(SignalrService);
   private readonly toastController = inject(ToastController);
   private readonly deviceWipe = inject(DeviceWipeService);
   private readonly calls = inject(CallsService);
@@ -63,7 +61,9 @@ export class PushService {
   private foregroundBound = false;
   private serviceWorkerBound = false;
   private nativeBound = false;
-  private initializing = false;
+  private registration: { scope: string; promise: Promise<boolean> } | null = null;
+  private registrationRevision = 0;
+  private lastWebSuccessAt = 0;
   private observedNativeSession = false;
   private registrationEpoch = 0;
   private scopeSync: Promise<void> = Promise.resolve();
@@ -105,9 +105,14 @@ export class PushService {
     && this.callChannelEnabled() !== false);
 
   constructor() {
-    const foregroundRepair = () => {
-      if (Capacitor.isNativePlatform() && document.visibilityState !== 'hidden') {
+    const foregroundRepair = (event: Event) => {
+      if (document.visibilityState === 'hidden' || !this.auth.isAuthenticated()) return;
+      if (Capacitor.isNativePlatform()) {
+        if (event.type === 'online' && !this.nativeRegistrationReady()) this.lastNativeAttemptAt = 0;
         void this.resumeNativeRegistration().catch(() => undefined);
+      } else if (!this.isElectronRuntime() && 'Notification' in window && Notification.permission === 'granted'
+          && (this.lastWebSuccessAt === 0 || Date.now() - this.lastWebSuccessAt >= 6 * 3600_000)) {
+        void this.initialize().catch(() => undefined);
       }
     };
     window.addEventListener('online', foregroundRepair);
@@ -142,6 +147,9 @@ export class PushService {
         this.observedPushScope = pushScope;
         for (const toast of this.foregroundToasts.keys()) void toast.dismiss(undefined, 'account-changed').catch(() => undefined);
         this.tokenId.set(null); this.registeredOnServer.set(null); this.serverReady.set(false);
+        this.lastWebSuccessAt = 0;
+        this.error.set('');
+        if (this.registration?.scope !== pushScope) this.registering.set(false);
         this.lastNativeSuccessAt = 0; this.lastNativeAttemptAt = 0; this.nativeRepairAttempt = 0;
         this.cancelNativeRepair();
       }
@@ -165,36 +173,37 @@ export class PushService {
     });
   }
 
-  async initialize(options: { requestPermission?: boolean } = {}): Promise<boolean> {
-    if (this.initializing || !this.auth.isAuthenticated()) {
-      return false;
-    }
-    this.initializing = true;
+  initialize(options: { requestPermission?: boolean } = {}): Promise<boolean> {
+    if (this.destroyRef.destroyed || !this.auth.isAuthenticated()) return Promise.resolve(false);
     const scope = this.pushScope();
+    if (this.registration?.scope === scope) return this.registration.promise;
+    const promise = this.initializeForScope(scope, options).finally(() => {
+      if (this.registration?.promise !== promise) return;
+      this.registration = null;
+      this.registering.set(false);
+      if (this.destroyRef.destroyed || scope !== this.pushScope() || !Capacitor.isNativePlatform()) return;
+      if (this.nativeRegistrationReady()) {
+        this.lastNativeSuccessAt = Date.now(); this.nativeRepairAttempt = 0; this.cancelNativeRepair();
+      } else this.scheduleNativeRepair();
+    });
+    this.registration = { scope, promise };
+    return promise;
+  }
+
+  private async initializeForScope(scope: string, options: { requestPermission?: boolean }): Promise<boolean> {
     const current = () => !this.destroyRef.destroyed && scope === this.pushScope();
+    const revision = this.registrationRevision;
     if (Capacitor.isNativePlatform()) this.lastNativeAttemptAt = Date.now();
     this.registering.set(true);
     this.error.set('');
     try {
-      if (!await this.auth.ensureFreshSession()) {
-        if (current()) this.error.set('No se pudo comprobar la sesión para activar avisos. Revisa la conexión e inténtalo de nuevo.');
-        return false;
-      }
-      if (!current()) return false;
-      const reachable = await this.refreshStatus();
-      if (!current()) return false;
-      if (!reachable) {
-        this.error.set('No se pudo comprobar el servicio de avisos. Vuelve a intentar cuando tengas conexión.');
-        return false;
-      }
+      // Registration itself authenticates and verifies the provider. Never
+      // require a second, short-lived status probe first on a sleeping API.
+      if (Capacitor.isNativePlatform()) return await this.initializeNativeFirebase(options);
+      if (this.isElectronRuntime()) return await this.initializeDesktopNotifications(options);
       this.bindServiceWorkerMessages();
-      await this.consumePendingWebPushIntent();
+      await this.consumePendingWebPushIntent().catch(() => undefined);
       if (!current()) return false;
-      if (this.isElectronRuntime()) return this.initializeDesktopNotifications(options);
-      if (Capacitor.isNativePlatform()) {
-        return await this.initializeNativeFirebase(options);
-      }
-
       if (!('Notification' in window)) {
         this.permission.set('unsupported');
         return false;
@@ -205,28 +214,33 @@ export class PushService {
       }
 
       const supported = await isSupported().catch(() => false);
+      if (!current()) return false;
       this.supported.set(supported);
       if (!supported) {
         return this.initializeDesktopNotifications(options);
       }
 
       const permission = await this.ensureWebNotificationPermission(options.requestPermission === true);
-      if (permission !== 'granted') {
+      if (!current() || permission !== 'granted') {
         return false;
       }
       const registration = await this.registerFirebaseMessagingServiceWorker();
       const webConfig = await this.resolveWebFirebaseConfig();
+      if (!current()) return false;
       if (!webConfig) {
         this.error.set('Firebase Web Push no esta configurado.');
         return this.initializeDesktopNotifications(options);
       }
       const remoteRegistration = await this.getRemoteWebPushRegistration(webConfig, registration, options.requestPermission === true);
+      if (!current()) return false;
       if (!remoteRegistration?.token) {
         this.error.set('No se obtuvo token remoto FCM/Web Push.');
         return false;
       }
 
       await this.registerServerToken(remoteRegistration.token, remoteRegistration.provider);
+      if (!current()) return false;
+      this.lastWebSuccessAt = Date.now();
       this.clearFirebaseRegistrationBackoff();
       return true;
     } catch (error) {
@@ -234,20 +248,17 @@ export class PushService {
       if (this.isElectronRuntime()) {
         return this.initializeDesktopNotifications(options);
       }
-      if (this.shouldResetFirebaseMessagingState(error)) {
-        this.deferFirebaseRegistrationRetry();
-        await this.cleanupRejectedWebPushState().catch(() => undefined);
+      // Only getWebFcmToken may diagnose an invalid Firebase installation.
+      // A rejected API session must never erase a working browser subscription.
+      if (revision === this.registrationRevision) {
+        this.registeredOnServer.set(null);
+        this.lastNativeSuccessAt = 0;
+        this.lastWebSuccessAt = 0;
       }
-      this.error.set(this.firebaseMessagingErrorMessage(error));
+      this.error.set(Capacitor.isNativePlatform()
+        ? 'No se pudo confirmar el registro de este teléfono. Nivra volverá a intentarlo al recuperar la conexión.'
+        : 'No se pudo confirmar el registro de este navegador. Revisa tu conexión y vuelve a intentarlo.');
       return false;
-    } finally {
-      this.initializing = false;
-      this.registering.set(false);
-      if (Capacitor.isNativePlatform()) {
-        if (this.nativeRegistrationReady()) {
-          this.lastNativeSuccessAt = Date.now(); this.nativeRepairAttempt = 0; this.cancelNativeRepair();
-        } else this.scheduleNativeRepair();
-      }
     }
   }
 
@@ -262,9 +273,20 @@ export class PushService {
       if (scope !== this.pushScope()) return false;
       this.permission.set(this.mapNativePermission(permission));
       if (permission !== 'granted') return false;
-      return this.initialize();
+      return this.registerAfterPermission(scope);
     }
-    return this.initialize({ requestPermission: true });
+    if (!this.auth.isAuthenticated() || !('Notification' in window)) return false;
+    const scope = this.pushScope();
+    if (await this.ensureWebNotificationPermission(true) !== 'granted') return false;
+    return this.registerAfterPermission(scope, true);
+  }
+
+  private async registerAfterPermission(scope: string, web = false): Promise<boolean> {
+    if (this.destroyRef.destroyed || scope !== this.pushScope()) return false;
+    // A startup check may already have captured "prompt" before the user granted access.
+    if (this.registration?.scope === scope && await this.registration.promise) return scope === this.pushScope();
+    if (scope !== this.pushScope()) return false;
+    return this.initialize({ requestPermission: web });
   }
 
   async refreshPermission(): Promise<NotificationPermission | 'unsupported'> {
@@ -302,7 +324,10 @@ export class PushService {
     if (scope !== this.pushScope() || this.permission() !== 'granted') return false;
     const now = Date.now();
     if (this.nativeRegistrationReady() && now - this.lastNativeSuccessAt < 300_000) return this.nativeBackgroundReady();
-    if (previous === 'granted' && this.lastNativeAttemptAt > 0 && now - this.lastNativeAttemptAt < 15_000) return false;
+    if (previous === 'granted' && this.lastNativeAttemptAt > 0 && now - this.lastNativeAttemptAt < 15_000) {
+      if (!this.registration && !this.nativeRegistrationReady()) this.scheduleNativeRepair();
+      return false;
+    }
     return this.initialize();
   }
 
@@ -328,6 +353,7 @@ export class PushService {
   }
 
   async refreshStatus(): Promise<boolean> {
+    const revision = this.registrationRevision;
     const session = this.auth.session();
     const scope = session ? session.user.id + ':' + session.device.id : '';
     const generation = this.auth.sessionGeneration?.();
@@ -340,6 +366,7 @@ export class PushService {
     if (!current() || !await this.auth.ensureFreshSession() || !current()) return false;
     const status = await firstValueFrom(this.api.get<PushStatusResponse>('/push-tokens/status').pipe(timeout(12_000))).catch(() => null);
     if (!current()) return false;
+    if (revision !== this.registrationRevision) return this.registeredOnServer() === true;
     if (!status) { this.serverReady.set(false); this.registeredOnServer.set(null); return false; }
     this.serverReady.set(Capacitor.isNativePlatform() ? status.fcmReady ?? status.serverReady : status.serverReady);
     this.registeredOnServer.set(status.hasRegistration ?? null);
@@ -352,6 +379,8 @@ export class PushService {
       return;
     }
     await firstValueFrom(this.api.delete(`/push-tokens/${encodeURIComponent(id)}`));
+    if (this.tokenId() !== id) return;
+    this.registrationRevision++;
     this.tokenId.set(null);
     this.registeredOnServer.set(false);
   }
@@ -409,31 +438,35 @@ export class PushService {
   }
 
   private async initializeNativeFirebase(options: { requestPermission?: boolean }): Promise<boolean> {
-    const support = await FirebaseMessaging.isSupported().catch(() => ({ isSupported: false }));
+    const scope = this.pushScope();
+    const current = () => !this.destroyRef.destroyed && scope === this.pushScope();
+    let permission = await this.refreshPermission();
+    if (!current()) return false;
+    await this.syncNativeRegistration();
+    if (!current()) return false;
+    const support = await FirebaseMessaging.isSupported();
+    if (!current()) return false;
     this.supported.set(Boolean(support.isSupported));
     if (!support.isSupported) {
       this.permission.set('unsupported');
       return false;
     }
 
-    let permission = (await this.nativePermissions.check()).receive;
-    if (options.requestPermission && permission !== 'granted') {
-      permission = (await this.nativePermissions.request()).receive;
+    if (options.requestPermission && permission === 'default') {
+      permission = this.mapNativePermission((await this.nativePermissions.request()).receive);
+      if (!current()) return false;
+      this.permission.set(permission);
     }
-    this.permission.set(this.mapNativePermission(permission));
-    if (permission !== 'granted') {
-      return false;
-    }
+    if (permission !== 'granted') return false;
 
     await this.ensureNativeChannels(options.requestPermission === true);
     await this.bindNativeFirebaseListeners();
-    await this.syncNativeRegistration();
+    if (!current()) return false;
     const token = (await FirebaseMessaging.getToken()).token;
-    if (!token) {
-      this.error.set('No se obtuvo token FCM nativo.');
-      return false;
-    }
+    if (!current()) return false;
+    if (!token) throw new Error('No se obtuvo token FCM nativo.');
     await this.registerServerToken(token);
+    if (!current()) return false;
     if (!this.serverReady()) this.error.set('El servidor todavía no tiene avisos FCM activos para este teléfono.');
     return this.nativeBackgroundReady();
   }
@@ -448,7 +481,9 @@ export class PushService {
       const privacyScopes = sessions.map(session => ({ userId: session.user.id, deviceId: session.device.id,
         hideNotificationContent: session.user.privacySettings?.hideNotificationContent === true,
         protectedConversationIds: this.privateChats.protectedIdsForUser(session.user.id) }));
-      await savePushAccountScopes(privacyScopes, scope);
+      // Android's encrypted registry is the authority for FCM. The web
+      // worker's separate IndexedDB is not needed by a native installation.
+      if (!Capacitor.isNativePlatform()) await savePushAccountScopes(privacyScopes, scope);
       if (epoch !== this.registrationEpoch) return;
       const privacySnapshot = JSON.stringify(privacyScopes.map(item => [item.userId,item.deviceId,item.hideNotificationContent,[...item.protectedConversationIds].sort()]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))));
       if (privacySnapshot !== this.notificationPrivacySnapshot) {
@@ -494,13 +529,15 @@ export class PushService {
   }
 
   private async resolveWebFirebaseConfig(): Promise<ResolvedFirebaseWebConfig | null> {
-    this.webConfigPromise ??= this.loadWebFirebaseConfig();
+    // Coalesce concurrent requests only. A fallback obtained while offline
+    // must not mask restored server settings on the next registration.
+    this.webConfigPromise ??= this.loadWebFirebaseConfig().finally(() => { this.webConfigPromise = undefined; });
     return this.webConfigPromise;
   }
 
   private async loadWebFirebaseConfig(): Promise<ResolvedFirebaseWebConfig | null> {
     const backend = await firstValueFrom(
-      this.api.get<FirebaseWebConfigResponse>('/push-tokens/web-config', { skipAuth: true }),
+      this.api.get<FirebaseWebConfigResponse>('/push-tokens/web-config', { skipAuth: true }).pipe(timeout(60_000)),
     ).catch(() => null);
     const backendConfig = backend
       ? this.normalizeWebFirebaseConfig({
@@ -670,7 +707,13 @@ export class PushService {
     const keyBytes = this.base64UrlToUint8Array(applicationServerKey);
     const keyBuffer = keyBytes.buffer.slice(keyBytes.byteOffset, keyBytes.byteOffset + keyBytes.byteLength) as ArrayBuffer;
     let existing = await activeRegistration.pushManager.getSubscription().catch(() => null);
-    if (existing && this.storedStandardWebPushPublicKey() !== applicationServerKey) {
+    const boundKey = existing?.options?.applicationServerKey;
+    const storedKey = this.storedStandardWebPushPublicKey();
+    // Browser subscription metadata survives cleared or unavailable localStorage.
+    const changed = boundKey
+      ? boundKey.byteLength !== keyBytes.byteLength || new Uint8Array(boundKey).some((byte, index) => byte !== keyBytes[index])
+      : !!storedKey && storedKey !== applicationServerKey;
+    if (existing && changed) {
       await existing.unsubscribe().catch(() => false);
       existing = null;
     }
@@ -851,8 +894,9 @@ export class PushService {
     const response = await firstValueFrom(this.api.post<PushTokenResponse>('/push-tokens', {
       provider,
       token,
-    }).pipe(timeout(20_000)));
+    }).pipe(timeout(75_000)));
     if (!sameAccount()) return;
+    this.registrationRevision++;
     this.tokenId.set(response.id);
     this.registeredOnServer.set(true);
     this.serverReady.set(Capacitor.isNativePlatform() ? response.fcmReady ?? response.serverReady : response.serverReady);
@@ -899,24 +943,29 @@ export class PushService {
     const type = this.normalizePushType(data['type']);
     const savedRecipient = sessions.some(saved => saved.user.id === userId && saved.device.id === deviceId);
     if (type === 'force-wipe' && data['code'] === 'FORCE_WIPE') {
-      const pending = [...await this.nativeDevice.pendingPushAccountWipes(), ...await pendingWebPushAccountWipes()];
+      const pending = Capacitor.isNativePlatform()
+        ? await this.nativeDevice.pendingPushAccountWipes() : await pendingWebPushAccountWipes();
       if (!savedRecipient && !pending.some(scope => scope.userId === userId && scope.deviceId === deviceId)) return;
       await this.deviceWipe.wipeAccount({ userId, deviceId });
       return;
     }
     if (!savedRecipient) return;
     const ringKey = JSON.stringify([userId, deviceId, data['callId']]);
-    if (type === 'call-answered-elsewhere') {
-      if (data['callId'] && data['answeredByDeviceId'] && data['answeredByDeviceId'] !== deviceId) {
+    const answered = type === 'call-answered-elsewhere';
+    const terminal = ['end-call', 'missed-call', 'call-ended', 'call-rejected', 'call-timeout', 'call-failed'].includes(type);
+    if (answered || (terminal && !clicked)) {
+      if (data['callId'] && (!answered || (data['answeredByDeviceId'] && data['answeredByDeviceId'] !== deviceId))) {
         const now = Date.now();
         for (const [key, expires] of this.silencedRings) if (expires <= now) this.silencedRings.delete(key);
         this.silencedRings.set(ringKey, now + 120_000);
         while (this.silencedRings.size > 100) this.silencedRings.delete(this.silencedRings.keys().next().value!);
-        await this.cancelCallNotification(data['callId'], { userId, deviceId });
+        if (answered) await this.cancelCallNotification(data['callId'], { userId, deviceId });
       }
-      return;
+      if (answered) return;
     }
     const incoming = type === 'incoming-call' || type === 'incomingcall';
+    const expiresAt = Number(data['expiresAt']);
+    if (!clicked && (incoming || type === 'message') && expiresAt > 0 && expiresAt <= Date.now()) return;
     if (incoming && (this.silencedRings.get(ringKey) ?? 0) > Date.now()) return;
     // A caller's other installation may receive an outgoing mirror. It must
     // never ring or offer to answer as though it were a callee account.
@@ -928,7 +977,7 @@ export class PushService {
     if (type === 'contact-joined' && active()) {
       this.contactSync.markContactJoinedHint();
     }
-    if (['end-call', 'missed-call', 'call-ended', 'call-rejected', 'call-timeout', 'call-failed'].includes(type)) {
+    if (terminal) {
       await this.cancelCallNotification(data['callId'], { userId, deviceId });
       if (type !== 'missed-call') return;
     }
@@ -939,9 +988,8 @@ export class PushService {
     if (data['nivraRouteIntent'] === 'tap' || data['action'] === 'accept' || data['action'] === 'decline') {
       return;
     }
-    if (source === 'web-fcm' && active() && this.realtime.connected()) {
-      return;
-    }
+    // A socket may still report "connected" while its tab is waking up.
+    // Suppress only an actual duplicate or a message already on screen.
     if (this.isMessageForVisibleConversation(data) || this.shouldSkipVisual(data)) {
       return;
     }
@@ -1135,7 +1183,7 @@ export class PushService {
       icon: 'assets/icon/favicon.png',
       requireInteraction: visual.requireInteraction,
     };
-    (options as NotificationOptions & { renotify?: boolean }).renotify = visual.requireInteraction;
+    (options as NotificationOptions & { renotify?: boolean }).renotify = visual.requireInteraction || !!data['messageId'];
     const notification = new Notification(visual.title, options);
     this.browserNotifications.add(notification);
     const callKey = data['callId'] ? JSON.stringify([data['recipientUserId'], data['recipientDeviceId'], data['callId']]) : '';
@@ -1161,7 +1209,10 @@ export class PushService {
       const data = notification.data as Record<string,string> | undefined;
       if (!data) continue;
       const scope = scopes.find(item => item.userId === data['recipientUserId'] && item.deviceId === data['recipientDeviceId']);
-      if (!scope) continue;
+      if (!scope) {
+        if (previous.some(item => item.userId === data['recipientUserId'] && item.deviceId === data['recipientDeviceId'])) notification.close();
+        continue;
+      }
       const ids = scope.protectedConversationIds ?? [];
       const prior = previous.find(item => item.userId === scope.userId && item.deviceId === scope.deviceId);
       const oldIds = prior?.protectedConversationIds ?? [];
@@ -1430,7 +1481,7 @@ export class PushService {
     const type = this.normalizePushType(data['type']);
     const incoming = type === 'incoming-call' || type === 'incomingcall';
     const key = JSON.stringify([data['recipientUserId'], data['recipientDeviceId'], incoming ? 'incoming' : type,
-      data['callId'] || data['tag'] || data['messageId'] || JSON.stringify(data)]);
+      data['callId'] || data['messageId'] || data['tag'] || JSON.stringify(data)]);
     const now = Date.now();
     for (const [tag, at] of this.visualDedupe.entries()) {
       if (now - at > 90_000) {

@@ -387,16 +387,33 @@ public sealed class PgSqlNivraStore(NivraDbContext db) : INivraStore
 
     public async Task AddPushTokenAsync(PushTokenRecord pushToken, CancellationToken cancellationToken = default)
     {
-        _ = await UpsertPushTokenAsync(pushToken, allowReassignment: true, cancellationToken);
+        _ = await UpsertPushTokenAsync(pushToken, null, cancellationToken);
     }
 
-    public Task<bool> TryRenewNativePushTokenAsync(PushTokenRecord pushToken, CancellationToken cancellationToken = default) =>
-        UpsertPushTokenAsync(pushToken, allowReassignment: false, cancellationToken);
+    public Task<bool> TryRenewNativePushTokenAsync(PushTokenRecord pushToken, string refreshTokenHash, CancellationToken cancellationToken = default) =>
+        UpsertPushTokenAsync(pushToken, refreshTokenHash, cancellationToken);
 
-    private Task<bool> UpsertPushTokenAsync(PushTokenRecord pushToken, bool allowReassignment, CancellationToken cancellationToken) =>
+    private Task<bool> UpsertPushTokenAsync(PushTokenRecord pushToken, string? refreshTokenHash, CancellationToken cancellationToken) =>
         db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
         {
             await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+            if (refreshTokenHash is not null)
+            {
+                // Keep the validated session locked until the destination is saved. Logout or
+                // refresh rotation can no longer slip between authorization and a new token row.
+                var activeSessionIds = await db.Database.SqlQuery<string>($"""
+                    SELECT s."Id" AS "Value"
+                    FROM public.sessions s
+                    JOIN public.users u ON u."Id" = s."UserId"
+                    JOIN public.devices d ON d."Id" = s."DeviceId" AND d."UserId" = s."UserId"
+                    WHERE s."RefreshTokenHash" = {refreshTokenHash}
+                        AND s."UserId" = {pushToken.UserId} AND s."DeviceId" = {pushToken.DeviceId}
+                        AND s."RevokedAt" IS NULL AND s."ExpiresAt" > statement_timestamp()
+                        AND u."DisabledAt" IS NULL AND d."RevokedAt" IS NULL AND d."IsTrusted"
+                    FOR SHARE OF s
+                    """).ToListAsync(cancellationToken);
+                if (activeSessionIds.Count != 1) return false;
+            }
             var destinationLock = $"Nivra.PushToken:{pushToken.TokenHash}";
             await db.Database.ExecuteSqlInterpolatedAsync(
                 $"SELECT pg_advisory_xact_lock(hashtextextended({destinationLock}, 0))", cancellationToken);
@@ -407,7 +424,7 @@ public sealed class PgSqlNivraStore(NivraDbContext db) : INivraStore
                 entry.State = EntityState.Detached;
             var existing = await db.PushTokens.FirstOrDefaultAsync(candidate => candidate.TokenHash == pushToken.TokenHash &&
                 candidate.UserId == pushToken.UserId && candidate.DeviceId == pushToken.DeviceId, cancellationToken);
-            if (!allowReassignment && !Nivra.Api.Services.NativePushRegistrationPolicy.CanRenewDestination(existing, pushToken.UserId, pushToken.DeviceId, pushToken.Provider))
+            if (refreshTokenHash is not null && !NativePushRegistrationPolicy.CanRenewDestination(existing, pushToken.UserId, pushToken.DeviceId, pushToken.Provider))
                 return false;
             if (existing is null) db.PushTokens.Add(pushToken);
             else

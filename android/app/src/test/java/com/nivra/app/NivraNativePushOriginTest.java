@@ -8,16 +8,22 @@ public class NivraNativePushOriginTest {
     @Test public void acceptsOnlyPinnedProductionOrigin() {
         assertTrue(NivraNativePushRegistration.isAllowedApiOrigin("https://nivra-webapp-secure.onrender.com"));
         assertTrue(NivraNativePushRegistration.isAllowedApiOrigin("https://nivrapp-secure.onrender.com"));
-        assertTrue(NivraNativePushRegistration.isAllowedApiOrigin(NivraApiFailover.THIRD));
-        assertFalse(NivraNativePushRegistration.isAllowedApiOrigin(NivraApiFailover.THIRD + ".evil.test"));
+        assertTrue(NivraNativePushRegistration.isAllowedApiOrigin(NivraApiFailover.BACKUP));
+        assertFalse(NivraNativePushRegistration.isAllowedApiOrigin(NivraApiFailover.BACKUP + ".evil.test"));
         assertFalse(NivraNativePushRegistration.isAllowedApiOrigin("https://attacker.test"));
         assertFalse(NivraNativePushRegistration.isAllowedApiOrigin("http://nivra-webapp-secure.onrender.com"));
     }
 
-    @Test public void renewalCanReachThirdHostWithoutLosingTheFixedTrustAnchor() {
-        assertArrayEquals(new String[] { NivraApiFailover.PRIMARY, NivraApiFailover.BACKUP, NivraApiFailover.THIRD }, NivraApiFailover.recoveryOrigins());
-        String[] copy = NivraApiFailover.recoveryOrigins(); copy[0] = "https://attacker.test";
-        assertEquals(NivraApiFailover.PRIMARY, NivraApiFailover.recoveryOrigins()[0]);
+    @Test public void legacySessionMigratesToTheShippedOriginsWithoutContactingTheRetiredHost() {
+        String legacy = "https://nivrapp-secure.onrender.com";
+        String primary = "https://nivra-webapp-secure.onrender.com";
+        String backup = "https://nivrapp-secure-eaqi.onrender.com";
+        assertArrayEquals(new String[] { primary, backup }, NivraApiFailover.recoveryOrigins(legacy));
+        assertArrayEquals(new String[] { primary, backup }, NivraApiFailover.recoveryOrigins(primary));
+        assertArrayEquals(new String[] { backup, primary }, NivraApiFailover.recoveryOrigins(backup));
+        assertEquals(0, NivraApiFailover.recoveryOrigins("https://untrusted.test").length);
+        String[] copy = NivraApiFailover.recoveryOrigins(legacy); copy[0] = "https://attacker.test";
+        assertEquals(primary, NivraApiFailover.recoveryOrigins(legacy)[0]);
         assertFalse(NivraApiFailover.compatible("", "b".repeat(64), 1, true));
     }
 

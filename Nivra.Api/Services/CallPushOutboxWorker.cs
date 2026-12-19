@@ -28,8 +28,12 @@ public sealed class CallPushOutboxWorker(IServiceScopeFactory scopes, TimeProvid
     {
         if (clock.GetUtcNow() >= nextExpiry)
         {
-            await ExpireRingingAsync(ct);
             nextExpiry = clock.GetUtcNow().AddSeconds(5);
+            try { await ExpireRingingAsync(ct); }
+            catch (Exception error) when (!ct.IsCancellationRequested)
+            {
+                logger.LogWarning(error, "Call expiry maintenance will retry; notification delivery can continue.");
+            }
         }
         List<CallPushOutboxItem> jobs;
         await using (var scope = scopes.CreateAsyncScope())
@@ -41,11 +45,22 @@ public sealed class CallPushOutboxWorker(IServiceScopeFactory scopes, TimeProvid
             if (now >= nextPrune)
             {
                 nextPrune = now.AddMinutes(1);
-                await db.CallPushOutbox.Where(item => item.ExpiresAt < now.AddDays(-1)).Take(250).ExecuteDeleteAsync(ct);
+                try { await db.CallPushOutbox.Where(item => item.ExpiresAt < now.AddDays(-1)).Take(250).ExecuteDeleteAsync(ct); }
+                catch (Exception error) when (!ct.IsCancellationRequested)
+                {
+                    logger.LogWarning(error, "Call notification cleanup will retry; notification delivery can continue.");
+                }
             }
         }
         await Parallel.ForEachAsync(jobs, new ParallelOptions { MaxDegreeOfParallelism = 2, CancellationToken = ct },
-            async (job, token) => await DispatchAsync(job, token));
+            async (job, token) =>
+            {
+                try { await DispatchAsync(job, token); }
+                catch (Exception error) when (!token.IsCancellationRequested)
+                {
+                    logger.LogWarning(error, "Call notification job {CallId} could not finish and will be retried.", job.CallId);
+                }
+            });
     }
 
     private async Task DispatchAsync(CallPushOutboxItem job, CancellationToken ct)
@@ -62,10 +77,11 @@ public sealed class CallPushOutboxWorker(IServiceScopeFactory scopes, TimeProvid
         var call = await db.Calls.AsNoTracking().FirstOrDefaultAsync(item => item.Id == job.CallId, ct);
         var caller = call is null || job.AnsweredDeviceId != null ? null : await db.Users.AsNoTracking().FirstOrDefaultAsync(user => user.Id == call.InitiatorUserId, ct);
         var pushes = scope.ServiceProvider.GetRequiredService<PushNotificationService>();
+        var destinationOffset = (job.Attempts - 1) * PushNotificationService.ParallelBatchSize;
         var result = await CallPushOutbox.DispatchAsync(call, job, clock.GetUtcNow(), (expires, token) => job.AnsweredDeviceId is { } answeredDevice
-            ? pushes.DispatchCallAnsweredElsewhereAsync(job.RecipientUserId, job.CallId, call?.ParticipantSessions.GetValueOrDefault(job.RecipientUserId)?.DeviceId ?? answeredDevice, expires, token)
+            ? pushes.DispatchCallAnsweredElsewhereAsync(job.RecipientUserId, job.CallId, call?.ParticipantSessions.GetValueOrDefault(job.RecipientUserId)?.DeviceId ?? answeredDevice, expires, token, destinationOffset)
             : pushes.DispatchIncomingCallAsync(job.RecipientUserId, call!.ConversationId, call.Id, call.InitiatorUserId,
-                caller?.DisplayName ?? caller?.Alias ?? "Nivra", call.Type, expires, token), ct);
+                caller?.DisplayName ?? caller?.Alias ?? "Nivra", call.Type, expires, token, destinationOffset), ct);
         now = clock.GetUtcNow();
         var owned = db.CallPushOutbox.Where(item => item.CallId == job.CallId && item.RecipientUserId == job.RecipientUserId && item.LeaseId == lease);
         if (result != CallPushDelivery.Retry || now >= job.ExpiresAt)
@@ -73,7 +89,7 @@ public sealed class CallPushOutboxWorker(IServiceScopeFactory scopes, TimeProvid
                 .SetProperty(item => item.DismissedAt, job.AnsweredDeviceId == null ? (DateTimeOffset?)null : now)
                 .SetProperty(item => item.LeaseUntil, (DateTimeOffset?)null).SetProperty(item => item.LeaseId, (string?)null), ct);
         else
-            await owned.ExecuteUpdateAsync(update => update.SetProperty(item => item.NextAttemptAt, now + CallPushOutbox.RetryDelay(job.Attempts + 1))
+            await owned.ExecuteUpdateAsync(update => update.SetProperty(item => item.NextAttemptAt, now + CallPushOutbox.RetryDelay(job.Attempts))
                 .SetProperty(item => item.LeaseUntil, (DateTimeOffset?)null).SetProperty(item => item.LeaseId, (string?)null), ct);
     }
 

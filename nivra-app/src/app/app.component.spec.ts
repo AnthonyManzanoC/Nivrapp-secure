@@ -74,6 +74,32 @@ describe('AppComponent', () => {
     } finally { draft.remove(); modal.remove(); }
   });
 
+  it('starts chat independently of push and never resumes the previous account after a switch', async () => {
+    let release!: (value: boolean) => void;
+    const generation = signal(1);
+    const initialize = jasmine.createSpy('initialize').and.returnValues(
+      new Promise<boolean>(resolve => release = resolve), Promise.resolve(true));
+    const connect = jasmine.createSpy('connect').and.resolveTo();
+    const sync = jasmine.createSpy('contact sync').and.resolveTo();
+    const battery = jasmine.createSpy('battery').and.resolveTo();
+    const app: any = Object.assign(Object.create(AppComponent.prototype), {
+      destroyRef: { destroyed: false }, push: { initialize }, realtime: { connect },
+      auth: { isAuthenticated: () => true, sessionGeneration: generation, ensureFreshSession: async () => true },
+      account: { refreshPrivacy: async () => {} }, contactSync: { syncCachedContactsInBackground: sync },
+      nativeDevice: { ensureBatteryOptimizationExemption: battery },
+    });
+    const first = app.startAuthenticatedServices(1);
+    expect(app.startAuthenticatedServices(1)).toBe(first);
+    await Promise.resolve();
+    expect(connect).toHaveBeenCalledTimes(1);
+    generation.set(2);
+    await app.startAuthenticatedServices(2);
+    release(true); await first;
+    expect(initialize).toHaveBeenCalledTimes(2);
+    expect(sync).toHaveBeenCalledTimes(2);
+    expect(battery).toHaveBeenCalledTimes(1);
+  });
+
   it('resumes HTTP chat updates without waiting for the biometric bridge or realtime handshake', async () => {
     const sync = jasmine.createSpy('sync').and.resolveTo();
     const privacy = jasmine.createSpy('privacy').and.returnValue(new Promise(() => undefined));

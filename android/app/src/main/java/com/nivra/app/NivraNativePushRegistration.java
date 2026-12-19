@@ -431,7 +431,8 @@ final class NivraNativePushRegistration {
     }
 
     static synchronized void reconcileObservedToken(Context context, String token, long observation) throws Exception {
-        if (token == null || token.trim().isEmpty() || !tokenOrder.accept(observation)) return;
+        if (token == null || token.trim().isEmpty()) throw new IllegalStateException("FCM token unavailable.");
+        if (!tokenOrder.accept(observation)) return;
         reconcileToken(context, token);
     }
 
@@ -459,6 +460,17 @@ final class NivraNativePushRegistration {
 
     static boolean registrationFresh(String token, String registeredToken, long registeredAt, long now, boolean fcmReady) {
         return token != null && !token.isEmpty() && token.equals(registeredToken) && fcmReady && registeredAt > 0 && now >= registeredAt && now - registeredAt < REGISTRATION_FRESH_MS;
+    }
+
+    static synchronized void resumePending(Context context) {
+        // The process can die between saving an FCM callback and WorkManager
+        // accepting the request. A fresh lookup is not required to resume that
+        // exact encrypted pending token; never reconstruct it from old receipts.
+        for (JSONObject account : readAll(context)) {
+            if (account.optString("pendingToken").isEmpty()) continue;
+            enqueueRegistration(context, ExistingWorkPolicy.KEEP);
+            return;
+        }
     }
 
     private static void schedule(Context context, JSONArray accounts, boolean registrationChanged) {

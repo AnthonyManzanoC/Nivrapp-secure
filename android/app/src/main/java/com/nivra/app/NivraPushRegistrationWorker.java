@@ -9,9 +9,10 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.function.Function;
 
 public final class NivraPushRegistrationWorker extends Worker {
-    enum Renewal { COMPLETE, ALTERNATE, RETRY_LATER }
+    enum Renewal { COMPLETE, ALTERNATE, PROVIDER_UNAVAILABLE, RETRY_LATER }
 
     public NivraPushRegistrationWorker(@NonNull Context context, @NonNull WorkerParameters parameters) { super(context, parameters); }
 
@@ -25,31 +26,35 @@ public final class NivraPushRegistrationWorker extends Worker {
                 if (token.isEmpty() || !NivraNativePushRegistration.isCurrent(context, session, token)) continue;
                 retry |= renewAccount(context, session, token);
             }
-        } catch (IllegalStateException unavailable) { return retryBounded(); }
-        return retry ? retryBounded() : Result.success();
+        } catch (IllegalStateException unavailable) { retry = true; }
+        // WorkManager persists this network-constrained retry with exponential
+        // backoff across process death. Never report a temporary outage as success.
+        return retry && !isStopped() ? Result.retry() : Result.success();
     }
 
     private boolean renewAccount(Context context, JSONObject session, String token) {
-        if (!NivraNativePushRegistration.isAllowedApiOrigin(session.optString("apiBaseUrl"))) return false;
-        String currentOrigin = session.optString("apiBaseUrl");
         String fingerprint = session.optString("clusterFingerprint");
-        if (currentOrigin.equals(NivraApiFailover.PRIMARY) || NivraApiFailover.probe(currentOrigin, fingerprint)) {
-            Renewal result = renew(context, session, token, currentOrigin);
-            if (result != Renewal.ALTERNATE) return result == Renewal.RETRY_LATER;
+        return needsRetry(session.optString("apiBaseUrl"), origin -> {
+            if (isStopped() || !NivraNativePushRegistration.isCurrent(context, session, token)) return Renewal.COMPLETE;
+            if (!NivraApiFailover.probe(origin, fingerprint)) return Renewal.ALTERNATE;
+            return renew(context, session, token, origin);
+        });
+    }
+
+    static boolean needsRetry(String savedOrigin, Function<String, Renewal> attempt) {
+        String[] origins = NivraApiFailover.recoveryOrigins(savedOrigin);
+        for (String origin : origins) {
+            Renewal result = attempt.apply(origin);
+            if (result == Renewal.COMPLETE) return false;
+            if (result == Renewal.RETRY_LATER) return true;
+            // An accepted membership with FCM disabled may still be served by
+            // another verified node. This endpoint never rotates credentials.
         }
-        for (String alternate : NivraApiFailover.recoveryOrigins()) {
-            if (alternate.equals(currentOrigin)) continue;
-            if (isStopped() || !NivraNativePushRegistration.isCurrent(context, session, token)) return false;
-            if (!NivraApiFailover.probe(alternate, fingerprint)) continue;
-            // Idempotent for the same scope/token; refresh credentials never rotate here.
-            Renewal result = renew(context, session, token, alternate);
-            if (result != Renewal.ALTERNATE) return result == Renewal.RETRY_LATER;
-        }
-        return true;
+        return origins.length > 0;
     }
 
     private Renewal renew(Context context, JSONObject session, String token, String origin) {
-        if (!NivraNativePushRegistration.isAllowedApiOrigin(origin)) return Renewal.COMPLETE;
+        if (!NivraApiFailover.PRIMARY.equals(origin) && !NivraApiFailover.BACKUP.equals(origin)) return Renewal.COMPLETE;
         HttpURLConnection connection = null;
         try {
             JSONObject body = new JSONObject();
@@ -59,7 +64,7 @@ public final class NivraPushRegistrationWorker extends Worker {
             connection.setInstanceFollowRedirects(false);
             connection.setUseCaches(false);
             connection.setConnectTimeout(10000);
-            connection.setReadTimeout(10000);
+            connection.setReadTimeout(25000);
             connection.setRequestMethod("POST");
             connection.setRequestProperty("Content-Type", "application/json");
             connection.setRequestProperty("Cache-Control", "no-store");
@@ -71,7 +76,7 @@ public final class NivraPushRegistrationWorker extends Worker {
                 JSONObject response = new JSONObject(NivraApiFailover.readBounded(connection, 4096));
                 Object registered = response.opt("registered"), readiness = response.opt("fcmReady");
                 Renewal result = acknowledgement(registered, readiness);
-                if (result != Renewal.ALTERNATE)
+                if (result == Renewal.COMPLETE || result == Renewal.PROVIDER_UNAVAILABLE)
                     NivraNativePushRegistration.registered(context, session, token, result == Renewal.COMPLETE);
                 return result;
             }
@@ -83,14 +88,13 @@ public final class NivraPushRegistrationWorker extends Worker {
     static Renewal rejected(int status) {
         // This route answers 401 for a stale or revoked credential. A 404 can come
         // from an older node without the route. Throttles keep the current backoff.
-        if (status == 404 || status == 502 || status == 503 || status == 504) return Renewal.ALTERNATE;
-        return status == 429 || status >= 500 ? Renewal.RETRY_LATER : Renewal.COMPLETE;
+        if (status == 404 || status == 408 || status == 500 || status == 502 || status == 503 || status == 504
+            || (status >= 300 && status < 400)) return Renewal.ALTERNATE;
+        return status == 425 || status == 429 || status >= 500 ? Renewal.RETRY_LATER : Renewal.COMPLETE;
     }
 
     static Renewal acknowledgement(Object registered, Object fcmReady) {
         if (!Boolean.TRUE.equals(registered) || !(fcmReady instanceof Boolean)) return Renewal.ALTERNATE;
-        return Boolean.TRUE.equals(fcmReady) ? Renewal.COMPLETE : Renewal.RETRY_LATER;
+        return Boolean.TRUE.equals(fcmReady) ? Renewal.COMPLETE : Renewal.PROVIDER_UNAVAILABLE;
     }
-
-    private Result retryBounded() { return getRunAttemptCount() < 5 && !isStopped() ? Result.retry() : Result.success(); }
 }

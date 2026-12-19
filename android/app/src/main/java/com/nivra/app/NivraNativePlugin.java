@@ -154,14 +154,19 @@ public class NivraNativePlugin extends Plugin {
         if (!(activity instanceof MainActivity)) return false;
         PowerManager power = context.getSystemService(PowerManager.class);
         KeyguardManager keyguard = context.getSystemService(KeyguardManager.class);
-        synchronized (plugin) {
-            if (!NivraPushDisplayPolicy.canUseForeground(
-                plugin.activityResumed, ((MainActivity) activity).isNivraWindowFocused(),
-                power != null && power.isInteractive(), keyguard == null || keyguard.isKeyguardLocked(),
-                plugin.hasListeners(event))) return false;
-            // Background deliveries belong to Android. Never replay them when the WebView binds later.
-            plugin.notifyListeners(event, payload);
-            return true;
+        try {
+            synchronized (plugin) {
+                if (activePlugin.get() != plugin || !NivraPushDisplayPolicy.canUseForeground(
+                    plugin.activityResumed, ((MainActivity) activity).isNivraWindowFocused(),
+                    power != null && power.isInteractive(), keyguard == null || keyguard.isKeyguardLocked(),
+                    plugin.hasListeners(event))) return false;
+                // Background deliveries belong to Android. Never replay them when the WebView binds later.
+                plugin.notifyListeners(event, payload);
+                return true;
+            }
+        } catch (RuntimeException unavailable) {
+            // A WebView being replaced during delivery cannot own this alert.
+            return false;
         }
     }
     private boolean raiseTalkEnabled;
@@ -253,6 +258,12 @@ public class NivraNativePlugin extends Plugin {
     protected void handleOnPause() {
         activityResumed = false;
         super.handleOnPause();
+    }
+
+    @Override
+    protected void handleOnStop() {
+        activityResumed = false;
+        super.handleOnStop();
     }
 
     @Override

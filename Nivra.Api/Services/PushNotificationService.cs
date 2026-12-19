@@ -51,6 +51,7 @@ public sealed class PushNotificationService(
     IOptionsMonitor<NivraPushOptions> options,
     ILogger<PushNotificationService> logger)
 {
+    internal const int ParallelBatchSize = 4;
     private static readonly object FirebaseAppLock = new();
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -204,7 +205,8 @@ public sealed class PushNotificationService(
     }
 
     public Task<bool> DispatchIncomingCallAsync(string userId, string? conversationId, string callId,
-        string callerUserId, string callerName, CallType callType, DateTimeOffset expiresAt, CancellationToken cancellationToken) =>
+        string callerUserId, string callerName, CallType callType, DateTimeOffset expiresAt, CancellationToken cancellationToken,
+        int destinationOffset = 0) =>
         SendToUserAsync(userId, "Nivra", callType == CallType.Video ? $"{callerName} te llama por video" : $"{callerName} te llama",
             new Dictionary<string, string>
             {
@@ -213,15 +215,16 @@ public sealed class PushNotificationService(
                 ["expiresAt"] = expiresAt.ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture),
                 ["conversationId"] = conversationId ?? "", ["pushIntent"] = "wake_call", ["silent"] = "1",
                 ["tag"] = $"nivra-call-{callId}"
-            }, cancellationToken, silentDataOnly: true, parallelDelivery: true);
+            }, cancellationToken, silentDataOnly: true, parallelDelivery: true, destinationOffset: destinationOffset);
 
-    public Task<bool> DispatchCallAnsweredElsewhereAsync(string userId,string callId,string answeredDeviceId,DateTimeOffset expiresAt,CancellationToken ct) =>
+    public Task<bool> DispatchCallAnsweredElsewhereAsync(string userId,string callId,string answeredDeviceId,DateTimeOffset expiresAt,CancellationToken ct,
+        int destinationOffset = 0) =>
         SendToUserAsync(userId,"Nivra","Llamada contestada en otro dispositivo",new Dictionary<string,string>
         {
             ["type"]="call_answered_elsewhere",["callId"]=callId,["answeredByDeviceId"]=answeredDeviceId,
             ["tag"]=$"nivra-call-{callId}",["silent"]="1",
             ["expiresAt"]=expiresAt.ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture)
-        },ct,silentDataOnly:true,parallelDelivery:true,excludeDeviceId:answeredDeviceId);
+        },ct,silentDataOnly:true,parallelDelivery:true,excludeDeviceId:answeredDeviceId,destinationOffset:destinationOffset);
 
     public async Task SendCallEndedAsync(
         string userId,
@@ -363,7 +366,15 @@ public sealed class PushNotificationService(
             logger.LogWarning(exception, "Push notification skipped because FCM is not ready.");
         }
 
-        var webPushConfig = ResolveStandardWebPushRuntimeConfig(pushOptions);
+        StandardWebPushRuntimeConfig? webPushConfig = null;
+        try
+        {
+            webPushConfig = ResolveStandardWebPushRuntimeConfig(pushOptions);
+        }
+        catch (Exception exception)
+        {
+            logger.LogWarning(exception, "Standard Web Push is not ready; FCM delivery can continue.");
+        }
         if (fcmConfig is null && webPushConfig is null)
         {
             return false;
@@ -371,21 +382,33 @@ public sealed class PushNotificationService(
 
         using var scope = scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<NivraDbContext>();
+        var pushType = data.TryGetValue("type", out var pushedType) ? pushedType : "unknown";
+        var now = DateTimeOffset.UtcNow;
+        if (PushExpired(data, now)) return true;
         if (await ContactBlockPolicy.SuppressPushAsync(db, userId, data, cancellationToken)) return true;
-        var tokens = await PushDestinations(db.PushTokens, db.Devices, userId, data, targetDeviceId)
-            .Where(token=>excludeDeviceId==null||token.DeviceId!=excludeDeviceId)
-            .ToListAsync(cancellationToken);
+        var destinations = PushDestinations(db.PushTokens, db.Devices, userId, data, targetDeviceId)
+            .Where(token => excludeDeviceId == null || token.DeviceId != excludeDeviceId);
+        if (pushType is "message" or "incoming_call" or "call_answered_elsewhere" or "end_call")
+        {
+            if (!await db.Users.AnyAsync(user => user.Id == userId && user.DisabledAt == null, cancellationToken)) return true;
+            var sessions = db.Sessions.Where(session => session.UserId == userId && session.RevokedAt == null && session.ExpiresAt > now);
+            destinations = destinations.Where(token => sessions.Any(session => session.DeviceId == token.DeviceId));
+            if (pushType == "incoming_call" && data.TryGetValue("conversationId", out var conversationId) &&
+                !string.IsNullOrEmpty(conversationId) && await db.Conversations.AnyAsync(conversation => conversation.Id == conversationId &&
+                    conversation.Type == ConversationType.Group && !conversation.Participants.Any(participant =>
+                        participant.UserId == userId && participant.RemovedAt == null), cancellationToken)) return true;
+        }
+        var tokens = await destinations.ToListAsync(cancellationToken);
         if (tokens.Count == 0)
         {
             return excludeDeviceId != null; // No other linked device needs to stop ringing.
         }
-        // Only the durable message dispatcher supplies progress. Keep a bounded
-        // four-way send batch, resuming later batches after a budget or restart.
+        // Keep a bounded send batch. The durable message dispatcher also records progress.
         if (completedPushTokenIds is not null) tokens.RemoveAll(token => completedPushTokenIds.Contains(token.Id));
         if (tokens.Count == 0) return true;
         // Advance the starting batch on durable retries too: permanently slow
         // early destinations must not keep a later, healthy device unattempted.
-        if (completedPushTokenIds is not null || destinationOffset > 0)
+        if (parallelDelivery)
         {
             tokens = tokens.OrderBy(token => token.Id, StringComparer.Ordinal).ToList();
             var offset = Math.Max(0, destinationOffset) % tokens.Count;
@@ -398,11 +421,11 @@ public sealed class PushNotificationService(
         var unreadableCount = 0;
         var skippedCount = 0;
         var transientCount = 0;
-        var pushType = data.TryGetValue("type", out var pushedType) ? pushedType : "unknown";
         var includeNotificationPayload = includeNotificationPayloadOverride ?? pushOptions.IncludeNotificationPayload;
         async Task DeliverAsync(PushTokenRecord token)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (PushExpired(data, DateTimeOffset.UtcNow)) return;
             var rawToken = TryUnprotectToken(token.TokenCiphertext);
             if (string.IsNullOrWhiteSpace(rawToken))
             {
@@ -461,7 +484,7 @@ public sealed class PushNotificationService(
 
         if (parallelDelivery)
         {
-            foreach (var batch in tokens.Chunk(4)) await Task.WhenAll(batch.Select(DeliverAsync));
+            foreach (var batch in tokens.Chunk(ParallelBatchSize)) await Task.WhenAll(batch.Select(DeliverAsync));
         }
         else foreach (var token in tokens) await DeliverAsync(token);
 
@@ -709,9 +732,12 @@ public sealed class PushNotificationService(
     private static int NotificationTtlSeconds(IReadOnlyDictionary<string, string> data, int fallback)
     {
         if (!data.TryGetValue("expiresAt", out var raw) || !long.TryParse(raw, out var expires)) return fallback;
-        var remaining = Math.Ceiling((expires - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) / 1000d);
+        var remaining = Math.Floor((expires - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) / 1000d);
         return (int)Math.Clamp(remaining, 0, fallback);
     }
+
+    private static bool PushExpired(IReadOnlyDictionary<string, string> data, DateTimeOffset now) =>
+        data.TryGetValue("expiresAt", out var raw) && long.TryParse(raw, out var expires) && expires <= now.ToUnixTimeMilliseconds();
 
     private static byte[] EncryptStandardWebPushPayload(
         StandardWebPushRuntimeConfig webPushConfig,

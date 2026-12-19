@@ -57,6 +57,42 @@ function workerHarness({ visible = true, existing = true, acknowledge = true, ac
 const privateMessage = { type: 'message', nivraWebPush: '1', conversationId: 'private-chat', recipientUserId: 'alice', recipientDeviceId: 'browser-alice' };
 const receive = data => ({ data: { json: () => ({ data }) } });
 
+test('cold worker accepts routed data messages without the SDK, never fallback wipe commands', async () => {
+  const worker = workerHarness({ existing: false });
+  const payload = type => ({ data: { json: () => ({ from: 'fixture', data: {
+    ...privateMessage, nivraWebPush: '', type, code: 'FORCE_WIPE' } }) } });
+  await worker.dispatch('push', payload('message'));
+  await worker.dispatch('push', payload('force-wipe'));
+  assert.equal(worker.shown.length, 1);
+  assert.equal(worker.shown[0].body, 'Nuevo mensaje privado');
+  assert.equal(worker.saved.has('pendingWipes'), false);
+  vm.runInContext('firebaseBackgroundBound = true', worker.context);
+  await worker.dispatch('push', payload('message'));
+  assert.equal(worker.shown.length, 1);
+});
+
+test('a closing tab cannot swallow the next message, while a repeated delivery stays quiet', async () => {
+  const previous = { ...privateMessage, tag: 'chat', messageId: '1' };
+  const worker = workerHarness({ existingNotifications: [{ data: previous }] });
+  worker.context.clients.matchAll = async () => [{ focused: true, postMessage() { throw Error('closed'); } }];
+  await worker.dispatch('push', receive(previous));
+  await worker.dispatch('push', receive({ ...previous, messageId: '2' }));
+  assert.equal(worker.shown.length, 1);
+  assert.equal(worker.shown[0].data.messageId, '2');
+  assert.equal(worker.shown[0].renotify, true);
+});
+
+test('late deliveries cannot ring after hangup, expiry or sign-out during preview loading', async () => {
+  const worker = workerHarness({ existing: false });
+  const ring = { ...privateMessage, type: 'incoming_call', callId: 'one' };
+  await worker.dispatch('push', receive({ ...ring, type: 'call_ended' }));
+  await worker.dispatch('push', receive(ring));
+  await worker.dispatch('push', receive({ ...ring, callId: 'two', expiresAt: String(Date.now() - 1) }));
+  vm.runInContext('decryptPreviewIfPresent = async () => { state.scopes = []; return { body: "old" }; }', worker.context);
+  await worker.dispatch('push', receive(privateMessage));
+  assert.equal(worker.shown.length, 0);
+});
+
 test('matching visible tab acknowledgement suppresses only its own OS notice', async () => {
   const worker = workerHarness();
   await worker.dispatch('push', receive(privateMessage));

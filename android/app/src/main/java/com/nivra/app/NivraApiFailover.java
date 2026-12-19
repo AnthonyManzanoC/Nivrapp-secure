@@ -6,11 +6,13 @@ import java.net.URL;
 
 /** Public readiness probes never include refresh/session credentials or follow redirects. */
 final class NivraApiFailover {
-    static final String PRIMARY = "https://nivrapp-secure.onrender.com";
-    static final String BACKUP = "https://nivra-webapp-secure.onrender.com";
-    static final String THIRD = "https://nivrapp-secure-eaqi.onrender.com";
-    static String[] recoveryOrigins() {
-        return new String[] { PRIMARY, BACKUP, THIRD };
+    static final String PRIMARY = "https://nivra-webapp-secure.onrender.com";
+    static final String BACKUP = "https://nivrapp-secure-eaqi.onrender.com";
+    static String[] recoveryOrigins(String savedOrigin) {
+        // Accept an older registry for migration, but only the two origins in
+        // the shipped client can be contacted, both after a fresh pin check.
+        if (!NivraNativePushRegistration.isAllowedApiOrigin(savedOrigin)) return new String[0];
+        return BACKUP.equalsIgnoreCase(savedOrigin) ? new String[] { BACKUP, PRIMARY } : new String[] { PRIMARY, BACKUP };
     }
     static final String CLUSTER_FINGERPRINT = "c761492c31e3e9346640c94da63c476eea907d2aad8a26b6d830c60cd5d7fc64";
     private NivraApiFailover() { }
@@ -60,14 +62,15 @@ final class NivraApiFailover {
     }
 
     static boolean probe(String origin, String fingerprint) {
-        if (!NivraNativePushRegistration.isAllowedApiOrigin(origin)) return false;
+        if (!PRIMARY.equals(origin) && !BACKUP.equals(origin)) return false;
         HttpURLConnection connection = null;
         try {
             canonicalFingerprint(fingerprint);
             connection = (HttpURLConnection) new URL(origin + "/health/ready").openConnection();
             connection.setInstanceFollowRedirects(false);
             connection.setUseCaches(false);
-            connection.setConnectTimeout(10000); connection.setReadTimeout(10000);
+            // A sleeping API may be accepting TLS before it can answer readiness.
+            connection.setConnectTimeout(10000); connection.setReadTimeout(45000);
             connection.setRequestProperty("Cache-Control", "no-store, no-cache");
             connection.setRequestProperty("Pragma", "no-cache");
             connection.setRequestProperty("Accept", "application/json");

@@ -33,7 +33,11 @@ public sealed class MessagePushOutboxWorker(IServiceScopeFactory scopes, TimePro
             if (now >= nextPrune)
             {
                 nextPrune = now.AddMinutes(1);
-                await db.MessagePushOutbox.Where(row => row.ExpiresAt < now.AddDays(-1)).Take(250).ExecuteDeleteAsync(ct);
+                try { await db.MessagePushOutbox.Where(row => row.ExpiresAt < now.AddDays(-1)).Take(250).ExecuteDeleteAsync(ct); }
+                catch (Exception error) when (!ct.IsCancellationRequested)
+                {
+                    logger.LogWarning(error, "Message notification cleanup will retry; notification delivery can continue.");
+                }
             }
         }
         await Parallel.ForEachAsync(jobs, new ParallelOptions { MaxDegreeOfParallelism = 2, CancellationToken = ct },
@@ -85,7 +89,7 @@ public sealed class MessagePushOutboxWorker(IServiceScopeFactory scopes, TimePro
         var result = currentMember
             ? await MessagePushOutbox.DispatchAsync(message, job, clock.GetUtcNow(), token =>
                 pushes.DispatchMessageAsync(job.RecipientUserId, message!.ConversationId, message.Id, message.SenderUserId, token,
-                    completed, CompleteDestination, (job.Attempts - 1) * 4, job.ExpiresAt), ct)
+                    completed, CompleteDestination, (job.Attempts - 1) * PushNotificationService.ParallelBatchSize, job.ExpiresAt), ct)
             : MessagePushDelivery.Discard;
         var now = clock.GetUtcNow();
         var owned = db.MessagePushOutbox.Where(row => row.MessageId == job.MessageId && row.RecipientUserId == job.RecipientUserId && row.LeaseId == lease);

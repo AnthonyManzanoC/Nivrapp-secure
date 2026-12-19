@@ -49,10 +49,20 @@ public static class MessagePushChecks
         {
             foreach(var id in new[]{recipient,sender}) db.Users.Add(new() {Id=id,Alias=id,PasswordHash=new("fixture",1,"fixture","fixture"),CreatedAt=now,UpdatedAt=now});
             db.Devices.Add(Device("dev-push-sender",sender));
-            for(var index=0;index<11;index++)db.Devices.Add(Device($"dev-push-{index:00}",recipient,index==9));
+            for(var index=0;index<13;index++)
+            {
+                var destination=Device($"dev-push-{index:00}",recipient,index==9);
+                destination.LastSeenAt=now.AddDays(-6);
+                db.Devices.Add(destination);
+                db.Sessions.Add(new()
+                {
+                    Id=$"ses-push-{index:00}",UserId=recipient,DeviceId=destination.Id,RefreshTokenHash=$"refresh-push-{index:00}",
+                    CreatedAt=now.AddDays(-10),ExpiresAt=index==11?now.AddDays(-1):now.AddDays(20),RevokedAt=index==12?now.AddDays(-1):null
+                });
+            }
             var chat=new ConversationRecord {Id=chatId,Type=ConversationType.Direct,CreatedByUserId=sender,CreatedAt=now,UpdatedAt=now};
             chat.Participants.Add(new() {UserId=sender,JoinedAt=now});chat.Participants.Add(new() {UserId=recipient,JoinedAt=now});db.Conversations.Add(chat);
-            for(var index=0;index<11;index++)
+            for(var index=0;index<13;index++)
             {
                 var id=$"push-token-{index:00}";
                 db.PushTokens.Add(new() {Id=id,UserId=recipient,DeviceId=$"dev-push-{index:00}",Provider="webpush",TokenHash=id,TokenCiphertext=pushes.ProtectToken(Subscription(id)),CreatedAt=now,RevokedAt=index==10?now:null});
@@ -87,6 +97,8 @@ public static class MessagePushChecks
             "a ninth healthy destination is acknowledged durably despite eight permanently stalled earlier destinations");
         Check(!transport.Attempts.ContainsKey("push-token-09")&&!transport.Attempts.ContainsKey("push-token-10")&&!transport.Attempts.ContainsKey("foreign")&&!transport.Attempts.ContainsKey("mismatched"),
             "push routing excludes revoked devices, revoked tokens, other accounts and mismatched device ownership");
+        Check(!transport.Attempts.ContainsKey("push-token-11")&&!transport.Attempts.ContainsKey("push-token-12") && transport.Succeeded.ContainsKey("push-token-08"),
+            "a device last seen six days ago receives push with a live refresh session, while expired or logged-out sessions cannot receive it");
         transport.Stall=false;
         var worker=new MessagePushOutboxWorker(scopes,TimeProvider.System,NullLogger<MessagePushOutboxWorker>.Instance);
         await worker.RunOnceAsync(CancellationToken.None);
@@ -115,6 +127,32 @@ public static class MessagePushChecks
         await pushes.DispatchMessageAsync(recipient,chatId,"msg-push-short-ttl",sender,CancellationToken.None,expiresAt:DateTimeOffset.UtcNow.AddSeconds(1));
         Check(transport.Ttls.Count==9&&transport.Ttls.All(ttl=>ttl is >=0 and <=1),
             "provider queue retention is bounded by the message privacy expiration instead of a day-long default");
+        transport.Attempts.Clear();transport.Succeeded.Clear();transport.Stall=true;
+        for(var attempt=0;attempt<3;attempt++)
+        {
+            using var deadline=new CancellationTokenSource(TimeSpan.FromMilliseconds(250));
+            try { await pushes.DispatchIncomingCallAsync(recipient,chatId,"call-push-fairness",sender,"Synthetic",CallType.Voice,now.AddSeconds(75),deadline.Token,attempt*4); }
+            catch(OperationCanceledException) when(deadline.IsCancellationRequested) { }
+        }
+        Check(transport.Succeeded.GetValueOrDefault("push-token-08")==1 && !transport.Attempts.ContainsKey("push-token-11") && !transport.Attempts.ContainsKey("push-token-12"),
+            "call retries rotate to a later healthy linked device after its app has been closed for six days");
+        transport.Attempts.Clear();transport.Stall=false;
+        await pushes.DispatchIncomingCallAsync(recipient,chatId,"call-push-stale",sender,"Synthetic",CallType.Voice,DateTimeOffset.UtcNow.AddSeconds(-1),CancellationToken.None);
+        Check(transport.Attempts.Count==0,"an expired invitation is never posted to the provider");
+        await Mutate(async db=>(await db.Conversations.SingleAsync(item=>item.Id==chatId)).Type=ConversationType.Group);
+        var suppressed=await pushes.DispatchIncomingCallAsync(recipient,chatId,"call-push-removed",sender,"Synthetic",CallType.Voice,DateTimeOffset.UtcNow.AddSeconds(30),CancellationToken.None);
+        Check(suppressed&&transport.Attempts.Count==0,"a removed group member receives no incoming call alert even if the job is still live");
+
+        await using(var renewalScope=provider.CreateAsyncScope())
+        {
+            var store=new PgSqlNivraStore(renewalScope.ServiceProvider.GetRequiredService<NivraDbContext>());
+            PushTokenRecord Renewal(string index)=>new() {Id=$"psh-renew-{index}",UserId=recipient,DeviceId=$"dev-push-{index}",
+                Provider="fcm",TokenHash=$"renewed-push-{index}",TokenCiphertext="opaque",CreatedAt=DateTimeOffset.UtcNow};
+            Check(await store.TryRenewNativePushTokenAsync(Renewal("00"),"refresh-push-00"),"inactive-app renewal creates a new destination with an unexpired existing session");
+            Check(!await store.TryRenewNativePushTokenAsync(Renewal("01"),"refresh-push-00") &&
+                !await store.TryRenewNativePushTokenAsync(Renewal("11"),"refresh-push-11") && !await store.TryRenewNativePushTokenAsync(Renewal("12"),"refresh-push-12"),
+                "atomic native renewal rejects cross-device, expired and revoked refresh credentials before saving a new token");
+        }
         Console.WriteLine($"PASS {passed} durable multi-device push and privacy checks");
     }
 

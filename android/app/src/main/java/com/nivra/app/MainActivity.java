@@ -16,7 +16,7 @@ import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
     private boolean screenCaptureAllowed;
-    private boolean foreground;
+    private volatile boolean foreground;
     private volatile boolean windowFocused;
 
     @Override
@@ -46,7 +46,7 @@ public class MainActivity extends BridgeActivity {
     }
 
     boolean isNivraWindowFocused() {
-        return windowFocused;
+        return NivraPushDisplayPolicy.focusedWindow(foreground, windowFocused, isFinishing(), isDestroyed());
     }
 
     private void applyScreenPrivacy() {
@@ -55,11 +55,11 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override public void onResume() {
-        super.onResume(); foreground = true; applyScreenPrivacy();
+        super.onResume(); windowFocused = hasWindowFocus(); foreground = true; applyScreenPrivacy();
     }
 
     @Override public void onPause() {
-        foreground = false; applyScreenPrivacy(); super.onPause();
+        foreground = false; windowFocused = false; applyScreenPrivacy(); super.onPause();
     }
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {

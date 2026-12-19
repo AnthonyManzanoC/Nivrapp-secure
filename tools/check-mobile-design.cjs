@@ -244,6 +244,7 @@ async function main() {
     await waitFor("!!document.querySelector('.collapsible-rail .rail-toggle')");
     await evaluate("document.querySelector('.preview-controls').style.display='none'");
     assert(await evaluate("(()=>{const r=document.querySelector('.rail'),labels=[...r.querySelectorAll('.nav-btn>span:not(.nav-unread-badge),.rail-brand>span,.connection-label')];return r.getBoundingClientRect().width>=66&&r.getBoundingClientRect().width<=70&&labels.length===8&&labels.every(s=>getComputedStyle(s).fontSize==='10px'&&s.getBoundingClientRect().height>0)&&getComputedStyle(r.querySelector('.nav-btn')).flexDirection==='column';})()"),'compact desktop rail preserves 68px and visible 10px micro labels');
+    assert(await backgroundUses('.rail','--nivra-panel-solid'),'compact navigation uses the light panel');
     await capture('desktop-rail-compact');
     await tap('.rail-toggle');
     await waitFor("document.querySelector('.rail-toggle').getAttribute('aria-expanded')==='true'&&document.querySelector('.rail').getBoundingClientRect().width>180");
@@ -254,6 +255,26 @@ async function main() {
     await tap('.rail-toggle');
     await call('Page.navigate',{url:base+'/app/chats?theme=light'});
     await waitFor("document.querySelector('.rail-toggle')?.getAttribute('aria-expanded')==='false'");
+    await call('Page.navigate',{url:base+'/app/chats?theme=dark'});
+    await waitFor("document.documentElement.classList.contains('ion-palette-dark') && !!document.querySelector('.rail .nav-btn.active')");
+    await evaluate("document.querySelector('.preview-controls').style.display='none'");
+    assert(await backgroundUses('.rail','--nivra-panel-solid'),'compact navigation follows dark mode');
+    assert(await backgroundUses('.rail-toggle','--nivra-bg-3'),'dark navigation toggle follows the control surface');
+    assert(await backgroundUses('.rail .nav-btn.active','--nivra-selection'),'selected navigation follows dark mode');
+    assert(await evaluate(`(() => {
+      const badge = document.querySelector('.rail .nav-unread-badge');
+      const icon = badge.parentElement.querySelector('ion-icon').getBoundingClientRect();
+      const box = badge.getBoundingClientRect();
+      return box.left > icon.left + icon.width/2 && box.top < icon.top;
+    })()`),'compact unread badge leaves the chat icon visible');
+    await capture('desktop-rail-compact-dark');
+    await tap('.rail-toggle');
+    await waitFor("document.querySelector('.rail').getBoundingClientRect().width>186");
+    assert(await backgroundUses('.rail','--nivra-panel-solid'),'expanded navigation follows dark mode');
+    await capture('desktop-rail-expanded-dark');
+    await tap('.rail-toggle');
+    await waitFor("document.querySelector('.rail').getBoundingClientRect().width<70");
+    assert(await backgroundUses('.rail','--nivra-panel-solid'),'collapsing restores the dark panel');
     await call('Page.navigate',{url:base+'/app/contacts?theme=light'});
     await waitFor("!!document.querySelector('.contacts-page')");
     await evaluate("document.querySelector('.preview-controls').style.display='none'");

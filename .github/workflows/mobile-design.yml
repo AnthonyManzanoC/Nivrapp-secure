@@ -7,6 +7,9 @@ on:
       - "tools/check-mobile-design.cjs"
       - "nivra-app/design-preview/**"
       - "nivra-app/src/app/features/calls/**"
+      - "nivra-app/src/app/features/shell/**"
+      - "nivra-app/src/app/features/guide/notification-check.component.*"
+      - "nivra-app/src/theme/**"
       - ".github/workflows/mobile-design.yml"
 permissions:
   contents: read

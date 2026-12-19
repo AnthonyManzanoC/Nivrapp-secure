@@ -135,6 +135,9 @@ public class NivraMessagingService extends MessagingService {
         android.os.Bundle privacyRoute = new android.os.Bundle();
         privacyRoute.putString("nivraConversationId", stringValue(data, "conversationId"));
         privacyRoute.putString("nivraNotificationType", type);
+        String messageId = "message".equals(type) ? firstNonBlank(data.get("messageId"), remoteMessage.getMessageId(), "", "") : "";
+        if (!messageId.isEmpty()) privacyRoute.putString("nivraMessageId", messageId);
+        String previousId = messageId.isEmpty() ? null : previousMessageId(scopeTag(data), id, stringValue(data, "conversationId"));
         NotificationCompat.Builder builder = new NotificationCompat.Builder(this, incomingCall ? CHANNEL_CALLS : CHANNEL_MESSAGES)
             .addExtras(privacyRoute)
             .setSmallIcon(R.mipmap.ic_launcher)
@@ -143,7 +146,7 @@ public class NivraMessagingService extends MessagingService {
             .setContentIntent(openIntent)
             .setAutoCancel(!incomingCall)
             .setOngoing(incomingCall)
-            .setOnlyAlertOnce(true)
+            .setOnlyAlertOnce(NivraPushDisplayPolicy.alertOnlyOnce(type, messageId, previousId))
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPriority(incomingCall ? NotificationCompat.PRIORITY_MAX : NotificationCompat.PRIORITY_HIGH)
             .setCategory(incomingCall ? NotificationCompat.CATEGORY_CALL : missedCall ? NotificationCompat.CATEGORY_MISSED_CALL : NotificationCompat.CATEGORY_MESSAGE);
@@ -166,6 +169,20 @@ public class NivraMessagingService extends MessagingService {
         }
 
         NotificationManagerCompat.from(this).notify(scopeTag(data), id, builder.build());
+    }
+
+    private String previousMessageId(String accountTag, int id, String conversationId) {
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if (manager == null) return null;
+        try {
+            for (StatusBarNotification active : manager.getActiveNotifications()) {
+                if (active.getId() != id || !accountTag.equals(active.getTag())) continue;
+                android.os.Bundle extras = active.getNotification().extras;
+                if (extras != null && conversationId.equals(extras.getString("nivraConversationId")))
+                    return extras.getString("nivraMessageId");
+            }
+        } catch (RuntimeException ignored) { /* Notify normally if the tray is being restored. */ }
+        return null;
     }
 
     private PendingIntent openIntent(RemoteMessage remoteMessage, Map<String, String> data, String action, int notificationId) {

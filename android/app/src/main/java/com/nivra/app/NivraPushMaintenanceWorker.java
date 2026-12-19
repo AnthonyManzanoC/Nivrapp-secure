@@ -33,7 +33,13 @@ public final class NivraPushMaintenanceWorker extends Worker {
             Thread.currentThread().interrupt();
             return Result.retry();
         } catch (Exception unavailable) {
-            return getRunAttemptCount() < 3 && !isStopped() ? Result.retry() : Result.success();
+            // A short Play Services / Keystore outage must not silence a
+            // closed app until the next periodic maintenance window.
+            if (!isStopped()) {
+                try { NivraNativePushRegistration.resumePending(context); }
+                catch (IllegalStateException ignored) { /* Retry the encrypted registry below. */ }
+            }
+            return isStopped() ? Result.success() : Result.retry();
         }
     }
 }

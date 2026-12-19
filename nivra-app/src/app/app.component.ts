@@ -105,7 +105,7 @@ export class AppComponent {
     { text: this.translate.instant('UPDATE.LATER', 'Más tarde'), role: 'cancel' },
     { text: this.translate.instant('UPDATE.WEB_RELOAD', 'Actualizar'), handler: () => this.webLaunch.applyAvailableUpdate(() => this.canApplyWebUpdate()) },
   ]);
-  private startServicesPromise: Promise<void> | null = null;
+  private startingServices: { generation: number; promise: Promise<void> } | null = null;
   private lastPushRouteKey = '';
   private lastNativeShareId = '';
   private initialAppRouteHandled = false;
@@ -200,7 +200,10 @@ export class AppComponent {
 
     effect(() => {
       if (this.auth.isAuthenticated()) {
-        untracked(() => void this.startAuthenticatedServices());
+        // Switching saved accounts leaves isAuthenticated() true. The new
+        // installation membership still needs its own startup pass.
+        const generation = this.auth.sessionGeneration();
+        untracked(() => void this.startAuthenticatedServices(generation));
         untracked(() => void this.openPendingNativeShare());
       } else {
         void this.realtime.disconnect();
@@ -583,23 +586,24 @@ export class AppComponent {
     await this.router.navigateByUrl('/app/calls');
   }
 
-  private async startAuthenticatedServices(): Promise<void> {
-    if (this.startServicesPromise) {
-      return this.startServicesPromise;
-    }
-    this.startServicesPromise = (async () => {
-      if (!await this.auth.ensureFreshSession()) {
-        return;
-      }
+  private startAuthenticatedServices(generation: number): Promise<void> {
+    if (this.startingServices?.generation === generation) return this.startingServices.promise;
+    const current = () => !this.destroyRef.destroyed && this.auth.sessionGeneration() === generation && this.auth.isAuthenticated();
+    const promise = (async () => {
+      // Android can persist its background worker before the API wakes up.
+      // A blocked permission bridge must not stall chat or contact sync.
+      const registration = this.push.initialize().catch(() => false);
+      if (!await this.auth.ensureFreshSession() || !current()) return;
       void this.account.refreshPrivacy().catch(() => undefined);
       void this.realtime.connect().catch(() => undefined);
-      await this.push.initialize();
-      void this.nativeDevice.ensureBatteryOptimizationExemption();
-      void this.contactSync.syncCachedContactsInBackground();
-    })().finally(() => {
-      this.startServicesPromise = null;
+      void this.contactSync.syncCachedContactsInBackground().catch(() => undefined);
+      await registration;
+      if (current()) void this.nativeDevice.ensureBatteryOptimizationExemption().catch(() => undefined);
+    })().catch(() => undefined).finally(() => {
+      if (this.startingServices?.promise === promise) this.startingServices = null;
     });
-    return this.startServicesPromise;
+    this.startingServices = { generation, promise };
+    return promise;
   }
 
 }

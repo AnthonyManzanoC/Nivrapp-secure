@@ -17,15 +17,16 @@ describe('contextual Android notification permission', () => {
   let push: any;
   let session: ReturnType<typeof signal<any>>;
   let native: { openNotificationSettings: jasmine.Spy };
-  let router: { url: string; events: Subject<any> };
+  let router: { url: string; events: Subject<any>; navigateByUrl: jasmine.Spy };
   beforeEach(async () => {
     spyOn(Capacitor, 'getPlatform').and.returnValue('android');
     spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
     session = signal({ user: { id: 'alice' }, device: { id: 'phone' } });
-    push = { permission: signal('default'), settingsBlocked: signal(null), refreshPermission: jasmine.createSpy().and.resolveTo('default'),
+    push = { permission: signal('default'), settingsBlocked: signal(null), callChannelEnabled: signal(true),
+      registeredOnServer: signal(false), refreshPermission: jasmine.createSpy().and.resolveTo('default'),
       requestPermissionAndRegister: jasmine.createSpy().and.resolveTo(false) };
     native = { openNotificationSettings: jasmine.createSpy().and.resolveTo() };
-    router = { url: '/app/chats', events: new Subject() };
+    router = { url: '/app/chats', events: new Subject(), navigateByUrl: jasmine.createSpy().and.resolveTo(true) };
     let stored: string | null = null;
     await TestBed.configureTestingModule({ imports: [NotificationPermissionPromptComponent], providers: [
       { provide: AuthService, useValue: { session } }, { provide: PushService, useValue: push },
@@ -79,5 +80,62 @@ describe('contextual Android notification permission', () => {
     expect(native.openNotificationSettings).toHaveBeenCalledOnceWith('app');
     expect(push.requestPermissionAndRegister).not.toHaveBeenCalled();
     tick(1200); flushMicrotasks();
+  }));
+
+  it('detects disabled calls alone, opens the call channel, then disappears when it is enabled', fakeAsync(() => {
+    push.permission.set('granted'); push.callChannelEnabled.set(false); fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).toContain('llamadas entrantes');
+    fixture.nativeElement.querySelector('.activate').click(); flushMicrotasks();
+    expect(native.openNotificationSettings).toHaveBeenCalledOnceWith('calls');
+    push.refreshPermission.and.callFake(async () => { push.callChannelEnabled.set(true); return 'granted'; });
+    window.dispatchEvent(new Event('focus')); tick(1200); flushMicrotasks(); fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('.notification-reminder')).toBeNull();
+    expect(push.requestPermissionAndRegister).not.toHaveBeenCalled();
+  }));
+
+  it('keeps the manual activation busy when an earlier automatic permission probe returns', fakeAsync(() => {
+    let finishProbe!: () => void;
+    let completeActivation!: (ok: boolean) => void;
+    push.refreshPermission.and.returnValue(new Promise<void>(resolve => finishProbe = resolve));
+    push.requestPermissionAndRegister.and.returnValue(new Promise<boolean>(resolve => completeActivation = resolve));
+    fixture.detectChanges(); tick(1200);
+    const panel = fixture.componentInstance;
+    void panel.activate();
+    finishProbe(); flushMicrotasks();
+    expect(panel.busy()).toBeTrue();
+    void panel.activate(); flushMicrotasks();
+    expect(push.requestPermissionAndRegister).toHaveBeenCalledTimes(1);
+    completeActivation(false); flushMicrotasks();
+    expect(panel.busy()).toBeFalse();
+  }));
+
+  it('opens diagnosis after permission succeeds but enrollment fails and hides the reminder after repair', fakeAsync(() => {
+    push.requestPermissionAndRegister.and.callFake(async () => { push.permission.set('granted'); return false; });
+    fixture.detectChanges();
+    const panel = fixture.componentInstance;
+    void panel.activate(); flushMicrotasks(); fixture.detectChanges();
+    expect(panel.visible()).toBeTrue();
+    expect(panel.needsDiagnostics()).toBeTrue();
+    fixture.nativeElement.querySelector('.activate').click(); flushMicrotasks();
+    expect(router.navigateByUrl).toHaveBeenCalledOnceWith('/app/notification-check');
+    expect(push.requestPermissionAndRegister).toHaveBeenCalledTimes(1);
+    push.registeredOnServer.set(true); fixture.detectChanges();
+    expect(panel.visible()).toBeFalse();
+    tick(1200); flushMicrotasks();
+  }));
+
+  it('drops stale settings errors and releases the previous account busy state', fakeAsync(() => {
+    let fail!: (error: Error) => void;
+    native.openNotificationSettings.and.returnValue(new Promise<void>((_, reject) => fail = reject));
+    push.permission.set('denied'); fixture.detectChanges();
+    const panel = fixture.componentInstance;
+    void panel.activate();
+    expect(panel.busy()).toBeTrue();
+    session.set({ user: { id: 'bob' }, device: { id: 'other' } }); fixture.detectChanges();
+    fail(new Error('old session')); flushMicrotasks();
+    expect(panel.busy()).toBeFalse();
+    expect(panel.notice()).toBe('');
+    tick(1200); flushMicrotasks();
+    expect(push.requestPermissionAndRegister).not.toHaveBeenCalled();
   }));
 });
