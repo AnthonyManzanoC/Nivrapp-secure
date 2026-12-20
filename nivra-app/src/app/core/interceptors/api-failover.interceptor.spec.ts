@@ -33,6 +33,18 @@ describe('transport failover request semantics', () => {
     await run(request(), next); expect(next).toHaveBeenCalledTimes(2);
     expect(next.calls.mostRecent().args[0].url).toBe(backup + '/messages');
   });
+  it('recovers ICE from a verified standby before the call watchdog without replaying a start', fakeAsync(() => {
+    const next = jasmine.createSpy('next').and.callFake((req: HttpRequest<unknown>) => req.url.startsWith(primary)
+      ? NEVER : of(new HttpResponse({ body: { relayOnly: false } })));
+    let result: unknown;
+    void run(request('GET', '/calls/ice-config'), next).then(value => result = value);
+    tick(7999);
+    expect(next).toHaveBeenCalledTimes(1);
+    tick(1);
+    expect(next).toHaveBeenCalledTimes(2);
+    expect(next.calls.mostRecent().args[0].url).toBe(backup + '/calls/ice-config');
+    expect(result).toBeInstanceOf(HttpResponse);
+  }));
   it('selects a backup for future traffic without duplicating uncertain message sends', async () => {
     const error = new HttpErrorResponse({ status: 0 });
     const next = jasmine.createSpy('next').and.returnValue(throwError(() => error));
@@ -145,6 +157,21 @@ describe('authenticated HTTP chain with a real endpoint pool', () => {
     api = TestBed.inject(NivraApiService); pool = TestBed.inject(ApiEndpointPool); http = TestBed.inject(HttpTestingController);
   });
   afterEach(() => { http.verify(); TestBed.resetTestingModule(); });
+  it('does not start a second call when the primary takes longer than the normal preparation window', async () => {
+    let release!: (response: Response) => void;
+    probes.and.callFake((url: string) => url.startsWith(primary)
+      ? new Promise<Response>(resolve => release = resolve)
+      : Promise.resolve(new Response(JSON.stringify(ready))));
+    const result = firstValueFrom(api.post('/calls/start', { type: 'Voice' }));
+    await new Promise(resolve => setTimeout(resolve, 1650));
+    http.expectNone(primary + '/calls/start');
+    release(new Response(null, { status: 503 }));
+    await pool.prepare(); await Promise.resolve();
+    const start = http.expectOne(backup + '/calls/start');
+    expect(start.request.method).toBe('POST');
+    start.flush({ id: 'only-once' });
+    expect(await result).toEqual({ id: 'only-once' });
+  });
   it('sends the first mutation only to the prepared backup with authentication and protocol headers', async () => {
     probes.and.callFake(async (url: string) => url.startsWith(primary)
       ? new Response('', { status: 503 }) : new Response(JSON.stringify(ready)));

@@ -468,6 +468,11 @@ async function main() {
     await waitFor("!!document.querySelector('.connection-error ion-button')");
     await evaluate("document.querySelector('.preview-controls').style.display='none'");
     await capture('mobile-call-retry');
+    assert.ok(await evaluate(`(() => {
+      const avatar = document.querySelector('.waiting-retry .call-avatar')?.getBoundingClientRect();
+      const notice = document.querySelector('.connection-error')?.getBoundingClientRect();
+      return !!avatar && !!notice && avatar.top >= notice.bottom + 8;
+    })()`), 'Retry notice must not cover the contact avatar on compact screens');
     await tap('.connection-error ion-button');
     await waitFor("!!document.querySelector('.direct-video') && !document.querySelector('.connection-error')");
     await viewport(390,844,true);

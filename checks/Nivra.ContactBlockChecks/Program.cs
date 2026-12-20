@@ -128,15 +128,33 @@ await using (var scope = app.Services.CreateAsyncScope())
     Check(!await ContactBlockPolicy.BetweenAsync(db, "alice", "carol", default), "unrelated peer is not blocked");
     foreach (var actor in new[] { "alice", "bob" })
     {
+        var deviceId = $"fixture-call-{actor}";
+        var sessionId = $"fixture-call-session-{actor}";
+        db.Devices.Add(new DeviceRecord { Id = deviceId, UserId = actor, Name = "Call fixture", IsTrusted = true });
+        var session = new SessionRecord
+        {
+            Id = sessionId, UserId = actor, DeviceId = deviceId,
+            RefreshTokenHash = sessionId, ExpiresAt = DateTimeOffset.UtcNow.AddHours(1)
+        };
+        db.Sessions.Add(session);
+        await db.SaveChangesAsync();
         var hub = new NivraHub(null!, new PgSqlNivraStore(db), db, null!, new RealtimePresence(), null!, null!,
             new LiveKitTokenService(Options.Create(new LiveKitOptions()), TimeProvider.System), NullLogger<NivraHub>.Instance, TimeProvider.System)
-            { Context = new FixtureHubContext(actor) };
+            { Context = new FixtureHubContext(actor, deviceId, sessionId) };
         try
         {
             await hub.CallUser(new Nivra.Api.Contracts.StartCallRequest(CallType.Voice, "direct", null, "test-session", ClientProtocol: 2));
             Check(false, "SignalR cannot bypass direct block for " + actor);
         }
         catch (HubException error) { Check(error.Message == "No se puede iniciar esta llamada.", "SignalR CallUser independently enforces direct block for " + actor); }
+        session.RevokedAt = DateTimeOffset.UtcNow;
+        await db.SaveChangesAsync();
+        try
+        {
+            await hub.CallUser(new Nivra.Api.Contracts.StartCallRequest(CallType.Voice, "direct", null, "test-session", ClientProtocol: 2));
+            Check(false, "SignalR must not trust a revoked open connection");
+        }
+        catch (HubException error) { Check(error.Message == "No autenticado.", "SignalR CallUser rechecks the session of an already-open connection"); }
     }
 }
 await Request(HttpMethod.Put, "/contacts/bob/block", "alice", new { blocked = false }, device: "fixture-phone");
@@ -172,12 +190,12 @@ public sealed class CaptureClient(string group, List<(string Group, string Metho
 {
     public Task SendCoreAsync(string method, object?[] args, CancellationToken cancellationToken = default) { messages.Add((group, method)); return Task.CompletedTask; }
 }
-public sealed class FixtureHubContext(string account) : HubCallerContext
+public sealed class FixtureHubContext(string account, string deviceId, string sessionId) : HubCallerContext
 {
     public override string ConnectionId => "fixture-connection";
     public override string? UserIdentifier => account;
     public override System.Security.Claims.ClaimsPrincipal? User => null;
-    public override IDictionary<object, object?> Items { get; } = new Dictionary<object, object?> { ["current_user"] = new CurrentUser(account, "fixture-device", "fixture-session") };
+    public override IDictionary<object, object?> Items { get; } = new Dictionary<object, object?> { ["current_user"] = new CurrentUser(account, deviceId, sessionId) };
     public override IFeatureCollection Features { get; } = new FeatureCollection();
     public override CancellationToken ConnectionAborted => CancellationToken.None;
     public override void Abort() { }

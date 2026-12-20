@@ -48,9 +48,11 @@ final class NivraCallAudio {
     private long revision;
     private AudioFocusRequest focus;
     private AudioManager.OnCommunicationDeviceChangedListener communicationListener;
-    private final AudioManager.OnAudioFocusChangeListener focusListener = change -> { };
+    private AudioManager.OnAudioFocusChangeListener focusListener;
+    private CallAudioRoutePolicy.Interruption interruption;
     private final Runnable routeTimeout = () -> {
         if (callId.isEmpty() || pending.isEmpty()) return;
+        if (routingPaused()) { cancelInterruptedRoute(); return; }
         try {
             if (pending.equals(currentRoute())) { pending = ""; publish(); return; }
         } catch (RuntimeException ignored) { }
@@ -68,7 +70,7 @@ final class NivraCallAudio {
     };
     private final BroadcastReceiver legacyChanges = new BroadcastReceiver() {
         @Override public void onReceive(Context ignored, Intent intent) {
-            if (callId.isEmpty()) return;
+            if (callId.isEmpty() || routingPaused()) return;
             try {
                 if (AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED.equals(intent.getAction())) {
                     int state = intent.getIntExtra(AudioManager.EXTRA_SCO_AUDIO_STATE, AudioManager.SCO_AUDIO_STATE_DISCONNECTED);
@@ -124,6 +126,7 @@ final class NivraCallAudio {
 
     JSObject select(String id, String routeId) {
         if (callId.isEmpty() || !callId.equals(id)) throw new IllegalStateException("CALL_AUDIO_SESSION_CHANGED");
+        if (routingPaused()) throw new IllegalStateException("CALL_AUDIO_PHONE_BUSY");
         if (!CallAudioRoutePolicy.includes(routes(), routeId)) throw new IllegalArgumentException("CALL_AUDIO_ROUTE_GONE");
         if (!routeId.equals(pending) && (!pending.isEmpty() || !routeId.equals(currentRoute())) && !apply(routeId)) {
             unavailableRoutes.add(routeId);
@@ -161,14 +164,26 @@ final class NivraCallAudio {
         catch (RuntimeException ignored) { }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && focus != null) audio.abandonAudioFocusRequest(focus);
-            else audio.abandonAudioFocus(focusListener);
+            else if (focusListener != null) audio.abandonAudioFocus(focusListener);
         } catch (RuntimeException ignored) { }
         focus = null;
+        focusListener = null;
+        interruption = null;
         choice = pending = errorCode = "";
         unavailableRoutes.clear();
     }
 
     private void requestFocus() {
+        CallAudioRoutePolicy.Interruption session = new CallAudioRoutePolicy.Interruption();
+        interruption = session;
+        focusListener = change -> {
+            if (session != interruption || callId.isEmpty()) return;
+            if (session.shouldRestore(change)) {
+                // The call may still be in the background. Android can reset the
+                // communication device without adding/removing any hardware.
+                deviceSetChanged();
+            } else if (session.paused()) cancelInterruptedRoute();
+        };
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                 .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
@@ -221,7 +236,26 @@ final class NivraCallAudio {
         publish();
     }
 
+    private boolean routingPaused() {
+        if (interruption != null && interruption.paused()) return true;
+        try { return audio.getMode() == AudioManager.MODE_IN_CALL; }
+        catch (RuntimeException unavailable) { return true; }
+    }
+
+    private void cancelInterruptedRoute() {
+        if (pending.isEmpty()) return;
+        // Cancel our unfinished request without disabling another app's SCO
+        // routing or blacklisting the user's choice when focus returns.
+        if (LEGACY_BLUETOOTH.equals(pending) && startedSco) {
+            startedSco = false;
+            try { audio.stopBluetoothSco(); } catch (RuntimeException ignored) { }
+        }
+        clearPending();
+        publish();
+    }
+
     private void applyAutomatic() {
+        if (routingPaused()) return;
         List<CallAudioRoutePolicy.Route> routes = routes();
         // Retry a failed device when it has actually disappeared and reappeared,
         // or when the user selects it directly. Other device events should not

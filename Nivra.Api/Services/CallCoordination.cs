@@ -79,6 +79,15 @@ public static class CallCoordination
         db.Calls.Where(call => call.ConversationId == conversationId && call.EndedAt == null && call.Status != CallStatus.Ended)
             .OrderByDescending(call => call.StartedAt).FirstOrDefaultAsync(cancellationToken);
 
+    public static bool UsesLiveKit(CallSession call, ConversationRecord? conversation) =>
+        conversation?.Type == ConversationType.Group || call.ParticipantUserIds.Count > 2;
+
+    public static Task<bool> HasRemovedGroupParticipantAsync(NivraDbContext db, string? conversationId,
+        string userId, CancellationToken ct, string? peerUserId = null) => conversationId is null ? Task.FromResult(false) :
+        db.Conversations.AnyAsync(conversation => conversation.Id == conversationId && conversation.Type == ConversationType.Group &&
+            (!conversation.Participants.Any(participant => participant.UserId == userId && participant.RemovedAt == null) ||
+             peerUserId != null && !conversation.Participants.Any(participant => participant.UserId == peerUserId && participant.RemovedAt == null)), ct);
+
     public static bool TryAuthorizeSignal(CallSession call, string userId, string deviceId, string? sessionId, string signalType)
     {
         if (signalType is "declined" or "busy")

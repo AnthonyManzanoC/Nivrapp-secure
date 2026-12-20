@@ -38,7 +38,8 @@ export function apiFailoverInterceptor(req: HttpRequest<unknown>, next: HttpHand
     }));
     return limited ? response.pipe(timeout({ each: network.requestTimeoutMs(req.method, path) })) : response;
   };
-  return from(pool.prepareForRequest()).pipe(switchMap(() => {
+  const claimingCall = req.method === 'POST' && /^\/calls\/(?:start|[^/]+\/claim)$/.test(path);
+  return from(pool.prepareForRequest(claimingCall)).pipe(switchMap(() => {
     const target = pool.rewrite(req.url);
     return send(target).pipe(catchError(error => {
       if (error instanceof TimeoutError) network.recordTimeout();

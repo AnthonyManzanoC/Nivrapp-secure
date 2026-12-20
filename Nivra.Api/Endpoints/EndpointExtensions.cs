@@ -3689,6 +3689,9 @@ public static partial class EndpointExtensions
 
             var activeCall = await CallCoordination.FindActiveGroupCallAsync(db, groupId, cancellationToken);
             if (activeCall is null || !activeCall.ParticipantUserIds.Contains(current.UserId)) return Results.NotFound();
+            if (activeCall.MediaEncryption != "livekit-e2ee-v1") return Results.NotFound();
+            if (await ContactBlockPolicy.BlocksCallAsync(db, activeCall, cancellationToken))
+                return Error("communication_unavailable", "Esta llamada ya no está disponible.", StatusCodes.Status403Forbidden);
             var clientSessionId = http.Request.Query["clientSessionId"].FirstOrDefault();
             if (!CallCoordination.IsOwner(activeCall, current.UserId, current.DeviceId, clientSessionId)) return CallOwnedElsewhere();
 
@@ -3703,7 +3706,8 @@ public static partial class EndpointExtensions
                 return Results.Unauthorized();
             }
 
-            var token = liveKit.CreateRoomToken(conversation, user);
+            http.Response.Headers.CacheControl = "no-store";
+            var token = liveKit.CreateRoomToken(LiveKitTokenService.CallRoomName(activeCall.Id), user);
             return Results.Ok(new LiveKitRoomTokenResponse(token.ServerUrl, token.Token));
         }
 
@@ -3730,6 +3734,7 @@ public static partial class EndpointExtensions
             if (await ContactBlockPolicy.BlocksCallAsync(db, call, cancellationToken))
                 return Error("communication_unavailable", "Esta llamada ya no está disponible.", StatusCodes.Status403Forbidden);
             var roomConversation = call.ConversationId is null ? null : await store.GetConversationAsync(call.ConversationId, cancellationToken);
+            if (!CallCoordination.UsesLiveKit(call, roomConversation) || call.MediaEncryption != "livekit-e2ee-v1") return Results.NotFound();
             if (roomConversation?.Type == ConversationType.Group &&
                 !roomConversation.Participants.Any(participant => participant.UserId == current.UserId && participant.RemovedAt is null)) return Results.NotFound();
 
@@ -3745,6 +3750,7 @@ public static partial class EndpointExtensions
             }
 
             if (!CallCoordination.IsOwner(call, current.UserId, current.DeviceId, http.Request.Query["clientSessionId"].FirstOrDefault())) return CallOwnedElsewhere();
+            http.Response.Headers.CacheControl = "no-store";
             var token = liveKit.CreateRoomToken(LiveKitTokenService.CallRoomName(call.Id), user);
             return Results.Ok(new LiveKitRoomTokenResponse(token.ServerUrl, token.Token));
         });
@@ -3864,7 +3870,9 @@ public static partial class EndpointExtensions
             }
             if (await ContactBlockPolicy.BlocksCallAsync(db, call, cancellationToken))
                 return Error("communication_unavailable", "Esta llamada ya no está disponible.", StatusCodes.Status403Forbidden);
-            if (call.EndedAt is not null || call.Status == CallStatus.Ended) return Error("call_ended", "La llamada ya finalizó.", StatusCodes.Status409Conflict);
+            if (call.EndedAt is not null || call.Status == CallStatus.Ended ||
+                CallPushOutbox.ShouldExpire(call, timeProvider.GetUtcNow(), CallCoordination.UsesLiveKit(call, claimConversation)))
+                return Error("call_ended", "La llamada ya finalizó.", StatusCodes.Status409Conflict);
             var resume = http.Request.Path.Value?.EndsWith("/resume", StringComparison.Ordinal) == true;
             var claimed = resume
                 ? CallCoordination.TryResume(call, current.UserId, current.DeviceId, request.ClientSessionId)
@@ -3921,7 +3929,7 @@ public static partial class EndpointExtensions
                 : Results.Ok(ToCallResponse(call));
         });
 
-        group.MapGet("/{callId}", async Task<IResult> (string callId, HttpContext http, INivraStore store, CancellationToken cancellationToken) =>
+        group.MapGet("/{callId}", async Task<IResult> (string callId, HttpContext http, INivraStore store, NivraDbContext db, CancellationToken cancellationToken) =>
         {
             var current = http.GetCurrentUser();
             if (current is null)
@@ -3930,7 +3938,8 @@ public static partial class EndpointExtensions
             }
 
             var call = await store.GetCallAsync(callId, cancellationToken);
-            if (call is null || !call.ParticipantUserIds.Contains(current.UserId))
+            if (call is null || !call.ParticipantUserIds.Contains(current.UserId) ||
+                await CallCoordination.HasRemovedGroupParticipantAsync(db, call.ConversationId, current.UserId, cancellationToken))
             {
                 return Results.NotFound();
             }
@@ -3947,28 +3956,18 @@ public static partial class EndpointExtensions
             }
 
             var call = await store.GetCallAsync(callId, cancellationToken);
-            if (call is null || !call.ParticipantUserIds.Contains(current.UserId))
+            if (call is null || !call.ParticipantUserIds.Contains(current.UserId) ||
+                await CallCoordination.HasRemovedGroupParticipantAsync(db, call.ConversationId, current.UserId, cancellationToken))
             {
                 return Results.NotFound();
             }
 
             var clientSessionId = http.Request.Query["clientSessionId"].FirstOrDefault();
             if (call.ParticipantSessions.ContainsKey(current.UserId) && !CallCoordination.IsOwner(call, current.UserId, current.DeviceId, clientSessionId)) return CallOwnedElsewhere();
-            var now = timeProvider.GetUtcNow();
-            var signalRecords = await db.CallSignals
-                .AsNoTracking()
-                .Where(signal =>
-                    signal.CallId == callId &&
-                    signal.TargetUserId == current.UserId &&
-                    (signal.TargetDeviceId == null || signal.TargetDeviceId == current.DeviceId) &&
-                    (signal.TargetClientSessionId == null || signal.TargetClientSessionId == clientSessionId) &&
-                    signal.ExpiresAt > now)
-                .OrderByDescending(signal => signal.CreatedAt)
-                .ThenByDescending(signal => signal.Id)
-                .Take(200)
-                .ToListAsync(cancellationToken);
+            http.Response.Headers.CacheControl = "no-store";
+            var signalRecords = await CallSignalReplay.ReadAsync(db, callId, current.UserId, current.DeviceId,
+                clientSessionId, timeProvider.GetUtcNow(), cancellationToken);
             var signals = signalRecords
-                .Where(signal => CallCoordination.IsCurrentSignalSource(call, signal))
                 .OrderBy(signal => signal.CreatedAt)
                 .ThenBy(signal => signal.Id)
                 .Select(signal => new CallSignalResponse(
@@ -3999,7 +3998,8 @@ public static partial class EndpointExtensions
             var call = await store.GetCallAsync(callId, cancellationToken);
             if (call is null ||
                 !call.ParticipantUserIds.Contains(current.UserId) ||
-                !call.ParticipantUserIds.Contains(request.TargetUserId))
+                !call.ParticipantUserIds.Contains(request.TargetUserId) ||
+                await CallCoordination.HasRemovedGroupParticipantAsync(db, call.ConversationId, current.UserId, cancellationToken, request.TargetUserId))
             {
                 return Results.NotFound();
             }
@@ -4037,6 +4037,10 @@ public static partial class EndpointExtensions
                 return Error("invalid_call_signal", "La señal de llamada no es válida.");
             }
 
+            var now = timeProvider.GetUtcNow();
+            if (signalType is "accepted" or "answer" && CallPushOutbox.ShouldExpire(call, now) && call.ParticipantUserIds.Count == 2 &&
+                !await db.Conversations.AnyAsync(conversation => conversation.Id == call.ConversationId && conversation.Type == ConversationType.Group, cancellationToken))
+                return Error("call_ended", "La llamada ya finalizó.", StatusCodes.Status409Conflict);
             if (signalType is not ("declined" or "busy" or "left") && await ContactBlockPolicy.BlocksCallAsync(db, call, cancellationToken))
                 return Error("communication_unavailable", "Esta llamada ya no está disponible.", StatusCodes.Status403Forbidden);
             // Even decline, ICE and timeout-related signals from a losing session must not reach the active peer.
@@ -4046,7 +4050,6 @@ public static partial class EndpointExtensions
                 call.Status = CallStatus.Active;
             }
 
-            var now = timeProvider.GetUtcNow();
             call.ParticipantSessions.TryGetValue(request.TargetUserId, out var targetSession);
             if (signalType.StartsWith("media-key", StringComparison.Ordinal) &&
                 (call.MediaEncryption != "livekit-e2ee-v1" || targetSession is null))
@@ -4112,7 +4115,8 @@ public static partial class EndpointExtensions
 
             await using var transaction = await CallCoordination.LockAsync(db, $"call:{callId}", cancellationToken);
             var call = await store.GetCallAsync(callId, cancellationToken);
-            if (call is null || !call.ParticipantUserIds.Contains(current.UserId))
+            if (call is null || !call.ParticipantUserIds.Contains(current.UserId) ||
+                await CallCoordination.HasRemovedGroupParticipantAsync(db, call.ConversationId, current.UserId, cancellationToken))
             {
                 return Results.NotFound();
             }
@@ -4156,7 +4160,8 @@ public static partial class EndpointExtensions
 
             await using var transaction = await CallCoordination.LockAsync(db, $"call:{callId}", cancellationToken);
             var call = await store.GetCallAsync(callId, cancellationToken);
-            if (call is null || !call.ParticipantUserIds.Contains(current.UserId))
+            if (call is null || !call.ParticipantUserIds.Contains(current.UserId) ||
+                await CallCoordination.HasRemovedGroupParticipantAsync(db, call.ConversationId, current.UserId, cancellationToken, targetUserId))
             {
                 return Results.NotFound();
             }

@@ -39,6 +39,12 @@ export class NetworkPolicyService {
   probeTimeoutMs(): number { return this.readTimeoutMs() > 30_000 ? 10_000 : 5000; }
   requestTimeoutMs(method: string, path: string): number {
     const deadline = this.readTimeoutMs();
+    // These small, replayable reads must leave time for a verified standby
+    // before the invitation or connection watchdog expires.
+    if (method.toUpperCase() === 'GET' &&
+        /^\/(?:calls\/[^/]+(?:\/(?:signals|room-token))?|api\/calls\/room-token\/[^/]+)$/.test(path)) {
+      return deadline > 30_000 ? 14_000 : 8_000;
+    }
     // A cold host may take longer than the normal read deadline. These
     // mutations can rotate credentials and must never be replayed blindly.
     return method.toUpperCase() === 'POST' && /^\/auth\/(login|refresh|register|register-private)$/.test(path)

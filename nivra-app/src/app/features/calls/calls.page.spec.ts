@@ -23,6 +23,7 @@ describe('call video presentation', () => {
       activeCall: signal({ id: 'call', type: 'Video', initiatorUserId: 'me', participantUserIds: ['peer'] }),
       history: signal([]), start: jasmine.createSpy().and.resolveTo(), inviteToCall: jasmine.createSpy().and.resolveTo(),
       phase: signal('connected'), localStream: signal(null), remoteEntries: signal([]),
+      reconnecting: signal(false), audioPlaybackBlocked: signal(false),
       activeScreenShareStreamId: signal(null), cameraOff: signal(false), remoteStates: signal({}),
       screenSharing: signal(false), isGroupCall: jasmine.createSpy().and.returnValue(false),
       mediaUpgradeRequested: signal(false), mediaUpgradeAwaitingPeer: signal(false),
@@ -93,6 +94,40 @@ describe('call video presentation', () => {
     expect(page.inviteModalOpen).toBeFalse(); expect(page.callBusyId).toBe('');
   });
 
+  it('pauses invitations on network loss and rejects stale choices when a participant joined meanwhile', async () => {
+    const guest = { userId: 'guest', displayName: 'Ana' } as any;
+    (TestBed.inject(ChatService).contacts as any).set([guest, { userId: 'peer' }, { userId: 'other' }]);
+    page.openInviteModal();
+    expect(page.callInviteContacts()).toContain(guest);
+    calls.phase.set('connecting'); calls.reconnecting.set(true); TestBed.flushEffects();
+    await page.inviteToCall(guest);
+    expect(page.inviteModalOpen).toBeTrue();
+    calls.remoteEntries.set([['guest:screen', fakeStream([])]]);
+    calls.activeCall.set({ ...calls.activeCall(), joinedParticipantIds: ['other'] });
+    calls.phase.set('connected'); calls.reconnecting.set(false); TestBed.flushEffects();
+    expect(page.callInviteContacts()).toEqual([]);
+    await page.inviteToCall(guest);
+    expect(calls.inviteToCall).not.toHaveBeenCalled();
+    calls.phase.set('failed'); TestBed.flushEffects();
+    expect(page.inviteModalOpen).toBeFalse();
+  });
+
+  it('prioritizes connection loss over stale camera requests and keeps privacy choices intact', () => {
+    calls.remoteEntries.set([['peer', fakeStream([])]]);
+    calls.mediaUpgradeRequested.set(true);
+    calls.cameraOff.set(true);
+    calls.phase.set('connecting'); calls.reconnecting.set(true);
+    expect(page.uiPhase()).toBe('Reconectando…');
+    expect(page.showCallMedia(calls.activeCall())).toBeTrue();
+    expect(page.videoFallbackStatus('peer')).toBe('Reconectando…');
+    expect(page.videoFallbackStatus('me')).toBe('Tu cámara está apagada');
+    calls.phase.set('failed');
+    expect(page.uiPhase()).toBe('Sin conexión');
+    expect(page.showCallMedia(calls.activeCall())).toBeFalse();
+    expect(calls.acceptVideoUpgrade).not.toHaveBeenCalled();
+    expect(calls.toggleCamera).not.toHaveBeenCalled();
+  });
+
   it('never shows rejoin for missed, rejected, ended or failed calls', () => {
     calls.activeCall.set(null);
     for (const status of ['Missed', 'Rejected', 'Ended', 'Failed', 'Ringing']) {
@@ -144,6 +179,19 @@ describe('call video presentation', () => {
     expect(page.controlsVisible).toBeTrue();
     calls.games.panelOpen.set(false); page.revealCallChrome(); calls.mediaUpgradeRequested.set(true); tick(6000);
     expect(page.controlsVisible).toBeTrue();
+  }));
+
+  it('restores idle video controls on connection loss or blocked audio and restarts the timer after recovery', fakeAsync(() => {
+    page.revealCallChrome(); tick(5000);
+    expect(page.controlsVisible).toBeFalse();
+    calls.phase.set('connecting'); TestBed.flushEffects(); tick(6000);
+    expect(page.controlsVisible).toBeTrue();
+    calls.phase.set('connected'); TestBed.flushEffects(); tick(5000);
+    expect(page.controlsVisible).toBeFalse();
+    calls.audioPlaybackBlocked.set(true); TestBed.flushEffects(); tick(6000);
+    expect(page.controlsVisible).toBeTrue();
+    calls.audioPlaybackBlocked.set(false); TestBed.flushEffects(); tick(5000);
+    expect(page.controlsVisible).toBeFalse();
   }));
 
   it('opens a route choice without muting playback or microphone and refreshes real devices', async () => {
@@ -289,6 +337,18 @@ describe('call video presentation', () => {
     calls.remoteStates.set({ peer: { camera: 'off', screen: 'on' } });
     expect(page.videoParticipantHasVideo(stream, 'peer')).toBeFalse();
     expect(page.videoParticipantHasVideo(stream, 'peer:screen')).toBeTrue();
+  });
+
+  it('reuses the gallery until a stream changes and restores all tiles when the pinned participant leaves', () => {
+    const first = fakeStream([]), second = fakeStream([]);
+    calls.remoteEntries.set([['peer', first], ['other', second]]);
+    const gallery = page.videoTiles();
+    expect(page.videoTiles()).toBe(gallery);
+    page.selectVideoTile(gallery[0]);
+    expect(page.galleryVideoTiles().map(tile => tile.id)).toEqual(['other']);
+    calls.remoteEntries.set([['other', second]]);
+    expect(page.pinnedVideoTile()).toBeNull();
+    expect(page.galleryVideoTiles().map(tile => tile.id)).toEqual(['other']);
   });
 
   it('allows connected group participants to reactivate media without a published stream', () => {

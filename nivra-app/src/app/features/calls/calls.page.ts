@@ -83,6 +83,24 @@ export class CallsPage {
   readonly historyLimit = signal(40);
   private readonly searchQuery = signal('');
   private readonly sortedContacts = computed(() => this.buildAgendaContacts());
+  private readonly currentParticipants = computed(() => {
+    const call = this.calls.activeCall();
+    // Media and membership updates can arrive before the refreshed call roster.
+    return new Set([
+      this.auth.session()?.user.id, call?.initiatorUserId,
+      ...(call?.participantUserIds ?? []), ...(call?.joinedParticipantIds ?? []),
+      ...Object.keys(call?.participantSessions ?? {}),
+      ...this.calls.remoteEntries().map(([id]) => this.baseParticipantId(id)),
+    ]);
+  });
+  readonly callInviteContacts = computed(() => {
+    const participants = this.currentParticipants();
+    return this.sortedContacts().filter(contact => !participants.has(contact.userId));
+  });
+  private readonly needsCallAttention = computed(() =>
+    this.calls.phase() !== 'connected' || !!this.calls.error() || this.calls.audioPlaybackBlocked() ||
+    this.calls.mediaUpgradeRequested() || this.calls.mediaUpgradeAwaitingPeer() || this.calls.games.panelOpen()
+  );
   private readonly profiles = computed(() => {
     const profiles = new Map<string, CallIdentityProfile>();
     for (const conversation of this.chat.conversations()) {
@@ -198,9 +216,14 @@ export class CallsPage {
     });
 
     effect(() => {
-      if (this.calls.mediaUpgradeRequested()) {
-        untracked(() => this.revealCallChrome());
-      }
+      const failed = this.calls.phase() === 'failed';
+      const needsAttention = this.needsCallAttention();
+      untracked(() => {
+        if (failed) this.closeInviteModal();
+        // A connection loss can happen after the inactivity timer already ran.
+        if (needsAttention) this.revealCallChrome();
+        else this.armControlsAutoHide();
+      });
     });
     effect(() => {
       const callId = this.calls.activeCall()?.id ?? null;
@@ -484,7 +507,8 @@ export class CallsPage {
   }
 
   async inviteToCall(contact: Contact): Promise<void> {
-    if (this.callBusyId || !this.inviteModalOpen || this.inviteCallId !== this.calls.activeCall()?.id) {
+    if (!this.pageActive || this.callBusyId || !this.inviteModalOpen || this.inviteCallId !== this.calls.activeCall()?.id ||
+        this.calls.phase() !== 'connected' || !contact.userId || this.currentParticipants().has(contact.userId)) {
       return;
     }
     this.callBusyId = `invite:${contact.userId}`;
@@ -500,16 +524,6 @@ export class CallsPage {
     } finally {
       if (isCurrent()) this.callBusyId = '';
     }
-  }
-
-  callInviteContacts(): Contact[] {
-    const call = this.calls.activeCall();
-    const excludedIds = new Set([
-      this.auth.session()?.user.id,
-      call?.initiatorUserId,
-      ...(call?.participantUserIds ?? []),
-    ].filter((userId): userId is string => Boolean(userId)));
-    return this.sortedContacts().filter((contact) => !excludedIds.has(contact.userId));
   }
 
   contactLabel(contact: Contact): string {
@@ -546,9 +560,12 @@ export class CallsPage {
 
   uiPhase(): string {
     if (!this.calls.activeCall()) return this.tr('CALLS.READY', 'Lista para llamar');
+    if (this.calls.phase() === 'failed') return this.tr('CALLS.DISCONNECTED', 'Sin conexión');
     if (this.isReconnecting()) return this.tr('CALLS.RECONNECTING', 'Reconectando…');
+    if (this.calls.phase() === 'connecting') return this.tr('SHELL.CONNECTING', 'Conectando');
     if (this.calls.mediaUpgradeRequested()) return this.tr('CALLS.VIDEO_REQUEST', 'Invitación a video');
     if (this.calls.mediaUpgradeAwaitingPeer()) return this.tr('CALLS.VIDEO_WAITING', 'Esperando video');
+    if (this.calls.phase() === 'connected') return this.tr('CALLS.IN_CALL', 'En llamada');
     return this.calls.callStatusLabel(this.calls.activeCall());
   }
 
@@ -676,7 +693,7 @@ export class CallsPage {
     return this.initials(this.activeCallTitle(call));
   }
 
-  videoTiles(): VideoTile[] {
+  readonly videoTiles = computed((): VideoTile[] => {
     const tiles: VideoTile[] = [];
     const local = this.calls.localStream();
     if (local) {
@@ -686,7 +703,7 @@ export class CallsPage {
       tiles.push({ id, stream, local: false });
     });
     return tiles;
-  }
+  });
 
   pinnedVideoTile(): VideoTile | null {
     if (!this.pinnedParticipantId) {
@@ -765,6 +782,9 @@ export class CallsPage {
   }
 
   videoFallbackStatus(userId: string | null | undefined): string {
+    if (this.isReconnecting() && !this.isLocalParticipant(this.baseParticipantId(userId))) {
+      return this.tr('CALLS.RECONNECTING', 'Reconectando…');
+    }
     if (this.isScreenVideoParticipant(userId)) {
       return this.tr('CALLS.SCREEN_STARTING', 'Conectando la pantalla compartida…');
     }
@@ -908,9 +928,8 @@ export class CallsPage {
   }
 
   private canHideControls(): boolean {
-    return this.pageActive && this.calls.activeCall()?.type === 'Video' && this.calls.phase() === 'connected' &&
-      !this.controlsFocused && !this.inviteModalOpen && !this.audioRoutesOpen && !this.exitModalOpen && !this.callActionsOpen &&
-      !this.calls.games.panelOpen() && !this.calls.mediaUpgradeRequested() && !this.calls.error();
+    return this.pageActive && this.calls.activeCall()?.type === 'Video' && !this.needsCallAttention() &&
+      !this.controlsFocused && !this.inviteModalOpen && !this.audioRoutesOpen && !this.exitModalOpen && !this.callActionsOpen;
   }
 
   private clearControlsAutoHide(): void {

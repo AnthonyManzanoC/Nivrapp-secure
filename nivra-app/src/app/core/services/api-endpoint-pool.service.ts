@@ -98,8 +98,12 @@ export class ApiEndpointPool {
   }
 
   /** Readiness can continue in the background without blocking useful API traffic. */
-  prepareForRequest(): Promise<void> {
+  prepareForRequest(waitForPrimaryProbe = false): Promise<void> {
     const preparation = this.recovery ?? this.prepare();
+    // Starting or claiming a call cannot be replayed. On a cold start let
+    // the existing probe identify a suspended primary before the first POST.
+    const budget = waitForPrimaryProbe && this.origins.length > 1 && this.clusterFingerprint()
+      ? this.network.probeTimeoutMs() + 250 : this.network.preparationBudgetMs();
     return new Promise(resolve => {
       let timer = globalThis.setTimeout(() => {
         // Once readiness has identified an outage, allow the shared standby probe
@@ -109,7 +113,7 @@ export class ApiEndpointPool {
           return;
         }
         timer = globalThis.setTimeout(resolve, standbyProbeTimeoutMs);
-      }, this.network.preparationBudgetMs());
+      }, budget);
       void preparation.then(() => { globalThis.clearTimeout(timer); resolve(); }, () => { globalThis.clearTimeout(timer); resolve(); });
     });
   }

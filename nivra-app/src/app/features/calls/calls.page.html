@@ -26,7 +26,8 @@
           } @else {
             <h2>{{ 'CALLS.AGENDA' | translate:'Agenda' }}</h2>
           }
-          <span class="connection-state" [class.connected]="calls.phase() === 'connected'" [class.reconnecting]="isReconnecting()" role="status" aria-live="polite">{{ uiPhase() }}</span>
+          <span class="connection-state" [class.connected]="calls.phase() === 'connected'" [class.reconnecting]="isReconnecting()"
+            [class.failed]="calls.phase() === 'failed'" role="status" aria-atomic="true">{{ uiPhase() }}</span>
         </div>
 
         @if (calls.activeCall(); as call) {
@@ -94,7 +95,7 @@
                       </button>
 
                       @if (galleryVideoTiles().length) {
-                        <div class="participant-strip video-thumb-strip" [attr.aria-label]="'CALLS.CONNECTED_PARTICIPANTS' | translate:'Participantes conectados'">
+                        <div class="participant-strip video-thumb-strip" role="group" [attr.aria-label]="'CALLS.PARTICIPANTS' | translate:'Participantes'">
                           @for (tile of galleryVideoTiles(); track tile.id) {
                             <button type="button" (click)="selectVideoTile(tile)" [attr.aria-label]="('CALLS.PIN_VIDEO' | translate:'Fijar video') + ' ' + videoTileLabel(tile)">
                               @if (videoParticipantHasVideo(tile.stream, tile.id)) {
@@ -111,12 +112,8 @@
                       }
                     </div>
                   } @else {
-                    <div
-                      class="video-gallery"
-                      [class.one]="videoGallerySizeClass() === 'one'"
-                      [class.two]="videoGallerySizeClass() === 'two'"
-                      [class.four]="videoGallerySizeClass() === 'four'"
-                      [class.many]="videoGallerySizeClass() === 'many'">
+                    <div class="video-gallery" [class]="videoGallerySizeClass()" role="group"
+                      [attr.aria-label]="'CALLS.PARTICIPANTS' | translate:'Participantes'">
                       @for (tile of galleryVideoTiles(); track tile.id) {
                         <button type="button" class="remote-tile gallery-tile" (click)="selectVideoTile(tile)" [attr.aria-label]="('CALLS.PIN_VIDEO' | translate:'Fijar video') + ' ' + videoTileLabel(tile)">
                           @if (videoParticipantHasVideo(tile.stream, tile.id)) {
@@ -141,7 +138,7 @@
                     class="voice-participant-grid"
                     [class.single]="calls.remoteEntries().length === 1"
                     [class.many]="calls.remoteEntries().length > 6"
-                    [attr.aria-label]="'CALLS.CONNECTED_PARTICIPANTS' | translate:'Participantes conectados'">
+                    [attr.aria-label]="'CALLS.PARTICIPANTS' | translate:'Participantes'">
                     @for (entry of calls.remoteEntries(); track entry[0]) {
                       <article class="remote-tile voice-connected">
                         <div class="call-avatar small">
@@ -160,7 +157,8 @@
                   </section>
                 }
               } @else {
-                <div class="waiting-tile" [class.over-video]="call.type === 'Video' && videoParticipantHasVideo(calls.localStream(), gameUserId())">
+                <div class="waiting-tile" [class.waiting-retry]="calls.phase() === 'failed'"
+                     [class.over-video]="call.type === 'Video' && videoParticipantHasVideo(calls.localStream(), gameUserId())">
                   <div class="call-avatar" [class.ringing]="!isReconnecting() && (calls.phase() === 'calling' || calls.phase() === 'ringing')">
                     @if (activeCallPhoto(call)) {
                       <img [src]="activeCallPhoto(call)" alt="">
@@ -187,9 +185,11 @@
 
             </div>
 
-            @if (calls.mediaUpgradeRequested() || calls.mediaUpgradeAwaitingPeer() || calls.mediaUpgradeNotice() || calls.audioPlaybackBlocked() || calls.error() || calls.phase() === 'failed') {
+            @let showVideoNotice = calls.phase() === 'connected' && (calls.mediaUpgradeRequested() || calls.mediaUpgradeAwaitingPeer() || calls.mediaUpgradeNotice());
+            @let showAudioNotice = calls.phase() !== 'failed' && calls.audioPlaybackBlocked();
+            @if (showVideoNotice || showAudioNotice || calls.error() || calls.phase() === 'failed') {
               <div class="call-notices">
-                @if (calls.mediaUpgradeRequested()) {
+                @if (showVideoNotice && calls.mediaUpgradeRequested()) {
                   <section class="video-upgrade-prompt" role="group" [attr.aria-label]="'CALLS.VIDEO_REQUEST' | translate:'Invitación a video'">
                     <div class="video-upgrade-copy">
                       <ion-icon name="videocam-outline" aria-hidden="true"></ion-icon>
@@ -208,16 +208,16 @@
                       </ion-button>
                     </div>
                   </section>
-                } @else if (calls.mediaUpgradeAwaitingPeer()) {
+                } @else if (showVideoNotice && calls.mediaUpgradeAwaitingPeer()) {
                   <p class="video-upgrade-pending" [appTransientNotice]="calls.mediaUpgradeNotice()" role="status">
                     <ion-icon name="videocam-outline" aria-hidden="true"></ion-icon>
                     {{ 'CALLS.WAITING_FOR_PEER_CAMERA' | translate:'Esperando que active su cámara…' }}
                   </p>
-                } @else if (calls.mediaUpgradeNotice()) {
+                } @else if (showVideoNotice && calls.mediaUpgradeNotice()) {
                   <p class="video-upgrade-pending" role="status">{{ calls.mediaUpgradeNotice() }}</p>
                 }
 
-                @if (calls.audioPlaybackBlocked()) {
+                @if (showAudioNotice) {
                   <div class="call-audio-blocked" role="status">
                     <small>{{ 'CALLS.AUDIO_PLAYBACK_BLOCKED' | translate:'Toca para escuchar la llamada.' }}</small>
                     <ion-button mode="ios" size="small" (click)="calls.resumeAudioPlayback()">
@@ -275,6 +275,7 @@
                 </button>
               } @else {
                 <button type="button" class="call-action call-mic" [class.control-off]="calls.muted()"
+                  [attr.aria-label]="'CALLS.MUTE_MIC' | translate:'Silenciar micrófono'"
                   [disabled]="!canControlLocalMedia()" (click)="calls.toggleMute()" [attr.aria-pressed]="calls.muted()">
                   <ion-icon [name]="calls.muted() ? 'mic-off-outline' : 'mic-outline'" aria-hidden="true" />
                   <span>{{ 'CALLS.MIC_SHORT' | translate:'Micrófono' }}</span>
@@ -542,21 +543,23 @@
     </ng-template>
   </ion-modal>
 
-  <ion-modal class="invite-modal" [isOpen]="inviteModalOpen" (didDismiss)="closeInviteModal()">
+  <ion-modal class="invite-modal" [isOpen]="inviteModalOpen" (didDismiss)="closeInviteModal()"
+    [attr.aria-label]="'CALLS.ADD_PARTICIPANT' | translate:'Añadir participante'">
     <ng-template>
       <section class="invite-sheet">
         <header>
           <div>
-            <h2>{{ 'CALLS.ADD_PARTICIPANT' | translate:'Anadir participante' }}</h2>
-            <p>{{ 'CALLS.ADD_PARTICIPANT_COPY' | translate:'La llamada continuara en una sala grupal segura sin iniciar otra sesion.' }}</p>
+            <h2>{{ 'CALLS.ADD_PARTICIPANT' | translate:'Añadir participante' }}</h2>
+            <p role="status">{{ calls.phase() === 'connected' ? ('CALLS.ADD_PARTICIPANT_COPY' | translate:'La llamada continuará en una sala grupal segura.') : uiPhase() }}</p>
           </div>
           <ion-button mode="ios" fill="clear" (click)="closeInviteModal()" [attr.aria-label]="'COMMON.CLOSE' | translate:'Cerrar'">
-            <ion-icon name="close-outline"></ion-icon>
+            <ion-icon name="close-outline" aria-hidden="true"></ion-icon>
           </ion-button>
         </header>
         <div class="invite-list">
           @for (contact of callInviteContacts(); track contact.userId) {
-            <button type="button" (click)="inviteToCall(contact)" [disabled]="callBusyId !== ''" [class.busy]="callBusyId === 'invite:' + contact.userId">
+            <button type="button" (click)="inviteToCall(contact)" [disabled]="calls.phase() !== 'connected' || callBusyId !== ''"
+              [class.busy]="callBusyId === 'invite:' + contact.userId" [attr.aria-busy]="callBusyId === 'invite:' + contact.userId">
               @if (contact.profilePhotoDataUrl) {
                 <img [src]="contact.profilePhotoDataUrl" alt="">
               } @else {

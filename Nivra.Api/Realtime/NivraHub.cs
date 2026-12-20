@@ -327,7 +327,8 @@ public sealed class NivraHub(
 
     public async Task CallAnsweredElsewhere(string callId)
     {
-        if (!TryGetCurrentUser(out var currentUser) || string.IsNullOrWhiteSpace(callId))
+        if (!TryGetCurrentUser(out var currentUser) || string.IsNullOrWhiteSpace(callId) ||
+            !await store.IsSessionActiveAsync(currentUser.SessionId, currentUser.UserId, currentUser.DeviceId, timeProvider.GetUtcNow(), Context.ConnectionAborted))
         {
             return;
         }
@@ -350,7 +351,8 @@ public sealed class NivraHub(
 
     public Task<CallResponse> CallUser(StartCallRequest request) => CallCoordination.RunAsync<CallResponse>(db, async () =>
     {
-        if (!TryGetCurrentUser(out var currentUser))
+        if (!TryGetCurrentUser(out var currentUser) ||
+            !await store.IsSessionActiveAsync(currentUser.SessionId, currentUser.UserId, currentUser.DeviceId, timeProvider.GetUtcNow(), Context.ConnectionAborted))
         {
             throw new HubException("No autenticado.");
         }

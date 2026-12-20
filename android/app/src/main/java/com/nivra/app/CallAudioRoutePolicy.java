@@ -1,10 +1,25 @@
 package com.nivra.app;
 
+import android.media.AudioManager;
 import java.util.List;
 import java.util.Set;
 
 /** Pure route preference; a user's still-connected choice always wins. */
 final class CallAudioRoutePolicy {
+    /** A separate instance belongs to each focus request, including a rejoin of the same call. */
+    static final class Interruption {
+        private boolean paused;
+
+        boolean paused() { return paused; }
+
+        boolean shouldRestore(int change) {
+            boolean restore = paused && change == AudioManager.AUDIOFOCUS_GAIN;
+            if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) paused = true;
+            else if (change == AudioManager.AUDIOFOCUS_GAIN || change == AudioManager.AUDIOFOCUS_LOSS) paused = false;
+            return restore;
+        }
+    }
+
     static final class Route {
         final String id;
         final String kind;

@@ -82,10 +82,10 @@ describe('direct video upgrade browser integration', () => {
         context.fillStyle = sequence++ % 2 ? '#005e50' : '#7becc9';
         context.fillRect(0, 0, 32, 32);
       }, 40);
-      const until = async (label: string, check: () => boolean) => {
+      const until = async (label: string, check: () => boolean | Promise<boolean>) => {
         const deadline = Date.now() + 6_000;
-        while (!check() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
-        if (!check()) {
+        while (!(await check()) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+        if (!(await check())) {
           throw new Error(label + ' ' + JSON.stringify({ failures,
             states: Object.entries(endpoints).map(([id, endpoint]) => ({
               id, phase: endpoint.phase(), error: endpoint.error(),
@@ -180,6 +180,32 @@ describe('direct video upgrade browser integration', () => {
         await until('both videos receiving frames', () => Object.entries(endpoints).every(([userId, endpoint]) =>
           endpoint.remoteStreams()[userId === 'me' ? 'peer' : 'me']?.getVideoTracks()
             .some(track => track.readyState === 'live' && !track.muted)));
+        const iceIds = () => baseline.map(({ connection }) =>
+          connection.localDescription?.sdp.match(/^a=ice-ufrag:(\S+)/m)?.[1]);
+        const previous = iceIds();
+        await (service as any).restartIceForPeer('peer', true);
+        await until('ICE restarted at both ends', () => iceIds().every((id, i) => !!id && id !== previous[i]) &&
+          baseline.every(({ connection }) => connection.connectionState === 'connected' && connection.signalingState === 'stable'));
+        const stats = () => Promise.all(baseline.map(async ({ connection }) => {
+          const report = await connection.getStats();
+          const directCandidates = new Set<string>();
+          report.forEach(stat => {
+            if (['local-candidate', 'remote-candidate'].includes(stat.type) &&
+              stat.candidateType && stat.candidateType !== 'relay') directCandidates.add(stat.id);
+          });
+          let audio = 0, video = 0, direct = false;
+          report.forEach(stat => {
+            if (stat.type === 'inbound-rtp' && stat.kind === 'audio') audio += stat.packetsReceived || 0;
+            if (stat.type === 'inbound-rtp' && stat.kind === 'video') video += stat.framesDecoded || 0;
+            if (stat.type === 'candidate-pair' && stat.nominated && stat.state === 'succeeded') {
+              direct ||= directCandidates.has(stat.localCandidateId) && directCandidates.has(stat.remoteCandidateId);
+            }
+          });
+          return { audio, video, direct };
+        }));
+        const afterRestart = await stats();
+        await until('bidirectional audio and decoded video after ICE restart without a relay', async () =>
+          (await stats()).every((value, i) => value.direct && value.audio > afterRestart[i].audio && value.video > afterRestart[i].video));
         expect(failures).toEqual([]);
         expect(service.error()).toBe('');
         expect(other.error()).toBe('');
@@ -194,7 +220,7 @@ describe('direct video upgrade browser integration', () => {
           await source.writer.abort().catch(() => undefined);
         }
       }
-    }, 20_000);
+    }, 30_000);
   }
 
 });

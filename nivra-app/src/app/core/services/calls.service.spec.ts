@@ -65,6 +65,45 @@ describe('call session isolation', () => {
 
   afterEach(() => service.ngOnDestroy());
 
+  it('coalesces a live offer with its replay and retries a failed delivery exactly once', async () => {
+    service.activeCall.set(invitation);
+    service.phase.set('connecting');
+    const offer = { callId: invitation.id, signalId: 's1', signalType: 'offer', fromUserId: 'peer' };
+    const apply = spyOn<any>(service, 'handleWebRtcSignal').and.rejectWith(new Error('offline'));
+    const deliver = () => (service as any).handleCallSignal(offer);
+    await expectAsync(Promise.all([deliver(), deliver()])).toBeRejected();
+    expect(apply).toHaveBeenCalledTimes(1);
+    apply.and.resolveTo();
+    await Promise.all([deliver(), deliver()]);
+    await deliver();
+    expect(apply).toHaveBeenCalledTimes(2);
+  });
+
+  it('ignores foreign signals and late direct offers after moving to a group room', async () => {
+    service.activeCall.set(invitation);
+    service.phase.set('connecting');
+    const apply = spyOn<any>(service, 'handleWebRtcSignal').and.resolveTo();
+    const offer = { callId: invitation.id, signalType: 'offer', fromUserId: 'stranger' };
+    await (service as any).handleCallSignal(offer);
+    service.activeCall.set({ ...invitation, participantUserIds: ['me', 'peer', 'third'] });
+    await (service as any).handleCallSignal({ ...offer, fromUserId: 'peer' });
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('restores the restart budget only for a new path, not on every foreground event', async () => {
+    const current = peer('failed');
+    current.iceRestartAttempts = 3;
+    service.activeCall.set(invitation);
+    service.phase.set('failed');
+    (service as any).peers.set('peer', current);
+    const retry = spyOn(service, 'retryConnection').and.resolveTo();
+    await (service as any).recoverAfterNetworkChange();
+    expect(current.iceRestartAttempts).toBe(3);
+    await (service as any).recoverAfterNetworkChange(true);
+    expect(current.iceRestartAttempts).toBe(0);
+    expect(retry).toHaveBeenCalledTimes(2);
+  });
+
   it('opens the call screen when redialing and keeps the original media type', async () => {
     (TestBed.inject(ChatService).conversations as any).set([{id:'chat',type:'Direct',participants:[{userId:'me'},{userId:'peer'}]}]);
     service.lastResult.set({call:{...invitation,conversationId:'chat',type:'Video'},kind:'missed',incoming:false});

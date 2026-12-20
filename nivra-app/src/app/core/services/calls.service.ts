@@ -90,6 +90,7 @@ const CALL_SIGNAL_POLL_MS = 1_500;
 const ICE_CONFIG_MAX_AGE_MS = 4 * 60_000;
 const CONNECTION_RECOVERY_DELAY_MS = 10_000;
 const CONNECTION_FAILURE_DELAY_MS = 30_000;
+const CALL_READ_BUDGET_MS = 28_000;
 const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:global.stun.twilio.com:3478' },
@@ -175,6 +176,7 @@ export class CallsService implements OnDestroy {
   private signalPollTimer: number | null = null;
   private signalPollInFlight = false;
   private readonly processedSignalIds = new Set<string>();
+  private readonly applyingSignals = new Map<string, Promise<void>>();
   private connectionRecoveryTimer: number | null = null;
   private connectionFailureTimer: number | null = null;
   private connectionWatchdogGeneration = 0;
@@ -189,12 +191,18 @@ export class CallsService implements OnDestroy {
   private groupDiscoveryScope = '';
   private groupDiscoverySignature = '';
   private readonly onlineHandler = () => {
-    void this.recoverAfterNetworkChange();
+    const call = this.activeCall();
+    if (call) void this.pollPersistedSignals(call.id);
+    void this.recoverAfterNetworkChange(true);
     void this.refreshActiveGroupRooms();
   };
+  private lastNetworkType = this.networkInformation()?.type;
   private readonly connectionChangeHandler = () => {
+    const type = this.networkInformation()?.type;
+    const changedPath = !!type && type !== 'none' && type !== this.lastNetworkType;
+    this.lastNetworkType = type;
     for (const peer of this.peers.values()) void this.tuneOutgoingSenders(peer.connection).catch(() => undefined);
-    void this.recoverAfterNetworkChange();
+    void this.recoverAfterNetworkChange(changedPath);
   };
   private readonly visibilityChangeHandler = () => {
     if (document.visibilityState === 'visible') {
@@ -275,8 +283,9 @@ export class CallsService implements OnDestroy {
         if (call && userId) {
           this.persistCallRecoveryHint(userId, call.id);
           this.games.configure(call, userId);
+          const stillCurrent = this.currentCallGuard(call);
           void this.groupCrypto.updateRoster(call).catch(() => {
-            if (this.activeCall()?.id === call.id) {
+            if (stillCurrent()) {
               this.disconnectLiveKitRoom();
               this.phase.set('failed');
               this.error.set('No se pudieron renovar las claves de la sala. Vuelve a unirte.');
@@ -331,7 +340,7 @@ export class CallsService implements OnDestroy {
         void this.receiveGroupCallStarted(event.payload);
       }
       if (event.type === 'call.signal') {
-        void this.handleCallSignal(event.payload as CallSignalEvent);
+        void this.handleCallSignal(event.payload as CallSignalEvent).catch(() => undefined);
       }
       if (event.type === 'call_answered_elsewhere') {
         this.handleAnsweredElsewhere(event.payload);
@@ -446,7 +455,8 @@ export class CallsService implements OnDestroy {
     const assertCurrent = () => { if (!isCurrent()) throw new Error('La cuenta o la llamada cambió durante la preparación.'); };
     let ownedStart: CallSession | null = null;
     try {
-      const groupCall = this.isGroupConversationId(conversationId);
+      const groupCall = this.isGroupConversationId(conversationId) ||
+        new Set(participantUserIds.filter(id => id && id !== this.currentUserId())).size > 1;
       if (!groupCall) {
         await this.loadIceConfiguration(true);
         assertCurrent();
@@ -1027,7 +1037,7 @@ export class CallsService implements OnDestroy {
     this.error.set('');
     this.setConnectingPhase(true);
     try {
-      await this.loadIceConfiguration(true);
+      await this.loadIceConfiguration(resetDeadline);
       if (!isCurrent() || this.reconcileHealthyConnection(call)) return;
       if (!this.localStream()) {
         await this.prepareMedia(call.type === 'Video');
@@ -1390,6 +1400,7 @@ export class CallsService implements OnDestroy {
     if (!preserveMediaIntent) this.error.set('');
     const credentials = await this.liveKitCredentialsForCall(call);
     if (!isCurrent()) return;
+    if (preserveMediaIntent && this.liveKitRoom && this.reconcileHealthyConnection(call)) return;
     await this.disconnectLiveKitRoomForReconnect();
     if (!isCurrent()) return;
     this.livekit = await loadLiveKit();
@@ -1402,9 +1413,20 @@ export class CallsService implements OnDestroy {
     if (!isCurrent()) { encryptionContext.dispose(); return; }
     let room: Room;
     try {
+      const caps = callBandwidth(this.networkInformation());
+      const lowData = caps.cameraFps <= 12;
       room = new this.livekit.Room({
         encryption: encryptionContext.encryption,
         audioCaptureDefaults: CALL_AUDIO_PROCESSING,
+        ...(caps.cameraFps < 30 ? {
+          videoCaptureDefaults: { resolution: {
+            width: lowData ? 426 : 640, height: lowData ? 240 : 360, frameRate: caps.cameraFps,
+          } },
+          publishDefaults: {
+            videoEncoding: { maxBitrate: caps.camera, maxFramerate: caps.cameraFps },
+            screenShareEncoding: { maxBitrate: caps.screen, maxFramerate: caps.screenFps },
+          },
+        } : {}),
         // The views use srcObject rather than LiveKit track.attach().
         adaptiveStream: false,
         dynacast: true,
@@ -1586,7 +1608,7 @@ export class CallsService implements OnDestroy {
   private async liveKitCredentialsForCall(call: CallSession): Promise<LiveKitRoomTokenResponse> {
     const query = `?clientSessionId=${encodeURIComponent(this.callSignalSessionId)}`;
     const callCredentials = await firstValueFrom(
-      this.api.get<LiveKitRoomTokenResponse>(`/calls/${encodeURIComponent(call.id)}/room-token${query}`).pipe(timeout(8_000)),
+      this.api.get<LiveKitRoomTokenResponse>(`/calls/${encodeURIComponent(call.id)}/room-token${query}`).pipe(timeout(CALL_READ_BUDGET_MS)),
     ).catch((error) => {
       if ((error as { status?: number })?.status === 404) return null;
       throw new Error('No se pudo obtener el acceso a la sala. Intenta de nuevo.');
@@ -1601,7 +1623,7 @@ export class CallsService implements OnDestroy {
     }
 
     const response = await firstValueFrom(
-      this.api.get<LiveKitRoomTokenResponse>(`/api/calls/room-token/${encodeURIComponent(groupId)}${query}`).pipe(timeout(8_000)),
+      this.api.get<LiveKitRoomTokenResponse>(`/api/calls/room-token/${encodeURIComponent(groupId)}${query}`).pipe(timeout(CALL_READ_BUDGET_MS)),
     ).catch(() => { throw new Error('No se pudo obtener el acceso a la sala. Intenta de nuevo.'); });
     if (!response?.serverUrl || !response.token) {
       throw new Error('El servidor no devolvio credenciales LiveKit validas.');
@@ -2442,7 +2464,7 @@ export class CallsService implements OnDestroy {
     if (this.iceConfigPromise) return this.iceConfigPromise;
     this.iceConfigScope = scope;
     this.iceConfigInFlight = true;
-    const operation = firstValueFrom(this.api.get<WebRtcIceConfigResponse>('/calls/ice-config'))
+    const operation = firstValueFrom(this.api.get<WebRtcIceConfigResponse>('/calls/ice-config').pipe(timeout(CALL_READ_BUDGET_MS)))
       .then((response) => {
         if (this.callAccountScope() !== scope || this.iceConfigPromise !== operation) return;
         if (typeof response?.relayOnly !== 'boolean') throw new Error('No se pudo verificar la conexión de la llamada.');
@@ -2480,6 +2502,20 @@ export class CallsService implements OnDestroy {
   }
 
   private async handleCallSignal(signal: CallSignalEvent): Promise<void> {
+    // The live channel and recovery poll may deliver the same packet together.
+    // Only commit its ID after successful handling so a transient failure can retry.
+    const id = this.callSignalId(signal);
+    if (!id) return this.applyCallSignal(signal);
+    const key = JSON.stringify([this.callAccountScope(), this.callGeneration, signal.callId, id]);
+    const active = this.applyingSignals.get(key);
+    if (active) return active;
+    const work = this.applyCallSignal(signal);
+    this.applyingSignals.set(key, work);
+    try { await work; }
+    finally { if (this.applyingSignals.get(key) === work) this.applyingSignals.delete(key); }
+  }
+
+  private async applyCallSignal(signal: CallSignalEvent): Promise<void> {
     const scope = this.callAccountScope();
     const generation = this.callGeneration;
     const isCurrent = () => this.callAccountScope() === scope && generation === this.callGeneration;
@@ -2510,15 +2546,24 @@ export class CallsService implements OnDestroy {
     if (signalId && this.processedSignalIds.has(signalId)) {
       return;
     }
+    if (!this.otherParticipantIds(call).includes(signal.fromUserId)) return;
+    const senderCurrent = () => {
+      const latest = this.activeCall();
+      const owner = latest?.participantSessions?.[signal.fromUserId];
+      return isCurrent() && !!latest && latest.id === call.id &&
+        this.otherParticipantIds(latest).includes(signal.fromUserId) &&
+        (!signal.fromClientSessionId || !owner || signal.fromClientSessionId === owner.clientSessionId);
+    };
     if (this.groupCrypto.isMediaKeySignal(signalType)) {
       const localOwner = call.participantSessions?.[this.currentUserId() ?? ''];
       if (this.phase() === 'ringing' || localOwner?.deviceId !== this.currentDeviceId() ||
           localOwner?.clientSessionId !== this.callSignalSessionId) return;
       const directory = await this.directoryForUser(signal.fromUserId);
+      if (!senderCurrent()) return;
       const payload = await decodeAuthenticatedMediaKeySignal(signal, directory, this.auth.session(), this.crypto);
-      if (payload !== null) {
-        await this.groupCrypto.handleSignal(this.activeCall() ?? call, signal.fromUserId, signalType, payload);
-        if (signalId) this.rememberProcessedSignal(signalId);
+      if (payload !== null && senderCurrent()) {
+        await this.groupCrypto.handleSignal(this.activeCall()!, signal.fromUserId, signalType, payload);
+        if (signalId && senderCurrent()) this.rememberProcessedSignal(signalId);
       }
       return;
     }
@@ -2530,16 +2575,29 @@ export class CallsService implements OnDestroy {
       }
       return;
     }
-    if (signalId) { this.rememberProcessedSignal(signalId); }
-
-    if (signalType === 'accepted') {
-      if (this.phase() === 'ringing') {
-        this.pendingSignals.push(signal);
-        return;
+    if (['accepted', 'ice-restart-request', 'renegotiate-request', 'offer', 'answer', 'ice'].includes(signalType)) {
+      if (signalType === 'accepted') {
+        await this.handleAcceptedCallPeer(call, signal.fromUserId);
+      } else if (!this.isGroupCall(call) && this.phase() !== 'ringing') {
+        if (signalType === 'ice-restart-request' || signalType === 'renegotiate-request') {
+          if (this.shouldCreateOfferTo(signal.fromUserId)) {
+            await this.loadIceConfiguration();
+            if (!senderCurrent() || this.isGroupCall(this.activeCall())) return;
+            if (signalType === 'ice-restart-request') {
+              await this.restartIceForPeer(signal.fromUserId, true);
+            } else {
+              const connection = this.ensurePeerConnection(signal.fromUserId);
+              if (connection) this.queuePeerNegotiation(signal.fromUserId, connection);
+            }
+          }
+        } else {
+          await this.handleWebRtcSignal(signal);
+        }
       }
-      await this.handleAcceptedCallPeer(call, signal.fromUserId);
+      if (signalId && senderCurrent()) this.rememberProcessedSignal(signalId);
       return;
     }
+    if (signalId) { this.rememberProcessedSignal(signalId); }
 
     if (signalType === 'declined' || signalType === 'busy') {
       if (this.isGroupCall(call) || call.participantUserIds.length > 2) {
@@ -2556,33 +2614,6 @@ export class CallsService implements OnDestroy {
     if (signalType === 'left') {
       this.updateRemoteCallState(signal.fromUserId, 'left', true);
       this.closePeerConnectionForUser(signal.fromUserId);
-      return;
-    }
-
-    if (signalType === 'ice-restart-request') {
-      if (this.phase() !== 'ringing' && this.shouldCreateOfferTo(signal.fromUserId)) {
-        await this.loadIceConfiguration();
-        if (isCurrent() && this.activeCall()?.id === call.id) {
-          await this.restartIceForPeer(signal.fromUserId, true);
-        }
-      }
-      return;
-    }
-
-    if (signalType === 'renegotiate-request') {
-      if (this.phase() !== 'ringing' && this.shouldCreateOfferTo(signal.fromUserId)) {
-        const connection = this.ensurePeerConnection(signal.fromUserId);
-        if (connection) this.queuePeerNegotiation(signal.fromUserId, connection);
-      }
-      return;
-    }
-
-    if (signalType === 'offer' || signalType === 'answer' || signalType === 'ice') {
-      if (this.phase() === 'ringing') {
-        this.pendingSignals.push(signal);
-        return;
-      }
-      await this.handleWebRtcSignal(signal);
       return;
     }
 
@@ -2972,6 +3003,7 @@ export class CallsService implements OnDestroy {
       // it without replacing an answer already being applied by the browser.
       return;
     }
+    if (navigator.onLine === false) return;
     if (peer.iceRestartAttempts >= MAX_ICE_RESTART_ATTEMPTS) {
       if (healthy) return;
       this.clearConnectionWatchdog();
@@ -3026,13 +3058,20 @@ export class CallsService implements OnDestroy {
   private async handleWebRtcSignal(signal: CallSignalEvent): Promise<void> {
     const call = this.activeCall();
     if (!call || signal.callId !== call.id) return;
-    const callCurrent = this.currentCallGuard(call);
+    const sameCall = this.currentCallGuard(call);
+    const callCurrent = () => {
+      const latest = this.activeCall();
+      const owner = latest?.participantSessions?.[signal.fromUserId];
+      return sameCall() && !!latest && !this.isGroupCall(latest) &&
+        this.otherParticipantIds(latest).includes(signal.fromUserId) &&
+        (!signal.fromClientSessionId || !owner || signal.fromClientSessionId === owner.clientSessionId);
+    };
     const signalType = (signal.signalType || '').toLowerCase();
     const payload = (await this.decodeCallSignalPayload(signal))?.payload as { description?: RTCSessionDescriptionInit; candidate?: RTCIceCandidateInit } | undefined;
     if (!callCurrent() || !signal.fromUserId || !payload) {
       return;
     }
-    await this.loadIceConfiguration();
+    if (!this.peers.has(signal.fromUserId)) await this.loadIceConfiguration();
     if (!callCurrent()) return;
     if (!this.localStream() && call) {
       await this.prepareMedia(call.type === 'Video');
@@ -3151,8 +3190,10 @@ export class CallsService implements OnDestroy {
 
   private async flushPendingCallSignals(): Promise<void> {
     const pending = this.pendingSignals.splice(0);
+    const generation = this.callGeneration;
     for (const signal of pending) {
-      await this.handleCallSignal(signal);
+      if (generation !== this.callGeneration) break;
+      await this.handleCallSignal(signal).catch(() => undefined);
     }
   }
 
@@ -3180,7 +3221,7 @@ export class CallsService implements OnDestroy {
     const isCurrent = this.currentCallGuard(call);
     this.signalPollInFlight = true;
     try {
-      const state = await firstValueFrom(this.api.get<CallSession>(`/calls/${encodeURIComponent(callId)}`));
+      const state = await firstValueFrom(this.api.get<CallSession>(`/calls/${encodeURIComponent(callId)}`).pipe(timeout(CALL_READ_BUDGET_MS)));
       if (!isCurrent()) return;
       if (state.endedAt || state.status === 'Ended') {
         this.forgetGroupRoom(state);
@@ -3193,7 +3234,7 @@ export class CallsService implements OnDestroy {
       if (!isCurrent()) return;
       if (this.phase() === 'ringing') { return; }
       const signals = await firstValueFrom(
-        this.api.get<CallSignalEvent[]>(`/calls/${encodeURIComponent(callId)}/signals?clientSessionId=${encodeURIComponent(this.callSignalSessionId)}`),
+        this.api.get<CallSignalEvent[]>(`/calls/${encodeURIComponent(callId)}/signals?clientSessionId=${encodeURIComponent(this.callSignalSessionId)}`).pipe(timeout(CALL_READ_BUDGET_MS)),
       );
       for (const signal of signals ?? []) {
         if (!isCurrent()) {
@@ -3202,7 +3243,7 @@ export class CallsService implements OnDestroy {
         await this.handleCallSignal({
           ...signal,
           signalId: signal.signalId || signal.id,
-        });
+        }).catch(() => undefined);
       }
     } catch {
       // SignalR remains the fast path. Polling retries while the call is active.
@@ -3528,14 +3569,16 @@ export class CallsService implements OnDestroy {
       return;
     }
     const bandwidth = callBandwidth(this.networkInformation());
+    const video = track.kind === 'video';
+    const screen = video && this.screenShareStream?.getVideoTracks().some(item => item.id === track.id);
+    const maxBitrate = video ? (screen ? bandwidth.screen : bandwidth.camera) : bandwidth.audio;
+    const maxFramerate = screen ? bandwidth.screenFps : bandwidth.cameraFps;
+    if (parameters.encodings.every(encoding => encoding.maxBitrate === maxBitrate &&
+        (!video || encoding.maxFramerate === maxFramerate)) &&
+        (!video || (parameters as { degradationPreference?: string }).degradationPreference === 'balanced')) return;
     parameters.encodings.forEach((encoding) => {
-      if (track.kind === 'video') {
-        const isScreenTrack = this.screenShareStream?.getVideoTracks().some((item) => item.id === track.id) === true;
-        encoding.maxBitrate = isScreenTrack ? bandwidth.screen : bandwidth.camera;
-        encoding.maxFramerate = isScreenTrack ? bandwidth.screenFps : bandwidth.cameraFps;
-      } else {
-        encoding.maxBitrate = bandwidth.audio;
-      }
+      encoding.maxBitrate = maxBitrate;
+      if (video) encoding.maxFramerate = maxFramerate;
     });
     if (track.kind === 'video') {
       (parameters as RTCRtpSendParameters & { degradationPreference?: RTCDegradationPreference }).degradationPreference = 'balanced';
@@ -3563,7 +3606,7 @@ export class CallsService implements OnDestroy {
       ?? null) as (EventTarget & { effectiveType?: string; type?: string }) | null;
   }
 
-  private async recoverAfterNetworkChange(): Promise<void> {
+  private async recoverAfterNetworkChange(newPath = false): Promise<void> {
     const call = this.activeCall();
     if (!call || ['ringing', 'calling', 'idle', 'ended', 'rejected'].includes(this.phase()) || navigator.onLine === false) {
       return;
@@ -3573,6 +3616,9 @@ export class CallsService implements OnDestroy {
         await this.retryConnection();
       }
       return;
+    }
+    if (newPath) {
+      for (const peer of this.peers.values()) peer.iceRestartAttempts = 0;
     }
     await this.retryConnection(false);
   }
@@ -3647,6 +3693,11 @@ export class CallsService implements OnDestroy {
     return true;
   }
 
+  private roomIsReconnecting(): boolean {
+    const state = this.liveKitRoom?.state;
+    return state === 'reconnecting' || state === 'signalReconnecting';
+  }
+
   private scheduleConnectionWatchdog(callId: string | null | undefined): void {
     if (!callId || this.connectionRecoveryTimer !== null || this.connectionFailureTimer !== null) {
       return;
@@ -3661,7 +3712,7 @@ export class CallsService implements OnDestroy {
       if (isCurrent() && this.phase() === 'connecting' && !this.callActionInFlight
           && !this.mediaPreparation && !this.acceptedPeerInFlight.size) {
         if (this.reconcileHealthyConnection(call)) return;
-        if (navigator.onLine !== false && this.liveKitRoom?.state !== 'reconnecting') void this.retryConnection(false);
+        if (navigator.onLine !== false && !this.roomIsReconnecting()) void this.retryConnection(false);
       }
     }, CONNECTION_RECOVERY_DELAY_MS);
     this.connectionFailureTimer = window.setTimeout(() => {
@@ -3670,7 +3721,7 @@ export class CallsService implements OnDestroy {
       if (isCurrent() && this.phase() === 'connecting') {
         if (this.reconcileHealthyConnection(call)) return;
         if (this.callActionInFlight || this.mediaPreparation || this.networkRecoveryInFlight ||
-            this.acceptedPeerInFlight.size || this.liveKitRoom?.state === 'reconnecting') {
+            this.acceptedPeerInFlight.size || this.roomIsReconnecting()) {
           this.clearConnectionWatchdog();
           this.scheduleConnectionWatchdog(callId);
           return;

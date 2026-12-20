@@ -1,6 +1,7 @@
 package com.nivra.app;
 
 import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
 import org.junit.Test;
 import java.util.Arrays;
 import java.util.Collections;
@@ -13,6 +14,29 @@ public class CallAudioRoutePolicyTest {
     private final CallAudioRoutePolicy.Route bluetooth = route("bt", "bluetooth");
     private final CallAudioRoutePolicy.Route cable = route("cable", "wired");
     private final CallAudioRoutePolicy.Route usb = route("usb", "usb");
+
+    @Test public void transientInterruptionRestoresRoutingExactlyOnceAfterFocusReturns() {
+        CallAudioRoutePolicy.Interruption session = new CallAudioRoutePolicy.Interruption();
+        assertFalse(session.shouldRestore(AudioManager.AUDIOFOCUS_GAIN));
+        assertFalse(session.shouldRestore(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT));
+        assertTrue(session.paused());
+        assertFalse(session.shouldRestore(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK));
+        assertTrue(session.paused());
+        assertTrue(session.shouldRestore(AudioManager.AUDIOFOCUS_GAIN));
+        assertFalse(session.paused());
+        assertFalse(session.shouldRestore(AudioManager.AUDIOFOCUS_GAIN));
+    }
+
+    @Test public void duckingAndPermanentLossDoNotForceADeviceSwitch() {
+        CallAudioRoutePolicy.Interruption session = new CallAudioRoutePolicy.Interruption();
+        assertFalse(session.shouldRestore(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK));
+        assertFalse(session.paused());
+        assertFalse(session.shouldRestore(AudioManager.AUDIOFOCUS_GAIN));
+        session.shouldRestore(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT);
+        assertFalse(session.shouldRestore(AudioManager.AUDIOFOCUS_LOSS));
+        assertFalse(session.paused());
+        assertFalse(session.shouldRestore(AudioManager.AUDIOFOCUS_GAIN));
+    }
 
     @Test public void voicePrefersHandsetAndVideoPrefersSpeakerWithoutExternalDevices() {
         List<CallAudioRoutePolicy.Route> routes = Arrays.asList(speaker, ear);

@@ -22,63 +22,91 @@ import androidx.core.content.ContextCompat;
 public final class NivraOngoingCallService extends Service {
     private static final String CHANNEL_ID = "nivra_active_call";
     private static final int NOTIFICATION_ID = 48102;
-    private static volatile String requestedCallId = "";
+    private static final Requests requests = new Requests();
     private static volatile String runningCallId = "";
     private static volatile boolean runningVideo;
-    private static volatile String requestedUserId = "";
-    private static volatile String requestedDeviceId = "";
     private PowerManager.WakeLock wakeLock;
-    private String ownedCallId = "";
+    private Request owner;
 
-    public static boolean isActive(String callId, boolean video) {
-        return !callId.isEmpty() && callId.equals(requestedCallId) && callId.equals(runningCallId) && video == runningVideo;
+    static final class Request {
+        final String callId, userId, deviceId;
+        Request(String callId, String userId, String deviceId) {
+            this.callId = callId;
+            this.userId = userId;
+            this.deviceId = deviceId;
+        }
     }
 
-    public static boolean hasActiveCall() { return !requestedCallId.isEmpty() || !runningCallId.isEmpty(); }
+    /** Keep the call and its account together while the bridge and FCM race to start/stop it. */
+    static final class Requests {
+        private Request current;
+
+        synchronized void start(Request next, Runnable launch) {
+            // Android may deny a video upgrade as the app moves to the background.
+            // In that case the original audio service must still be stoppable.
+            launch.run();
+            current = next;
+        }
+
+        synchronized Request current() { return current; }
+
+        synchronized void stop(String callId, Runnable stopService) {
+            if (!callId.isEmpty() && (current == null || !callId.equals(current.callId))) return;
+            stopService.run();
+            current = null;
+        }
+
+        synchronized void stopScope(String userId, String deviceId, String callId, Runnable stopService) {
+            if (current != null && NivraPushScopePolicy.matches(current.userId, current.deviceId, userId, deviceId))
+                stop(callId, stopService);
+        }
+
+        synchronized void destroyed(Request owner) {
+            if (current == owner) current = null;
+        }
+    }
+
+    public static boolean isActive(String callId, boolean video) {
+        Request request = requests.current();
+        return request != null && !callId.isEmpty() && callId.equals(request.callId) && callId.equals(runningCallId) && video == runningVideo;
+    }
+
+    public static boolean hasActiveCall() { return requests.current() != null || !runningCallId.isEmpty(); }
 
     public static void start(Context context, String callId, boolean video) {
-        org.json.JSONObject account = NivraNativePushRegistration.read(context);
-        requestedUserId = account == null ? "" : account.optString("userId");
-        requestedDeviceId = account == null ? "" : account.optString("deviceId");
-        requestedCallId = callId;
         Intent intent = new Intent(context, NivraOngoingCallService.class)
             .putExtra("callId", callId)
             .putExtra("video", video);
-        try {
-            ContextCompat.startForegroundService(context, intent);
-        } catch (RuntimeException error) {
-            if (callId.equals(requestedCallId)) {
-                requestedCallId = "";
-            }
-            throw error;
+        synchronized (NivraNativePushRegistration.class) {
+            org.json.JSONObject account = NivraNativePushRegistration.read(context);
+            Request next = new Request(callId, account == null ? "" : account.optString("userId"),
+                account == null ? "" : account.optString("deviceId"));
+            requests.start(next, () -> ContextCompat.startForegroundService(context, intent));
         }
     }
 
     public static void stop(Context context, String callId) {
         // A late cleanup from a previous call must not stop its replacement.
-        if (!callId.isEmpty() && !callId.equals(requestedCallId)) {
-            return;
-        }
-        requestedCallId = "";
-        context.stopService(new Intent(context, NivraOngoingCallService.class));
+        requests.stop(callId, () -> context.stopService(new Intent(context, NivraOngoingCallService.class)));
     }
 
     static void stopScope(Context context, String userId, String deviceId) {
-        if (NivraPushScopePolicy.matches(requestedUserId, requestedDeviceId, userId, deviceId)) stop(context, "");
+        stopScopeCall(context, userId, deviceId, "");
     }
 
     static void stopScopeCall(Context context, String userId, String deviceId, String callId) {
-        if (NivraPushScopePolicy.matches(requestedUserId, requestedDeviceId, userId, deviceId)) stop(context, callId);
+        requests.stopScope(userId, deviceId, callId, () -> context.stopService(new Intent(context, NivraOngoingCallService.class)));
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String callId = intent == null ? "" : intent.getStringExtra("callId");
-        if (callId == null || callId.isEmpty() || !callId.equals(requestedCallId)) {
+        Request request = requests.current();
+        if (request == null || callId == null || callId.isEmpty() || !callId.equals(request.callId)) {
             stopSelf(startId);
             return START_NOT_STICKY;
         }
-        ownedCallId = callId;
+        owner = request;
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             stopSelf(startId);
             return START_NOT_STICKY;
@@ -93,7 +121,7 @@ public final class NivraOngoingCallService extends Service {
             }
         }
         try {
-            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(), types);
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(owner.callId, owner.userId, owner.deviceId), types);
             runningCallId = callId;
             runningVideo = video;
             if (wakeLock == null) {
@@ -112,7 +140,7 @@ public final class NivraOngoingCallService extends Service {
         return START_NOT_STICKY;
     }
 
-    private Notification notification() {
+    private Notification notification(String requestedCallId, String requestedUserId, String requestedDeviceId) {
         NotificationManager manager = getSystemService(NotificationManager.class);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && manager != null) {
             NotificationChannel channel = new NotificationChannel(CHANNEL_ID, getString(R.string.active_call_channel), NotificationManager.IMPORTANCE_LOW);
@@ -155,7 +183,7 @@ public final class NivraOngoingCallService extends Service {
 
     @Override
     public void onDestroy() {
-        if (ownedCallId.equals(requestedCallId)) requestedCallId = "";
+        requests.destroyed(owner);
         runningCallId = "";
         runningVideo = false;
         if (wakeLock != null && wakeLock.isHeld()) {

@@ -36,6 +36,8 @@ builder.Services.AddHttpClient(); builder.Services.Configure<NivraPushOptions>(_
 builder.Services.AddSingleton<Microsoft.AspNetCore.DataProtection.IDataProtectionProvider>(new Microsoft.AspNetCore.DataProtection.EphemeralDataProtectionProvider());
 builder.Services.AddSingleton<PushNotificationService>();
 builder.Services.AddSingleton<PasswordHasher>(); builder.Services.AddSingleton<LiveKitTokenService>();
+builder.Services.AddSingleton(provider => new CallNotificationDispatch(provider.GetRequiredService<ILogger<CallNotificationDispatch>>()));
+builder.Services.Configure<LiveKitOptions>(options => { options.Url = "wss://livekit-fixture.invalid"; options.ApiKey = "fixture"; options.ApiSecret = "isolated-fixture-only"; });
 builder.Services.AddSingleton<QrLoginService>(); builder.Services.AddSingleton<PhoneOtpService>();
 builder.Services.AddSingleton<Microsoft.Extensions.Options.IOptions<NivraStorageOptions>>(
     Microsoft.Extensions.Options.Options.Create(new NivraStorageOptions { LocalPath = Path.Combine(Path.GetTempPath(), "nivra-ci-vault-" + Guid.NewGuid().ToString("N")) }));
@@ -61,6 +63,7 @@ app.MapDeviceAuthorityEndpoints();
 typeof(EndpointExtensions).GetMethod("MapConversationAndMessageEndpoints",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static)!.Invoke(null,[app]);
 typeof(EndpointExtensions).GetMethod("MapMessageHistoryRecoveryEndpoints",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static)!.Invoke(null,[app]);
 typeof(EndpointExtensions).GetMethod("MapVaultRoomEndpoints",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static)!.Invoke(null,[app]);
+typeof(EndpointExtensions).GetMethod("MapCallEndpoints",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static)!.Invoke(null,[app]);
 app.MapPost("/fixture/message-policy", async (SendMessageRequest request, HttpContext http, NivraDbContext db, CancellationToken ct) => {
     if (http.GetCurrentUser() is not { } user) return Results.Unauthorized();
     if (!await RatchetMessagePolicy.ValidAsync(db, user.UserId, user.DeviceId, "chat-lab", request.ClientMessageId, request.Recipients, ct, requireHybrid: true, request.SharedPayloadIv, request.SharedPayloadCiphertext)) return Results.BadRequest();
@@ -323,6 +326,7 @@ await AccountHistorySyncChecks.Run(app,tokens);
 await DeviceAuthorityChecks.Run(app,tokens);
 await MultiDeviceLoginChecks.Run(app,tokens);
 await CallAnswerChecks.Run(app.Services);
+await CallRecoveryChecks.Run(app, tokens);
 await VaultAccessChecks.Run(app,tokens);
 await VaultViewCloseChecks.Run(app);
 const string liveTarget="dev-lab-alice-live";
