@@ -44,6 +44,8 @@ export class AccountService {
   readonly loading = signal(false);
   private loadInFlight: { scope: string; promise: Promise<void> } | null = null;
   private privacyInFlight: { scope: string; promise: Promise<void> } | null = null;
+  private deviceRead: { promise: Promise<void>; dirty: boolean } | null = null;
+  private devicesRequested = false;
   private scopeRevision = 0;
   private privacyRevision = 0;
   private observedScope = this.activeScope();
@@ -55,9 +57,13 @@ export class AccountService {
       .subscribe((event) => {
         if (event.type === 'connected' || event.type === 'reconnected') {
           void this.refreshPrivacy().catch(() => undefined);
+          if (this.devicesRequested) void this.refreshDevices(true).catch(() => undefined);
         }
         if (event.type === 'device.listChanged' && this.auth.isAuthenticated()) {
-          void this.load().catch(() => undefined);
+          const change = event.payload as Partial<NivraDevice> & { deviceId?: string } | undefined;
+          if (change?.userId && change.userId !== this.auth.session()?.user.id) return;
+          if (change?.revokedAt && change.deviceId) this.removeDevice(change.deviceId);
+          if (this.devicesRequested) void this.refreshDevices(true).catch(() => undefined);
         }
         if (
           event.type === 'profile.updated' &&
@@ -88,9 +94,9 @@ export class AccountService {
   private async loadForScope(scope: string, revision: number): Promise<void> {
     this.loading.set(true);
     try {
-      const [me, devices, , entitlements] = await Promise.all([
+      const [me, , , entitlements] = await Promise.all([
         firstValueFrom(this.api.get<NivraUser>('/me')),
-        firstValueFrom(this.api.get<NivraDevice[]>('/devices')),
+        this.refreshDevices(),
         this.refreshPrivacy(false, false),
         firstValueFrom(this.api.get<Entitlements>('/monetization/entitlements')).catch(() => null),
       ]);
@@ -98,7 +104,6 @@ export class AccountService {
       if (!this.isCurrent(scope, revision) || !current || me.id !== current.user.id) return;
       await this.auth.updateUser({ ...me, privacySettings: this.effectivePrivacy() ?? me.privacySettings });
       if (!this.isCurrent(scope, revision)) return;
-      this.devices.set(devices ?? []);
       this.entitlements.set(entitlements);
     } finally {
       if (this.isCurrent(scope, revision)) this.loading.set(false);
@@ -191,6 +196,44 @@ export class AccountService {
     }
   }
 
+  private refreshDevices(changed = false): Promise<void> {
+    const scope = this.activeScope();
+    this.observeScope(scope);
+    if (!scope || !this.auth.isAuthenticated()) return Promise.resolve();
+    this.devicesRequested = true;
+    if (this.deviceRead) {
+      this.deviceRead.dirty ||= changed;
+      return this.deviceRead.promise;
+    }
+    const revision = this.scopeRevision;
+    const owner = this.auth.session()?.user.id;
+    const read = { dirty: false, promise: Promise.resolve() };
+    this.deviceRead = read;
+    read.promise = (async () => {
+      try {
+        do {
+          read.dirty = false;
+          try {
+            const rows = await firstValueFrom(this.api.get<NivraDevice[]>('/devices'));
+            if (!this.isCurrent(scope, revision)) return;
+            // An event during the GET makes the entire snapshot obsolete.
+            if (!read.dirty) this.devices.set((rows ?? []).filter(row => !row.revokedAt && (!row.userId || row.userId === owner)));
+          } catch (error) {
+            if (!read.dirty) throw error;
+          }
+        } while (read.dirty && this.isCurrent(scope, revision));
+      } finally {
+        if (this.deviceRead === read) this.deviceRead = null;
+      }
+    })();
+    return read.promise;
+  }
+
+  private removeDevice(deviceId: string): void {
+    if (this.deviceRead) this.deviceRead.dirty = true;
+    this.devices.update(devices => devices.filter(device => device.id !== deviceId && device.hardwareId !== deviceId));
+  }
+
   async revokeDevice(deviceId: string): Promise<void> {
     const scope = this.activeScope();
     this.observeScope(scope);
@@ -198,7 +241,7 @@ export class AccountService {
     this.requireCurrent(scope, revision);
     await firstValueFrom(this.api.post(`/devices/${encodeURIComponent(deviceId)}/revoke`, {}));
     this.requireCurrent(scope, revision);
-    this.devices.update((devices) => devices.filter((device) => device.id !== deviceId && device.hardwareId !== deviceId));
+    this.removeDevice(deviceId);
   }
 
   async requestDataDelete(confirmation: string): Promise<void> {
@@ -213,6 +256,8 @@ export class AccountService {
     if (scope === this.observedScope) return;
     this.observedScope = scope;
     this.scopeRevision += 1;
+    this.deviceRead = null;
+    this.devicesRequested = false;
     this.devices.set([]);
     this.confirmedPrivacy.set(null);
     this.entitlements.set(null);

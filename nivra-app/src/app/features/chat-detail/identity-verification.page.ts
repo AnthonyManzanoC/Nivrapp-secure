@@ -62,14 +62,29 @@ export class IdentityVerificationPage implements OnInit, OnDestroy {
   private target = '';
   private destroyed = false;
   private comparisonRequest = 0;
+  private directoryRevision = 0;
+  refreshPending = false;
   private cameraEpoch = 0;
   private cameraScanner: IdentityQrScanner | null = null;
   private cameraHandling = false;
   private routeSub?: Subscription;
   private readonly deviceSub = this.realtime.events$.subscribe(event => {
-    const info = event.payload as { userId?: string; identityCertified?: boolean } | undefined;
-    if (event.type !== 'device.listChanged' || !info?.identityCertified || info.userId !== this.target) return;
-    this.lastAutomaticCheck = 0;
+    // SignalR emits connected after rebuilding the transport and reconnected
+    // after an in-place recovery. Both paths may have missed a revocation.
+    if (event.type !== 'device.listChanged' && event.type !== 'reconnected' && event.type !== 'connected') return;
+    if (!this.target || this.destroyed || this.lock.isContentLocked() || this.boundScope !== this.sessionScope()) return;
+    const owner = this.auth.session()?.user.id;
+    if (!owner) return;
+    if (event.type === 'device.listChanged') {
+      // The comparison includes both directories. Account-only revocations
+      // can omit userId, and a device change is never itself proof of trust.
+      const userId = (event.payload as { userId?: string } | null)?.userId;
+      if (userId && userId !== this.target && userId !== owner) return;
+    }
+    this.directoryRevision++;
+    this.refreshPending = true;
+    this.verified = false;
+    this.message = '';
     this.refreshWhenAvailable();
   });
   private boundScope = this.sessionScope();
@@ -157,7 +172,10 @@ export class IdentityVerificationPage implements OnInit, OnDestroy {
     const scope = this.auth.session();
     const target = this.target;
     const request = ++this.comparisonRequest;
-    const active = () => this.active(request, scope?.user.id, scope?.device.id, target);
+    const revision = this.directoryRevision;
+    const sameView = () => this.active(request, scope?.user.id, scope?.device.id, target);
+    const active = () => sameView() && revision === this.directoryRevision;
+    this.refreshPending = false;
     this.loading = true;
     this.lastAutomaticCheck = Date.now();
     this.message = '';
@@ -172,6 +190,7 @@ export class IdentityVerificationPage implements OnInit, OnDestroy {
       await this.stopCamera();
       if (!active()) return;
       const pair = await this.load();
+      if (!active()) return;
       const code = (await deriveUnverifiedSafetyNumber(pair[0], pair[1])).display;
       if (!active()) return;
       const proofs = await this.ratchet.deviceContinuities(pair[1]);
@@ -201,17 +220,30 @@ export class IdentityVerificationPage implements OnInit, OnDestroy {
     } catch {
       if (active()) this.message = this.t('IDENTITY.LOAD_ERROR', 'No se pudieron cargar las llaves. Reintenta con conexión.');
     } finally {
-      if (active()) this.loading = false;
+      if (sameView()) {
+        this.loading = false;
+        this.refreshIfPending();
+      }
     }
   }
 
+  updateComparison(value: string): void {
+    this.comparison = value;
+    if (!value.trim()) this.refreshIfPending();
+  }
+
+  private refreshIfPending(): void {
+    if (this.refreshPending) this.refreshWhenAvailable();
+  }
+
   private refreshWhenAvailable(): void {
-    if (!this.target || this.destroyed || this.lock.isContentLocked() || this.loading || this.busy || this.scanning
+    if (!this.target || this.destroyed || this.lock.isContentLocked() || !this.auth.session() || this.boundScope !== this.sessionScope()
+      || this.loading || this.busy || this.scanning
       || this.cameraOpen || this.cameraCapturePending || this.comparison.trim()
       || document.visibilityState === 'hidden' || navigator.onLine === false) return;
     // Resume checks must not erase a code being entered or repeatedly restart
     // a camera/QR comparison. A failed load can recover immediately online.
-    if (this.qr && Date.now() - this.lastAutomaticCheck < 15_000) return;
+    if (!this.refreshPending && this.qr && Date.now() - this.lastAutomaticCheck < 15_000) return;
     void this.loadIdentity();
   }
 
@@ -233,6 +265,7 @@ export class IdentityVerificationPage implements OnInit, OnDestroy {
   }
 
   private clearComparison(): void {
+    this.refreshPending = false;
     this.code = ''; this.qr = ''; this.comparison = ''; this.message = ''; this.contactAlias = '';
     this.verified = false; this.verifiedAt = ''; this.checkedAt = ''; this.continuity = 'idle';
     this.continuitySource = undefined; this.authorizedDevice = false; this.comparisonExpanded = false;
@@ -260,7 +293,9 @@ export class IdentityVerificationPage implements OnInit, OnDestroy {
     const scope = this.auth.session();
     const target = this.target;
     const request = this.comparisonRequest;
-    const active = () => this.active(request, scope?.user.id, scope?.device.id, target);
+    const revision = this.directoryRevision;
+    const sameView = () => this.active(request, scope?.user.id, scope?.device.id, target);
+    const active = () => sameView() && revision === this.directoryRevision;
     const displayedCode = this.code;
     const normalized = this.comparison.replace(/^nivra-identity-v1:/, '').replace(/\s/g, '').toLowerCase();
     this.busy = true;
@@ -271,6 +306,7 @@ export class IdentityVerificationPage implements OnInit, OnDestroy {
         return;
       }
       const pair = await this.load();
+      if (!active()) return;
       const latestCode = (await deriveUnverifiedSafetyNumber(pair[0], pair[1])).display;
       if (!active()) return;
       if (latestCode !== displayedCode) {
@@ -284,17 +320,23 @@ export class IdentityVerificationPage implements OnInit, OnDestroy {
       // Recheck scope inside the IDB write callback as well as after every await.
       await this.trust.confirm(JSON.stringify([current.user.id, current.device.id]), pair[1], active, proofs);
       if (active()) {
+        this.refreshPending = false;
+        this.comparison = '';
         this.verified = true;
         this.continuity = 'verified';
         this.continuitySource = 'this-device';
         this.authorizedDevice = false;
         this.verifiedAt = new Date().toISOString();
+        this.checkedAt = this.verifiedAt;
         this.message = this.t('IDENTITY.SAVED', 'Código comparado y verificación guardada en este dispositivo.');
       }
     } catch {
       if (active()) this.message = this.t('IDENTITY.SAVE_ERROR', 'No se pudo guardar la verificación. Reintenta con conexión.');
     } finally {
-      if (active()) this.busy = false;
+      if (sameView()) {
+        this.busy = false;
+        this.refreshIfPending();
+      }
     }
   }
 
@@ -334,6 +376,7 @@ export class IdentityVerificationPage implements OnInit, OnDestroy {
     } finally {
       this.cameraCapturePending = false;
       if (epoch === this.cameraEpoch) this.cameraStarting = false;
+      this.refreshIfPending();
     }
   }
 
@@ -344,12 +387,15 @@ export class IdentityVerificationPage implements OnInit, OnDestroy {
 
   private async acceptCameraCode(text: string, request: number, userId: string | undefined, deviceId: string | undefined, target: string): Promise<void> {
     await this.stopCamera();
-    if (this.active(request, userId, deviceId, target)) await this.compareQr(text);
+    if (this.active(request, userId, deviceId, target)) {
+      await this.compareQr(text);
+      this.refreshIfPending();
+    }
   }
 
   cancelCamera(): void {
     this.comparisonRequest++;
-    void this.stopCamera();
+    void this.stopCamera().then(() => this.refreshIfPending());
   }
 
   async stopCamera(): Promise<void> {
@@ -398,7 +444,10 @@ export class IdentityVerificationPage implements OnInit, OnDestroy {
       if (active()) this.message = this.t('IDENTITY.SCAN_ERROR', 'No se pudo leer el QR de la imagen.');
     } finally {
       try { scanner?.clear(); } catch { /* The route may already have removed the reader. */ }
-      if (active()) this.scanning = false;
+      if (active()) {
+        this.scanning = false;
+        this.refreshIfPending();
+      }
     }
   }
 

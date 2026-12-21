@@ -43,6 +43,8 @@ export class DeviceAuthorityService implements OnDestroy {
       });
     });
     this.realtime.events$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(event => {
+      const owner = (event.payload as { userId?: string } | undefined)?.userId;
+      if (event.type === 'device.listChanged' && owner && owner !== this.auth.session()?.user.id) return;
       if (['connected', 'reconnected', 'device.listChanged'].includes(event.type)) void this.refresh();
     });
     fromEvent(window, 'online').pipe(takeUntilDestroyed(this.destroyRef)).subscribe(() => void this.refresh());

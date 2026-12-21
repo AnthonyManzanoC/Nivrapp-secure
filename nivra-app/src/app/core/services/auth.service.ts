@@ -4,16 +4,9 @@ import { firstValueFrom } from 'rxjs';
 import { HubConnection, HubConnectionBuilder, LogLevel } from '@microsoft/signalr';
 import { Capacitor, type PluginListenerHandle } from '@capacitor/core';
 import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
-import {
-  Auth,
-  ConfirmationResult,
-  RecaptchaVerifier,
-  getAuth,
-  signInWithPhoneNumber,
-  useDeviceLanguage,
-} from 'firebase/auth';
-import { FirebaseApp, deleteApp, getApps, initializeApp } from 'firebase/app';
-import { ReCaptchaV3Provider, initializeAppCheck, type AppCheck } from 'firebase/app-check';
+import type { Auth, ConfirmationResult, RecaptchaVerifier } from 'firebase/auth';
+import type { FirebaseApp } from 'firebase/app';
+import type { AppCheck } from 'firebase/app-check';
 import {
   AuthSession,
   DeviceKeys,
@@ -541,6 +534,8 @@ export class AuthService implements OnDestroy {
         return;
       }
 
+      const { signInWithPhoneNumber } = await import('firebase/auth');
+      if (!isCurrent()) return;
       const auth = await this.ensureFirebaseAuth();
       if (!isCurrent()) return;
       const verifier = await this.ensureRecaptcha(auth);
@@ -1812,23 +1807,26 @@ export class AuthService implements OnDestroy {
       return this.firebaseAuth;
     }
 
+    const [{ deleteApp, getApps, initializeApp }, { getAuth, useDeviceLanguage }] =
+      await Promise.all([import('firebase/app'), import('firebase/auth')]);
     const existing = getApps().find((app) => app.name === FIREBASE_APP_NAME);
     if (existing) {
       await deleteApp(existing).catch(() => undefined);
       this.firebaseAppCheck = null;
     }
     this.firebaseApp = initializeApp(environment.firebase, FIREBASE_APP_NAME);
-    this.ensureFirebaseAppCheck(this.firebaseApp);
+    await this.ensureFirebaseAppCheck(this.firebaseApp);
     this.firebaseAuth = getAuth(this.firebaseApp);
     useDeviceLanguage(this.firebaseAuth);
     return this.firebaseAuth;
   }
 
-  private ensureFirebaseAppCheck(app: FirebaseApp): void {
+  private async ensureFirebaseAppCheck(app: FirebaseApp): Promise<void> {
     const siteKey = String(environment.firebaseAppCheckSiteKey || '').trim();
     if (!siteKey || this.firebaseAppCheck) {
       return;
     }
+    const { initializeAppCheck, ReCaptchaV3Provider } = await import('firebase/app-check');
     try {
       this.firebaseAppCheck = initializeAppCheck(app, {
         provider: new ReCaptchaV3Provider(siteKey),
@@ -1845,6 +1843,7 @@ export class AuthService implements OnDestroy {
       return this.recaptchaVerifier;
     }
 
+    const { RecaptchaVerifier } = await import('firebase/auth');
     this.recaptchaVerifier = new RecaptchaVerifier(auth, element, {
       size: 'invisible',
       callback: () => undefined,

@@ -154,7 +154,7 @@ internal static class ConversationInboxChecks
 
     // Use the real hub and a loopback WebSocket. The invocation completion
     // provides an ordered barrier instead of waiting an arbitrary number of ms.
-    private static async Task<ClientWebSocket> Connect(Uri host, string token)
+    internal static async Task<ClientWebSocket> Connect(Uri host, string token)
     {
         if (!host.IsLoopback) throw new InvalidOperationException("Loopback fixture required");
         var socket = new ClientWebSocket();
@@ -170,7 +170,7 @@ internal static class ConversationInboxChecks
         catch { socket.Dispose(); throw; }
     }
 
-    private static async Task<List<JsonElement>> DrainThroughBarrier(ClientWebSocket socket)
+    internal static async Task<List<JsonElement>> DrainThroughBarrier(ClientWebSocket socket, Func<string?, bool>? include = null)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var barrier = Guid.NewGuid().ToString("N");
@@ -192,7 +192,9 @@ internal static class ConversationInboxChecks
                 if (packet.TryGetProperty("error", out _)) throw new InvalidOperationException("SignalR fixture returned an error");
                 if (!packet.TryGetProperty("type", out var type)) continue; // handshake
                 if (type.GetInt32() == 3 && packet.GetProperty("invocationId").GetString() == barrier) return events;
-                if (type.GetInt32() == 1 && packet.GetProperty("target").GetString() == "conversation.inboxState")
+                if (type.GetInt32() != 1) continue;
+                var target = packet.GetProperty("target").GetString();
+                if (include?.Invoke(target) ?? target == "conversation.inboxState")
                     events.Add(packet.GetProperty("arguments")[0]);
             }
         }

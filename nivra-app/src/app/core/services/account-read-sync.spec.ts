@@ -39,6 +39,28 @@ describe('account read synchronization', () => {
     return { service, session };
   }
 
+  it('keeps a read revision received before a new conversation is listed and ignores older reminders', () => {
+    const { service } = harness();
+    service.conversations.set([]);
+    service.readConversationFlag = () => new Set();
+    const cleared = { markedUnread: false, revision: 4 };
+    service.applyConversationInboxEvent({ ...event, state: cleared });
+    service.applyConversationInboxEvent({ ...event, state: { markedUnread: true, revision: 3 } });
+    const [row] = service.applyLocalConversationState([{ ...conversation, type: 'Direct', participants: [],
+      inboxState: { markedUnread: true, revision: 2 } }]);
+    expect(row.inboxState).toEqual(cleared);
+    expect(service.pendingInboxStates.size).toBe(0);
+  });
+  it('does not carry early inbox reminders into another account', () => {
+    const { service, session } = harness();
+    service.conversations.set([]);
+    service.readConversationFlag = () => new Set();
+    service.applyConversationInboxEvent({ ...event, state: { markedUnread: true, revision: 4 } });
+    session.set({ ...session(), user: { ...session().user, id: 'other' } });
+    const [row] = service.applyLocalConversationState([{ ...conversation, type: 'Direct', participants: [] }]);
+    expect(row.inboxState).toBeUndefined();
+  });
+
   it('applies a late mark-read event by exact ID before decrypt without undoing a newer reminder', () => {
     const { service } = harness();
     const newer = { markedUnread: true, revision: 3 };

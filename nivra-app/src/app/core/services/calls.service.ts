@@ -3,9 +3,9 @@ import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { callBandwidth } from './call-bandwidth';
 import { Router } from '@angular/router';
 import { Capacitor } from '@capacitor/core';
-import type { Room, Track, AudioCaptureOptions, VideoCaptureOptions } from 'livekit-client';
+import type { Room, Track, AudioCaptureOptions, VideoCaptureOptions, DisconnectReason } from 'livekit-client';
 import { loadLiveKit } from './livekit-loader';
-import { firstValueFrom, timeout } from 'rxjs';
+import { defer, firstValueFrom, retry, throwError, timeout, timer } from 'rxjs';
 import { CallPhase, CallSession, CallSignalEvent, GroupCallRoom, PublicKeyDirectory, RecipientCipherRequest } from '../models/nivra.models';
 import { AuthService } from './auth.service';
 import { CallAudioOutputService } from './call-audio-output.service';
@@ -146,6 +146,7 @@ export class CallsService implements OnDestroy {
   private liveKitRoom: Room | null = null;
   private readyLiveKitRoom: Room | null = null;
   private liveKitJoin: { callId: string; generation: number; operation: Promise<void> } | null = null;
+  private pendingRoomRecovery: { timer: number; current: () => boolean; until: number } | null = null;
   private groupEncryptionContext: GroupEncryptionContext | null = null;
   private readonly textDecoder = new TextDecoder();
   private ringTimeout: number | null = null;
@@ -174,6 +175,7 @@ export class CallsService implements OnDestroy {
   private iceConfigScope = '';
   private iceConfigLoadedAt = 0;
   private signalPollTimer: number | null = null;
+  private signalPollCallId: string | null = null;
   private signalPollInFlight = false;
   private readonly processedSignalIds = new Set<string>();
   private readonly applyingSignals = new Map<string, Promise<void>>();
@@ -286,6 +288,8 @@ export class CallsService implements OnDestroy {
           const stillCurrent = this.currentCallGuard(call);
           void this.groupCrypto.updateRoster(call).catch(() => {
             if (stillCurrent()) {
+              this.cancelRoomRecovery();
+              this.clearConnectionWatchdog();
               this.disconnectLiveKitRoom();
               this.phase.set('failed');
               this.error.set('No se pudieron renovar las claves de la sala. Vuelve a unirte.');
@@ -1020,6 +1024,7 @@ export class CallsService implements OnDestroy {
     if (this.reconcileHealthyConnection(call)) return;
     const isCurrent = this.currentCallGuard(call);
     if (this.isGroupCall(call)) {
+      this.cancelRoomRecovery();
       this.networkRecoveryInFlight = true;
       this.setConnectingPhase(true);
       this.error.set('');
@@ -1398,7 +1403,7 @@ export class CallsService implements OnDestroy {
     if (this.activeCall()?.id === call.id) call = this.activeCall()!;
     const isCurrent = this.currentCallGuard(call);
     if (!preserveMediaIntent) this.error.set('');
-    const credentials = await this.liveKitCredentialsForCall(call);
+    const credentials = await this.liveKitCredentialsForCall(call, !preserveMediaIntent);
     if (!isCurrent()) return;
     if (preserveMediaIntent && this.liveKitRoom && this.reconcileHealthyConnection(call)) return;
     await this.disconnectLiveKitRoomForReconnect();
@@ -1478,9 +1483,9 @@ export class CallsService implements OnDestroy {
       this.syncLiveKitLocalTracks();
       this.setConnectedPhase();
     });
-    room.on(this.livekit!.RoomEvent.Disconnected, () => {
+    room.on(this.livekit!.RoomEvent.Disconnected, (reason) => {
       if (isCurrentRoom() && this.readyLiveKitRoom === room) {
-        this.failLiveKitRoom('La sala perdió la conexión. Puedes intentar unirte de nuevo.');
+        this.handleRoomDisconnect(reason);
       }
     });
     try {
@@ -1507,7 +1512,63 @@ export class CallsService implements OnDestroy {
     }
   }
 
+  private handleRoomDisconnect(reason?: DisconnectReason): void {
+    const call = this.activeCall();
+    const code = this.livekit?.DisconnectReason;
+    if (!call || !this.isGroupCall(call)) return;
+    if (code && reason !== undefined && [
+      code.PARTICIPANT_REMOVED, code.DUPLICATE_IDENTITY, code.ROOM_DELETED, code.ROOM_CLOSED, code.CLIENT_INITIATED,
+    ].includes(reason)) {
+      // No leave POST here: a different session may already own the call.
+      this.forgetGroupRoom(call);
+      this.dismissCallLocally(call);
+      return;
+    }
+    // The SDK exhausts its own reconnection sequence before disconnecting
+    // without a reason. Never classify a generic failure on initial join as a retry.
+    const interrupted = reason === undefined ? this.reconnecting() : !!code && [
+      code.SIGNAL_CLOSE, code.CONNECTION_TIMEOUT, code.MEDIA_FAILURE, code.SERVER_SHUTDOWN, code.MIGRATION,
+    ].includes(reason);
+    this.failLiveKitRoom('La sala perdió la conexión. Puedes intentar unirte de nuevo.');
+    if (!interrupted || !this.ownsEncryptedRoom(call)) return;
+    this.reconnectingState.set(true);
+    this.pendingRoomRecovery = {
+      current: this.currentCallGuard(call),
+      until: Date.now() + CONNECTION_FAILURE_DELAY_MS,
+      timer: window.setTimeout(() => { void this.recoverInterruptedRoom(); }, 1_500),
+    };
+  }
+
+  private ownsEncryptedRoom(call: CallSession): boolean {
+    const userId = this.currentUserId();
+    const owner = userId ? call.participantSessions?.[userId] : undefined;
+    return !!userId && this.isGroupCall(call) && !isTerminalCall(call) && call.mediaEncryption === 'livekit-e2ee-v1' &&
+      call.participantUserIds.includes(userId) && owner?.deviceId === this.currentDeviceId() &&
+      owner?.clientSessionId === this.callSignalSessionId;
+  }
+
+  private cancelRoomRecovery(): void {
+    if (this.pendingRoomRecovery) window.clearTimeout(this.pendingRoomRecovery.timer);
+    this.pendingRoomRecovery = null;
+  }
+
+  private async recoverInterruptedRoom(): Promise<void> {
+    const pending = this.pendingRoomRecovery;
+    const call = this.activeCall();
+    if (!pending) return;
+    if (!call || !pending.current() || Date.now() >= pending.until || this.phase() !== 'failed' ||
+        this.liveKitRoom || !this.ownsEncryptedRoom(call)) {
+      this.cancelRoomRecovery();
+      return;
+    }
+    if (navigator.onLine === false) return;
+    this.cancelRoomRecovery();
+    // Fetch a fresh grant bound to this exact room, user, device and tab.
+    await this.retryConnection(false);
+  }
+
   private failLiveKitRoom(message: string): void {
+    this.cancelRoomRecovery();
     this.clearConnectionWatchdog();
     this.phase.set('failed');
     this.setConnectionError(message);
@@ -1605,12 +1666,12 @@ export class CallsService implements OnDestroy {
     }
   }
 
-  private async liveKitCredentialsForCall(call: CallSession): Promise<LiveKitRoomTokenResponse> {
+  private async liveKitCredentialsForCall(call: CallSession, allowGroupLookup = true): Promise<LiveKitRoomTokenResponse> {
     const query = `?clientSessionId=${encodeURIComponent(this.callSignalSessionId)}`;
     const callCredentials = await firstValueFrom(
       this.api.get<LiveKitRoomTokenResponse>(`/calls/${encodeURIComponent(call.id)}/room-token${query}`).pipe(timeout(CALL_READ_BUDGET_MS)),
     ).catch((error) => {
-      if ((error as { status?: number })?.status === 404) return null;
+      if (allowGroupLookup && (error as { status?: number })?.status === 404) return null;
       throw new Error('No se pudo obtener el acceso a la sala. Intenta de nuevo.');
     });
     if (callCredentials?.serverUrl && callCredentials.token) {
@@ -1618,7 +1679,7 @@ export class CallsService implements OnDestroy {
     }
 
     const groupId = call.groupId || call.conversationId;
-    if (!groupId || !this.isGroupConversationId(groupId)) {
+    if (!allowGroupLookup || !groupId || !this.isGroupConversationId(groupId)) {
       throw new Error('No se pudo resolver la sala segura para esta llamada.');
     }
 
@@ -1829,12 +1890,13 @@ export class CallsService implements OnDestroy {
   }
 
   private async applyActiveCallUpdate(nextCall: CallSession): Promise<void> {
-    this.rememberGroupRoom(nextCall);
     const current = this.activeCall();
     if (!current?.id || !nextCall?.id || current.id !== nextCall.id) {
+      this.rememberGroupRoom(nextCall);
       return;
     }
     if (isTerminalCall(nextCall)) {
+      this.forgetGroupRoom(nextCall);
       const waiting = this.isWaitingForAnswer();
       const incoming = current.initiatorUserId !== this.currentUserId();
       const kind = nextCall.status === 'Busy' ? 'busy' : nextCall.status === 'Rejected' ? 'rejected' : 'missed';
@@ -1873,16 +1935,20 @@ export class CallsService implements OnDestroy {
       this.isGroupCall(candidate),
     );
 
-    this.activeCall.set(updated);
+    // Repeated snapshots must not reset the polling interval, rebuild the UI,
+    // refresh native call state and persist the same history over and over.
+    if (JSON.stringify(current) !== JSON.stringify(updated)) {
+      this.activeCall.set(updated);
+      this.rememberGroupRoom(updated);
+      this.addHistory(updated);
+    }
     if (this.phase() === 'calling' && updated.status === 'Active' &&
         this.otherParticipantIds(updated).some((userId) => Boolean(updated.participantSessions?.[userId]))) {
       this.clearRingTimeout();
       this.stopRingingTone();
       this.setConnectingPhase();
     }
-    this.rememberGroupRoom(updated);
-    this.addHistory(updated);
-    if (updated.type === 'Video' && !this.mediaPreparation && !this.localStream()?.getVideoTracks().some((track) => track.readyState === 'live' && track.enabled)) {
+    if (!wasGroupCall && updated.type === 'Video' && !this.mediaPreparation && !this.localStream()?.getVideoTracks().some((track) => track.readyState === 'live' && track.enabled)) {
       this.cameraOff.set(true);
     }
 
@@ -2464,7 +2530,17 @@ export class CallsService implements OnDestroy {
     if (this.iceConfigPromise) return this.iceConfigPromise;
     this.iceConfigScope = scope;
     this.iceConfigInFlight = true;
-    const operation = firstValueFrom(this.api.get<WebRtcIceConfigResponse>('/calls/ice-config').pipe(timeout(CALL_READ_BUDGET_MS)))
+    const generation = this.callGeneration;
+    // A radio handover may interrupt the ICE read even after API failover.
+    // Retry only this idempotent read once, never a call start/claim or a denial.
+    const operation = firstValueFrom(defer(() => {
+      if (this.callAccountScope() !== scope || generation !== this.callGeneration) return throwError(() => new Error('La llamada cambió.'));
+      return this.api.get<WebRtcIceConfigResponse>('/calls/ice-config');
+    }).pipe(
+      retry({ count: 1, delay: error => navigator.onLine !== false && [0, 408, 502, 503, 504].includes(error?.status)
+        ? timer(750) : throwError(() => error) }),
+      timeout(CALL_READ_BUDGET_MS),
+    ))
       .then((response) => {
         if (this.callAccountScope() !== scope || this.iceConfigPromise !== operation) return;
         if (typeof response?.relayOnly !== 'boolean') throw new Error('No se pudo verificar la conexión de la llamada.');
@@ -2576,7 +2652,7 @@ export class CallsService implements OnDestroy {
       return;
     }
     if (['accepted', 'ice-restart-request', 'renegotiate-request', 'offer', 'answer', 'ice'].includes(signalType)) {
-      if (signalType === 'accepted') {
+      if (signalType === 'accepted' && !this.isGroupCall(call)) {
         await this.handleAcceptedCallPeer(call, signal.fromUserId);
       } else if (!this.isGroupCall(call) && this.phase() !== 'ringing') {
         if (signalType === 'ice-restart-request' || signalType === 'renegotiate-request') {
@@ -2690,7 +2766,15 @@ export class CallsService implements OnDestroy {
   }
 
   private handleAcceptedCallPeer(call: CallSession, userId: string): Promise<void> {
-    const isCurrent = this.currentCallGuard(call);
+    const sameCall = this.currentCallGuard(call);
+    const source = call.participantSessions?.[userId];
+    const isCurrent = () => {
+      const current = this.activeCall();
+      const session = current?.participantSessions?.[userId];
+      return sameCall() && !this.isGroupCall(current) && (!source ||
+        (source.deviceId === session?.deviceId && source.clientSessionId === session?.clientSessionId));
+    };
+    if (!isCurrent()) return Promise.resolve();
     const peer = this.peers.get(userId);
     if (peer && this.peerConnectionLooksConnected(peer.connection)) {
       this.reconcileHealthyConnection(call);
@@ -3198,14 +3282,17 @@ export class CallsService implements OnDestroy {
   }
 
   private startSignalPolling(callId: string): void {
+    if (this.signalPollCallId === callId && this.signalPollTimer !== null) return;
     this.stopSignalPolling();
-    void this.pollPersistedSignals(callId);
+    this.signalPollCallId = callId;
     this.signalPollTimer = window.setInterval(() => {
       void this.pollPersistedSignals(callId);
     }, CALL_SIGNAL_POLL_MS);
+    void this.pollPersistedSignals(callId);
   }
 
   private stopSignalPolling(): void {
+    this.signalPollCallId = null;
     if (this.signalPollTimer !== null) {
       window.clearInterval(this.signalPollTimer);
       this.signalPollTimer = null;
@@ -3612,9 +3699,7 @@ export class CallsService implements OnDestroy {
       return;
     }
     if (this.isGroupCall(call)) {
-      if (this.phase() === 'failed') {
-        await this.retryConnection();
-      }
+      await this.recoverInterruptedRoom();
       return;
     }
     if (newPath) {
@@ -3667,6 +3752,7 @@ export class CallsService implements OnDestroy {
       this.phase.set('connected');
     }
     this.reconnectingState.set(false);
+    this.cancelRoomRecovery();
     this.clearConnectedUiReconcileTimers();
     this.clearConnectionWatchdog();
     this.clearRingTimeout();
@@ -3836,6 +3922,11 @@ export class CallsService implements OnDestroy {
     this.quickReplyBusy.set(false);
     this.callGeneration += 1;
     this.callActionInFlight = false;
+    this.cancelRoomRecovery();
+    if (this.iceConfigInFlight) {
+      this.iceConfigPromise = null;
+      this.iceConfigInFlight = false;
+    }
     this.networkRecoveryInFlight = false;
     this.rejoinInFlight = null;
     this.acceptedPeerInFlight.clear();

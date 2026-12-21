@@ -1,28 +1,28 @@
 import { CommonModule } from '@angular/common';
-import { CallReturnBarComponent, globalCallReturnVisible } from './shared/call-return-bar.component';
-import { Component, DestroyRef, NgZone, computed, effect, inject, signal, untracked } from '@angular/core';
+import { CallReturnBarComponent } from './shared/call-return-bar.component';
+import { globalCallReturnVisible } from './shared/call-return-visibility';
+import { Component, DestroyRef, Injector, NgZone, computed, effect, inject, signal, untracked } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { App } from '@capacitor/app';
 import { Capacitor, SystemBars, SystemBarsStyle } from '@capacitor/core';
-import { Platform } from '@ionic/angular';
 import { Keyboard, KeyboardResize, KeyboardStyle } from '@capacitor/keyboard';
 import { StatusBar, Style } from '@capacitor/status-bar';
 import { SystemUiService } from './core/services/system-ui.service';
 import { NavigationEnd, Router } from '@angular/router';
-import { IonApp, IonIcon, IonRouterOutlet, IonToast } from '@ionic/angular/standalone';
+import { IonApp, IonIcon, IonRouterOutlet, IonToast, Platform } from '@ionic/angular/standalone';
 import { addIcons } from 'ionicons';
 import { callOutline, chevronDownOutline, chevronUpOutline, shieldCheckmarkOutline, videocamOutline } from 'ionicons/icons';
 import { AuthService } from './core/services/auth.service';
 import { AccountService } from './core/services/account.service';
 import { AppLockService } from './core/services/app-lock.service';
 import { AppSettingsService } from './core/services/app-settings.service';
-import { CallsService } from './core/services/calls.service';
-import { ChatService } from './core/services/chat.service';
+import type { CallsService } from './core/services/calls.service';
+import type { ChatService } from './core/services/chat.service';
 import { LocalHistoryService } from './core/services/local-history.service';
 import { ContactBlockService } from './core/services/contact-block.service';
 import { ContactSyncService } from './core/services/contact-sync.service';
 import { DeviceWipeService } from './core/services/device-wipe.service';
-import { PushService } from './core/services/push.service';
+import type { PushService } from './core/services/push.service';
 import { SignalrService } from './core/services/signalr.service';
 import { TranslatePipe } from './core/pipes/translate.pipe';
 import { TranslateService } from './core/services/translate.service';
@@ -32,7 +32,6 @@ import { PrivacyEnforcementService } from './core/services/privacy-enforcement.s
 import { AppLockScreenComponent } from './shared/app-lock-screen.component';
 import { WebLaunchService } from './core/services/web-launch.service';
 import { DailyAppLaunchService } from './core/services/daily-app-launch.service';
-import { UnreadTabService } from './core/services/unread-tab.service';
 import { HistoryApprovalDialogComponent } from './shared/history-approval-dialog.component';
 import { AndroidUpdateService } from './core/services/android-update.service';
 import { AndroidUpdateDialogComponent } from './shared/android-update-dialog.component';
@@ -40,7 +39,7 @@ import { DesktopUpdateService } from './core/services/desktop-update.service';
 import { DesktopUpdateDialogComponent } from './shared/desktop-update-dialog.component';
 import { LauncherAppearanceService } from './core/services/launcher-appearance.service';
 import { AccountViewBoundaryService } from './core/services/account-view-boundary.service';
-import { AccountHistorySyncService } from './core/services/account-history-sync.service';
+import type { AccountHistorySyncService } from './core/services/account-history-sync.service';
 
 const CONTACT_ALIAS_PATTERN = /^[a-zA-Z0-9_.-]{3,32}$/;
 interface NativeStatusBarSurface {
@@ -58,7 +57,11 @@ interface NativeStatusBarSurface {
 })
 export class AppComponent {
   readonly accountView = inject(AccountViewBoundaryService);
-  private readonly accountHistorySync = inject(AccountHistorySyncService);
+  private readonly injector = inject(Injector);
+  private accountHistorySync!: AccountHistorySyncService;
+  private messagingLoad?: Promise<void>;
+  readonly messagingReady = signal(false);
+  readonly messagingUnavailable = signal(false);
   private readonly zone = inject(NgZone);
   private resumeOperation: { generation: number; promise: Promise<void> } | null = null;
   private systemBarUpdate: Promise<void> = Promise.resolve();
@@ -71,12 +74,12 @@ export class AppComponent {
   private readonly account = inject(AccountService);
   readonly appLock = inject(AppLockService);
   private readonly appSettings = inject(AppSettingsService);
-  private readonly chat = inject(ChatService);
+  private chat!: ChatService;
   private readonly localHistory = inject(LocalHistoryService);
   private readonly contactBlocks = inject(ContactBlockService);
   private readonly contactSync = inject(ContactSyncService);
   private readonly deviceWipe = inject(DeviceWipeService);
-  private readonly push = inject(PushService);
+  private push!: PushService;
   private readonly router = inject(Router);
   private readonly realtime = inject(SignalrService);
   private readonly translate = inject(TranslateService);
@@ -84,12 +87,11 @@ export class AppComponent {
   private readonly performanceMode = inject(PerformanceModeService);
   private readonly privacyEnforcement = inject(PrivacyEnforcementService);
   private readonly destroyRef = inject(DestroyRef);
-  readonly calls = inject(CallsService);
+  private calls!: CallsService;
   readonly webLaunch = inject(WebLaunchService);
   readonly dailyLaunch = inject(DailyAppLaunchService);
-  private readonly unreadTab = inject(UnreadTabService);
-  private readonly androidUpdates = inject(AndroidUpdateService);
-  private readonly desktopUpdates = inject(DesktopUpdateService);
+  protected readonly androidUpdates = inject(AndroidUpdateService);
+  protected readonly desktopUpdates = inject(DesktopUpdateService);
   private readonly launcherAppearance = inject(LauncherAppearanceService);
   private readonly currentUrl = signal(this.router.url);
   private readonly foreground = signal(document.visibilityState !== 'hidden');
@@ -110,6 +112,7 @@ export class AppComponent {
   private lastNativeShareId = '';
   private initialAppRouteHandled = false;
   readonly showCallBanner = computed(() => {
+    if (!this.messagingReady()) return false;
     return globalCallReturnVisible({ url: this.currentUrl(), authenticated: this.auth.isAuthenticated(),
       locked: this.appLock.isContentLocked(), active: Boolean(this.calls.activeCall()), phase: this.calls.phase() });
   });
@@ -119,14 +122,23 @@ export class AppComponent {
     void this.translate;
     void this.performanceMode;
     void this.privacyEnforcement;
-    void this.unreadTab;
+    // Pending revocations must run even on the public sign-in screen.
+    void this.deviceWipe.processPendingAccountWipes().catch(() => undefined);
+    const reconnect = () => {
+      if (this.auth.isAuthenticated() && !this.messagingReady()) this.retryMessaging();
+    };
+    window.addEventListener('online', reconnect);
+    this.destroyRef.onDestroy(() => window.removeEventListener('online', reconnect));
+    // On installed clients attach native notification handlers immediately,
+    // including when restoring a protected session or a cold-start intent.
+    if (Capacitor.isNativePlatform() || location.protocol === 'file:') void this.loadMessaging().catch(() => undefined);
     void this.webLaunch.start(() => this.canApplyWebUpdate());
     effect(() => {
       const url = this.currentUrl();
       const accountId = this.auth.isAuthenticated() ? this.auth.session()?.user.id ?? null : null;
       const canShow = this.foreground() && this.canPresentDailyLaunch(url)
         && !this.appLock.isContentLocked() && this.canApplyWebUpdate();
-      const ready = !this.chat.loading();
+      const ready = this.messagingReady() && !this.chat.loading();
       untracked(() => this.dailyLaunch.update({ accountId, canShow, ready }));
     });
     this.androidUpdates.start();
@@ -180,7 +192,7 @@ export class AppComponent {
           void this.deviceWipe.nukeDevice();
           return;
         }
-        void this.push.notifyRealtimeEvent(event);
+        if (this.messagingReady()) void this.push.notifyRealtimeEvent(event);
       });
 
     effect(() => {
@@ -191,7 +203,7 @@ export class AppComponent {
     effect(() => {
       const light = this.appSettings.resolvedLightTheme();
       const url = this.currentUrl();
-      const activeCall = Boolean(this.calls.activeCall());
+      const activeCall = this.messagingReady() && Boolean(this.calls.activeCall());
       const surface = this.systemUi.darkOverlay()
         ? { color: '#070b0d', style: Style.Dark, ensureVisible: true }
         : this.nativeStatusBarSurface(light, url, activeCall);
@@ -206,6 +218,7 @@ export class AppComponent {
         untracked(() => void this.startAuthenticatedServices(generation));
         untracked(() => void this.openPendingNativeShare());
       } else {
+        this.messagingUnavailable.set(false);
         void this.realtime.disconnect();
       }
     });
@@ -219,6 +232,7 @@ export class AppComponent {
     });
 
     effect(() => {
+      if (!this.messagingReady()) return;
       const url = this.currentUrl();
       const selected = this.chat.selectedConversationId();
       const [, area, tab, id, extra] = url.split(/[?#]/, 1)[0].split('/');
@@ -228,6 +242,7 @@ export class AppComponent {
     });
 
     effect(() => {
+      if (!this.messagingReady()) return;
       const message = this.push.lastMessage();
       const data = message?.data as Record<string, string> | undefined;
       if (!this.auth.isAuthenticated() || !data || !this.accountView.ready()) {
@@ -261,7 +276,8 @@ export class AppComponent {
   }
 
   private canApplyWebUpdate(): boolean {
-    const history = this.chat.deviceHistory;
+    if (this.messagingReady?.() === false && this.auth.isAuthenticated()) return false;
+    const history = this.chat?.deviceHistory;
     const hasDraft = Array.from(document.querySelectorAll('ion-textarea,textarea,input.ng-dirty,[contenteditable="true"]'))
       .some(element => {
         if (element instanceof HTMLInputElement && !['text', 'search', 'email', 'password', 'url', 'tel', 'number'].includes(element.type)) return false;
@@ -272,9 +288,9 @@ export class AppComponent {
     // The URL may still be a private route while second-account navigation is
     // pending. Reloading here would discard the in-memory sign-in intent.
     return !this.auth.busy() && !this.auth.addingAccount() && !this.auth.accountsBusy()
-      && !this.calls.activeCall() && !this.calls.resumableCall()
-      && !this.chat.uploading() && !history.approvingRequestId()
-      && history.state() !== 'syncing' && history.pendingRequests().length === 0 && !hasDraft && !hasOverlay;
+      && !this.calls?.activeCall() && !this.calls?.resumableCall()
+      && !this.chat?.uploading() && !history?.approvingRequestId()
+      && history?.state() !== 'syncing' && !history?.pendingRequests().length && !hasDraft && !hasOverlay;
   }
 
   dismissWebUpdate(role?: string): void {
@@ -465,6 +481,13 @@ export class AppComponent {
     if (this.destroyRef.destroyed || !this.foreground() || !this.auth.isAuthenticated()) {
       return;
     }
+    const generation = this.auth.sessionGeneration();
+    if (!this.chat) {
+      await this.loadMessaging();
+      if (!this.chat || this.destroyRef.destroyed || !this.foreground() || !this.auth.isAuthenticated()
+          || generation !== this.auth.sessionGeneration()) return;
+      void this.startAuthenticatedServices(generation);
+    }
     void this.localHistory.retryNativeStorage().catch(() => undefined);
     void this.contactBlocks.refresh(true).catch(() => undefined);
     void this.account.refreshPrivacy().catch(() => undefined);
@@ -586,10 +609,35 @@ export class AppComponent {
     await this.router.navigateByUrl('/app/calls');
   }
 
+  private loadMessaging(): Promise<void> {
+    if (this.messagingLoad) return this.messagingLoad;
+    this.messagingLoad = import('./core/services/messaging-runtime').then(({ messagingRuntime }) => {
+      if (this.destroyRef.destroyed) return;
+      const runtime = messagingRuntime(this.injector);
+      this.chat = runtime.chat;
+      this.calls = runtime.calls;
+      this.push = runtime.push;
+      this.accountHistorySync = runtime.accountHistorySync;
+      this.messagingReady.set(true);
+      this.messagingUnavailable.set(false);
+    }).catch(error => {
+      this.messagingLoad = undefined;
+      if (!this.destroyRef.destroyed && this.auth.isAuthenticated()) this.messagingUnavailable.set(true);
+      throw error;
+    });
+    return this.messagingLoad;
+  }
+
+  retryMessaging(): void {
+    if (this.auth.isAuthenticated()) void this.startAuthenticatedServices(this.auth.sessionGeneration());
+  }
+
   private startAuthenticatedServices(generation: number): Promise<void> {
     if (this.startingServices?.generation === generation) return this.startingServices.promise;
     const current = () => !this.destroyRef.destroyed && this.auth.sessionGeneration() === generation && this.auth.isAuthenticated();
     const promise = (async () => {
+      if (!this.push) await this.loadMessaging();
+      if (!current()) return;
       // Android can persist its background worker before the API wakes up.
       // A blocked permission bridge must not stall chat or contact sync.
       const registration = this.push.initialize().catch(() => false);

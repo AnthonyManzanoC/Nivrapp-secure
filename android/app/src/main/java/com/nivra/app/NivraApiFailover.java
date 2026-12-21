@@ -61,7 +61,7 @@ final class NivraApiFailover {
         catch (NumberFormatException ignored) { return false; }
     }
 
-    static boolean probe(String origin, String fingerprint) {
+    static boolean probe(String origin, String fingerprint, int readTimeoutMs) {
         if (!PRIMARY.equals(origin) && !BACKUP.equals(origin)) return false;
         HttpURLConnection connection = null;
         try {
@@ -70,7 +70,8 @@ final class NivraApiFailover {
             connection.setInstanceFollowRedirects(false);
             connection.setUseCaches(false);
             // A sleeping API may be accepting TLS before it can answer readiness.
-            connection.setConnectTimeout(10000); connection.setReadTimeout(45000);
+            connection.setConnectTimeout(Math.min(10_000, readTimeoutMs));
+            connection.setReadTimeout(readTimeoutMs);
             connection.setRequestProperty("Cache-Control", "no-store, no-cache");
             connection.setRequestProperty("Pragma", "no-cache");
             connection.setRequestProperty("Accept", "application/json");

@@ -14,6 +14,13 @@ public class NativePushMaintenancePolicyTest {
         assertTrue(NivraNativePushRegistration.registrationFresh("routing-a", "routing-a", NOW - 1000, NOW, true));
     }
 
+    @Test public void anExplicitDeliveryGapRepairsEvenARecentlyConfirmedToken() {
+        assertFalse(NivraNativePushRegistration.needsRegistration(false, "", "routing-a", "routing-a", NOW - 1000, NOW, true));
+        assertTrue(NivraNativePushRegistration.needsRegistration(true, "", "routing-a", "routing-a", NOW - 1000, NOW, true));
+        assertTrue(NivraNativePushRegistration.needsRegistration(false, "routing-a", "routing-a", "routing-a", NOW - 1000, NOW, true));
+        assertTrue(NivraNativePushRegistration.needsRegistration(false, "", "routing-b", "routing-a", NOW - 1000, NOW, true));
+    }
+
     @Test public void replacementTokenAndUnconfirmedProviderStillNeedRegistration() {
         assertFalse(NivraNativePushRegistration.registrationFresh("routing-b", "routing-a", NOW - 1000, NOW, true));
         assertFalse(NivraNativePushRegistration.registrationFresh("routing-a", "routing-a", NOW - 1000, NOW, false));
@@ -52,7 +59,7 @@ public class NativePushMaintenancePolicyTest {
                 NivraPushRegistrationWorker.rejected(408), NivraPushRegistrationWorker.rejected(503),
                 NivraPushRegistrationWorker.rejected(302), NivraPushRegistrationWorker.acknowledgement(true, false))) {
             List<String> attempts = new ArrayList<>();
-            assertFalse(NivraPushRegistrationWorker.needsRetry(NivraApiFailover.PRIMARY, origin -> {
+            assertFalse(NivraPushRegistrationWorker.needsRetry(NivraApiFailover.PRIMARY, 0, (origin, timeout) -> {
                 attempts.add(origin);
                 return attempts.size() == 1 ? failure : NivraPushRegistrationWorker.acknowledgement(true, true);
             }));
@@ -62,25 +69,39 @@ public class NativePushMaintenancePolicyTest {
 
     @Test public void bothOfflineNodesKeepTheRenewalPendingUntilTheProviderRecovers() {
         for (int run = 0; run < 10; run++) {
-            assertTrue(NivraPushRegistrationWorker.needsRetry(NivraApiFailover.BACKUP,
-                origin -> NivraPushRegistrationWorker.rejected(504)));
+            assertTrue(NivraPushRegistrationWorker.needsRetry(NivraApiFailover.BACKUP, run,
+                (origin, timeout) -> NivraPushRegistrationWorker.rejected(504)));
         }
-        assertFalse(NivraPushRegistrationWorker.needsRetry(NivraApiFailover.BACKUP,
-            origin -> NivraPushRegistrationWorker.acknowledgement(true, true)));
+        assertFalse(NivraPushRegistrationWorker.needsRetry(NivraApiFailover.BACKUP, 10,
+            (origin, timeout) -> NivraPushRegistrationWorker.acknowledgement(true, true)));
     }
 
     @Test public void deniedCredentialsAndThrottlingNeverTryAnotherNode() {
         for (int status : new int[] { 401, 403, 425, 429 }) {
             List<String> attempts = new ArrayList<>();
-            boolean retry = NivraPushRegistrationWorker.needsRetry(NivraApiFailover.BACKUP, origin -> {
+            boolean retry = NivraPushRegistrationWorker.needsRetry(NivraApiFailover.BACKUP, 0, (origin, timeout) -> {
                 attempts.add(origin);
                 return NivraPushRegistrationWorker.rejected(status);
             });
             assertEquals(Arrays.asList(NivraApiFailover.BACKUP), attempts);
             assertEquals(status == 425 || status == 429, retry);
         }
-        assertFalse(NivraPushRegistrationWorker.needsRetry("https://untrusted.test", origin -> {
+        assertFalse(NivraPushRegistrationWorker.needsRetry("https://untrusted.test", 0, (origin, timeout) -> {
             throw new AssertionError("Untrusted registry must not dispatch a request");
         }));
+    }
+
+    @Test public void aColdFirstServerDoesNotStarveTheStandbyOrSlowNetworkRetries() {
+        for (String saved : Arrays.asList(NivraApiFailover.PRIMARY, NivraApiFailover.BACKUP)) {
+            for (int run : Arrays.asList(0, 1, 5)) {
+                List<Integer> timeouts = new ArrayList<>();
+                assertFalse(NivraPushRegistrationWorker.needsRetry(saved, run, (origin, timeout) -> {
+                    timeouts.add(timeout);
+                    return saved.equals(origin) ? NivraPushRegistrationWorker.Renewal.ALTERNATE :
+                        NivraPushRegistrationWorker.Renewal.COMPLETE;
+                }));
+                assertEquals(Arrays.asList(run == 0 ? 8_000 : 45_000, 45_000), timeouts);
+            }
+        }
     }
 }

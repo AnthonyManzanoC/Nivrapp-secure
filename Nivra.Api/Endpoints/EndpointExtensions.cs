@@ -715,7 +715,7 @@ public static partial class EndpointExtensions
             return Results.Created($"/devices/{device.Id}", ToDeviceResponse(device));
         });
 
-        async Task<IResult> RevokeDevice(string deviceKey, HttpContext http, INivraStore store, NivraDbContext db, TimeProvider timeProvider, IHubContext<NivraHub> hub, PushNotificationService pushNotifications, CancellationToken cancellationToken)
+        async Task<IResult> RevokeDevice(string deviceKey, HttpContext http, INivraStore store, NivraDbContext db, TimeProvider timeProvider, IHubContext<NivraHub> hub, PushNotificationService pushNotifications, ILoggerFactory logs, CancellationToken cancellationToken)
         {
             var current = http.GetCurrentUser();
             if (current is null)
@@ -734,6 +734,7 @@ public static partial class EndpointExtensions
                 return Results.NotFound();
             }
 
+            var wasActive = device.RevokedAt is null && device.IsTrusted;
             var revokedAt = timeProvider.GetUtcNow();
             await store.RevokeDeviceAsync(current.UserId, device.Id, revokedAt, cancellationToken);
             await store.AddAuditAsync(current.UserId, "device.revoke", ClientIp(http), $"Device={device.Id}; Hardware={device.HardwareId}", revokedAt, cancellationToken);
@@ -744,15 +745,22 @@ public static partial class EndpointExtensions
                 device.HardwareId,
                 revokedAt
             };
-            await hub.Clients.Group(GroupsFor.Device(device.Id)).SendAsync(ForceWipeCode, payload, cancellationToken);
-            await hub.Clients.Group(GroupsFor.Device(device.Id)).SendAsync("device.revoked", payload, cancellationToken);
-            await pushNotifications.SendForceWipeAsync(current.UserId, device.Id, device.HardwareId, revokedAt, cancellationToken);
-            await hub.Clients.Group(GroupsFor.User(current.UserId)).SendAsync("device.listChanged", new
+            try
             {
-                deviceId = device.Id,
-                device.HardwareId,
-                revokedAt
-            }, cancellationToken);
+                await hub.Clients.Group(GroupsFor.Device(device.Id)).SendAsync(ForceWipeCode, payload, cancellationToken);
+                await hub.Clients.Group(GroupsFor.Device(device.Id)).SendAsync("device.revoked", payload, cancellationToken);
+                await pushNotifications.SendForceWipeAsync(current.UserId, device.Id, device.HardwareId, revokedAt, cancellationToken);
+                await hub.Clients.Group(GroupsFor.User(current.UserId)).SendAsync("device.listChanged", new
+                {
+                    deviceId = device.Id,
+                    device.HardwareId,
+                    revokedAt
+                }, cancellationToken);
+            }
+            finally
+            {
+                if (wasActive) await NotifyDeviceDirectoryAsync(db, hub, logs, current.UserId, device.Id, revokedAt);
+            }
             return Results.NoContent();
         }
 

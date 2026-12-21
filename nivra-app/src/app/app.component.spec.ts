@@ -74,6 +74,37 @@ describe('AppComponent', () => {
     } finally { draft.remove(); modal.remove(); }
   });
 
+  it('does not load private messaging on the public web screen', () => {
+    const fixture = TestBed.createComponent(AppComponent);
+    fixture.detectChanges();
+    expect(fixture.componentInstance.messagingReady()).toBeFalse();
+    expect(fixture.componentInstance.messagingUnavailable()).toBeFalse();
+    fixture.destroy();
+  });
+
+  it('waits for messaging listeners and ignores a stale account while the module loads', async () => {
+    let finish!: () => void;
+    const loading = new Promise<void>(resolve => finish = resolve);
+    const generation = signal(1);
+    const initialize = jasmine.createSpy('initialize').and.resolveTo(true);
+    const connect = jasmine.createSpy('connect').and.resolveTo();
+    const app: any = Object.assign(Object.create(AppComponent.prototype), {
+      destroyRef: { destroyed: false }, realtime: { connect },
+      auth: { isAuthenticated: () => true, sessionGeneration: generation, ensureFreshSession: async () => true },
+      loadMessaging: () => loading.then(() => { app.push = { initialize }; }),
+      account: { refreshPrivacy: async () => {} }, contactSync: { syncCachedContactsInBackground: async () => {} },
+      nativeDevice: { ensureBatteryOptimizationExemption: async () => {} },
+    });
+    const stale = app.startAuthenticatedServices(1);
+    generation.set(2);
+    const current = app.startAuthenticatedServices(2);
+    expect(connect).not.toHaveBeenCalled();
+    finish();
+    await Promise.all([stale, current]);
+    expect(initialize).toHaveBeenCalledTimes(1);
+    expect(connect).toHaveBeenCalledTimes(1);
+  });
+
   it('starts chat independently of push and never resumes the previous account after a switch', async () => {
     let release!: (value: boolean) => void;
     const generation = signal(1);

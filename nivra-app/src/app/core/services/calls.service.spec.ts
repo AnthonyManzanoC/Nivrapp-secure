@@ -65,6 +65,136 @@ describe('call session isolation', () => {
 
   afterEach(() => service.ngOnDestroy());
 
+  function ownedGroup(): CallSession {
+    return {
+      ...invitation, status: 'Active', type: 'Video', isGroupRoom: true, mediaEncryption: 'livekit-e2ee-v1',
+      participantSessions: { me: { deviceId: 'shared-device', clientSessionId: (service as any).callSignalSessionId } },
+    };
+  }
+
+  it('does not turn state snapshots into immediate recursive polling or overlap an in-flight read', fakeAsync(() => {
+    const poll = spyOn<any>(service, 'pollPersistedSignals').and.resolveTo();
+    const call = { ...invitation, status: 'Active' };
+    service.activeCall.set(call);
+    TestBed.flushEffects();
+    expect(poll).toHaveBeenCalledTimes(1);
+    (service as any).signalPollInFlight = true;
+    tick(500);
+    service.activeCall.set({ ...call, joinedParticipantIds: ['me', 'peer'] });
+    TestBed.flushEffects();
+    expect((service as any).signalPollInFlight).toBeTrue();
+    tick(999);
+    expect(poll).toHaveBeenCalledTimes(1);
+    tick(1);
+    expect(poll).toHaveBeenCalledTimes(2);
+    service.releaseLocalResources();
+  }));
+
+  it('does not persist identical API snapshots again but applies a changed roster', async () => {
+    const call = { ...invitation, status: 'Active' };
+    service.activeCall.set(call);
+    service.phase.set('connected');
+    await (service as any).applyActiveCallUpdate({ ...call, participantUserIds: [...call.participantUserIds] });
+    expect(service.activeCall()).toBe(call);
+    expect((service as any).addHistory).not.toHaveBeenCalled();
+    await (service as any).applyActiveCallUpdate({ ...call, joinedParticipantIds: ['peer'] });
+    expect(service.activeCall()?.joinedParticipantIds).toEqual(['peer']);
+    expect((service as any).addHistory).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries a transient ICE read once after a radio handover without sending another call start', fakeAsync(() => {
+    api.get.and.returnValues(throwError(() => ({ status: 503 })), of({ relayOnly: false, iceServers: [] }));
+    let ready = false;
+    void (service as any).loadIceConfiguration().then(() => ready = true);
+    tick(749);
+    expect(api.get).toHaveBeenCalledTimes(1);
+    tick(1);
+    expect(ready).toBeTrue();
+    expect(api.get).toHaveBeenCalledTimes(2);
+    expect(api.post).not.toHaveBeenCalled();
+  }));
+
+  it('cancels a delayed ICE read after hangup and never retries a denial', fakeAsync(() => {
+    api.get.and.returnValues(throwError(() => ({ status: 0 })), throwError(() => ({ status: 403 })));
+    void (service as any).loadIceConfiguration().catch(() => undefined);
+    service.releaseLocalResources();
+    let denied = false;
+    void (service as any).loadIceConfiguration().catch(() => denied = true);
+    tick(1_500);
+    expect(denied).toBeTrue();
+    expect(api.get).toHaveBeenCalledTimes(2);
+  }));
+
+  it('does not start direct capture when an old acceptance crosses a group migration', async () => {
+    const call = { ...invitation, status: 'Active' };
+    service.activeCall.set(call);
+    service.phase.set('connecting');
+    let finish!: () => void;
+    const ice = spyOn<any>(service, 'loadIceConfiguration').and.returnValue(new Promise<void>(resolve => finish = resolve));
+    const capture = spyOn<any>(service, 'prepareMedia');
+    const accepted = { callId: call.id, signalType: 'accepted', fromUserId: 'peer' };
+    const pending = (service as any).handleCallSignal(accepted);
+    service.activeCall.set(ownedGroup());
+    finish(); await pending;
+    await (service as any).handleCallSignal(accepted);
+    expect(ice).toHaveBeenCalledTimes(1);
+    expect(capture).not.toHaveBeenCalled();
+  });
+
+  it('limits an interrupted encrypted room to one retry and retains the camera and mute intent', fakeAsync(() => {
+    const call = ownedGroup();
+    (service as any).livekit = { DisconnectReason: { SIGNAL_CLOSE: 9 } };
+    service.activeCall.set(call);
+    service.phase.set('connected');
+    service.cameraOff.set(false);
+    service.muted.set(true);
+    const retryRoom = spyOn(service, 'retryConnection').and.resolveTo();
+    (service as any).handleRoomDisconnect(9);
+    void (service as any).applyActiveCallUpdate({ ...call, joinedParticipantIds: ['me', 'peer'] });
+    tick(1_499);
+    expect(retryRoom).not.toHaveBeenCalled();
+    tick(1);
+    void (service as any).recoverAfterNetworkChange(true);
+    expect(retryRoom).toHaveBeenCalledOnceWith(false);
+    expect(service.cameraOff()).toBeFalse();
+    expect(service.muted()).toBeTrue();
+  }));
+
+  it('never automatically reopens a removed or unencrypted room on network or visibility changes', fakeAsync(() => {
+    (service as any).livekit = { DisconnectReason: { PARTICIPANT_REMOVED: 4, SIGNAL_CLOSE: 9 } };
+    const retryRoom = spyOn(service, 'retryConnection').and.resolveTo();
+    service.activeCall.set(ownedGroup());
+    service.phase.set('connected');
+    (service as any).handleRoomDisconnect(4);
+    expect(service.activeCall()).toBeNull();
+    service.activeCall.set({ ...ownedGroup(), id: 'next-call' });
+    service.phase.set('connected');
+    (service as any).failLiveKitRoom('Se perdió el cifrado.');
+    void (service as any).recoverAfterNetworkChange(true);
+    void (service as any).recoverAfterNetworkChange();
+    tick(2_000);
+    expect(retryRoom).not.toHaveBeenCalled();
+  }));
+
+  it('invalidates automatic room recovery if another tab took ownership', fakeAsync(() => {
+    (service as any).livekit = { DisconnectReason: { CONNECTION_TIMEOUT: 14 } };
+    service.activeCall.set(ownedGroup());
+    service.phase.set('connected');
+    const retryRoom = spyOn(service, 'retryConnection').and.resolveTo();
+    (service as any).handleRoomDisconnect(14);
+    service.activeCall.set({ ...ownedGroup(), participantSessions: { me: { deviceId: 'shared-device', clientSessionId: 'different-tab' } } });
+    tick(2_000);
+    expect(retryRoom).not.toHaveBeenCalled();
+  }));
+
+  it('never recovers via an unrelated active room if the exact call grant disappeared', async () => {
+    spyOn<any>(service, 'isGroupConversationId').and.returnValue(true);
+    api.get.and.returnValue(throwError(() => ({ status: 404 })));
+    await expectAsync((service as any).liveKitCredentialsForCall({ ...ownedGroup(), groupId: 'group' }, false))
+      .toBeRejectedWithError(/acceso a la sala/);
+    expect(api.get).toHaveBeenCalledOnceWith(jasmine.stringMatching(/^\/calls\/incoming\/room-token\?clientSessionId=/));
+  });
+
   it('coalesces a live offer with its replay and retries a failed delivery exactly once', async () => {
     service.activeCall.set(invitation);
     service.phase.set('connecting');

@@ -13,6 +13,15 @@
     @if (loading) {
       <div class="identity-loading" role="status"><ion-spinner name="crescent" aria-hidden="true"></ion-spinner><span>{{ 'IDENTITY.AUTO_CHECKING' | translate:'Comprobando las llaves…' }}</span></div>
     } @else if (qr) {
+      @if (refreshPending) {
+        <aside class="continuity-card" role="status" aria-live="polite">
+          <ion-icon name="shield-checkmark-outline" aria-hidden="true"></ion-icon>
+          <div>
+            <strong>{{ 'IDENTITY.UPDATE_PENDING' | translate:'Comprobación pendiente' }}</strong>
+            <p>{{ 'IDENTITY.UPDATE_PENDING_COPY' | translate:'Al comparar se comprobarán las llaves actuales. También puedes actualizar el QR y empezar de nuevo.' }}</p>
+          </div>
+        </aside>
+      } @else {
       <aside class="continuity-card" [class.checked]="continuity === 'verified' || continuity === 'unchanged'" [class.changed]="continuity === 'changed'" role="status" aria-live="polite">
         <ion-icon [name]="continuity === 'changed' ? 'warning-outline' : 'shield-checkmark-outline'" aria-hidden="true"></ion-icon>
         <div>
@@ -37,8 +46,11 @@
           @if (verifiedAt && continuity === 'verified') { <small>{{ 'IDENTITY.LAST_COMPARED' | translate:'Código comparado' }} · {{ verifiedAt | localizedDate:'mediumDate' }}</small> }
         </div>
       </aside>
+      }
       <button type="button" class="image-action comparison-toggle" (click)="comparisonExpanded = !comparisonExpanded" [disabled]="busy || scanning || cameraOpen" [attr.aria-expanded]="comparisonExpanded" aria-controls="identity-comparison-panel">@if (continuity === 'changed') { {{ 'CHAT.IDENTITY_VERIFY_ACTION' | translate:'Verificar identidad' }} } @else { {{ 'IDENTITY.COMPARE_AGAIN' | translate:'Comparar el QR de forma opcional' }} }<span aria-hidden="true">{{ comparisonExpanded ? '−' : '+' }}</span></button>
-      @if (continuity === 'changed') {
+      @if (refreshPending) {
+        <button type="button" class="image-action recheck-action" (click)="loadIdentity()" [disabled]="busy || scanning || cameraOpen || cameraCapturePending">{{ 'IDENTITY.REFRESH_QR' | translate:'Actualizar QR y reiniciar comparación' }}</button>
+      } @else if (continuity === 'changed') {
         <button type="button" class="image-action recheck-action" (click)="loadIdentity()" [disabled]="busy || scanning || cameraOpen">{{ 'COMMON.RETRY' | translate:'Reintentar' }}</button>
       }
       @if (comparisonExpanded || cameraOpen) {
@@ -50,15 +62,17 @@
           <button type="button" class="image-action" (click)="cancelCamera()"><ion-icon name="close-outline" aria-hidden="true"></ion-icon>{{ 'COMMON.CANCEL' | translate:'Cancelar' }}</button>
         </section>
       } @else {
-        <div class="identity-qr"><img [src]="qr" [alt]="'IDENTITY.QR_ALT' | translate:'Código QR de comparación'" width="256" height="256"></div>
-        <p class="qr-hint">{{ 'IDENTITY.QR_HINT' | translate:'Tu contacto puede escanear este QR desde su pantalla de verificación.' }}</p>
+        @if (!refreshPending) {
+          <div class="identity-qr"><img [src]="qr" [alt]="'IDENTITY.QR_ALT' | translate:'Código QR de comparación'" width="256" height="256"></div>
+          <p class="qr-hint">{{ 'IDENTITY.QR_HINT' | translate:'Tu contacto puede escanear este QR desde su pantalla de verificación.' }}</p>
+        }
         <button type="button" class="confirm-action" [disabled]="busy || scanning || cameraCapturePending" (click)="startCamera()"><ion-icon name="camera-outline" aria-hidden="true"></ion-icon>{{ 'IDENTITY.CAMERA_ACTION' | translate:'Escanear QR del contacto' }}</button>
         <input #qrFile type="file" accept="image/*" hidden (change)="scan($event)">
         <button type="button" class="image-action" (click)="qrFile.click()" [disabled]="busy || scanning">@if (scanning) { <ion-spinner name="crescent"></ion-spinner> } @else { <ion-icon name="image-outline" aria-hidden="true"></ion-icon> }{{ 'IDENTITY.READ_IMAGE' | translate:'Leer QR de una imagen' }}</button>
         <details class="other-methods">
           <summary>{{ 'IDENTITY.OTHER_METHODS' | translate:'Otros métodos' }}</summary>
-          <p class="safety-code" dir="ltr">{{ code }}</p>
-          <label class="comparison-field"><span>{{ 'IDENTITY.CONTACT_CODE' | translate:'Código que muestra tu contacto' }}</span><input [(ngModel)]="comparison" maxlength="180" autocomplete="off" autocapitalize="off" [spellcheck]="false" [disabled]="busy || scanning" [placeholder]="'IDENTITY.CODE_PLACEHOLDER' | translate:'Pega su código de seguridad'"></label>
+          @if (!refreshPending) { <p class="safety-code" dir="ltr">{{ code }}</p> }
+          <label class="comparison-field"><span>{{ 'IDENTITY.CONTACT_CODE' | translate:'Código que muestra tu contacto' }}</span><input [ngModel]="comparison" (ngModelChange)="updateComparison($event)" maxlength="180" autocomplete="off" autocapitalize="off" [spellcheck]="false" [disabled]="busy || scanning" [placeholder]="'IDENTITY.CODE_PLACEHOLDER' | translate:'Pega su código de seguridad'"></label>
           <button type="button" class="image-action" (click)="pasteCode()" [disabled]="busy || scanning"><ion-icon name="copy-outline" aria-hidden="true"></ion-icon>{{ 'IDENTITY.PASTE_ACTION' | translate:'Pegar y comparar' }}</button>
           <button type="button" class="confirm-action" [disabled]="busy || scanning || !comparison.trim()" (click)="confirm()">@if (busy) { <ion-spinner name="crescent"></ion-spinner> } @else { <ion-icon name="checkmark-circle-outline" aria-hidden="true"></ion-icon> }{{ 'IDENTITY.CONFIRM' | translate:'Comparar y guardar verificación' }}</button>
         </details>

@@ -80,6 +80,52 @@ describe('Account request isolation and refresh cost', () => {
     expect(service.privacy()).toBeNull();
   });
 
+  it('rechecks once after a burst of changes and never restores a revoked device from an older snapshot', async () => {
+    const events = TestBed.inject(SignalrService).events$ as Subject<any>;
+    const initial = service.load();
+    completeLoad(0, 'owner-a');
+    await initial;
+    events.next({ type: 'device.listChanged', payload: { userId: 'friend', identityCertified: true } });
+    expect(requests.length).toBe(4);
+    events.next({ type: 'device.listChanged', payload: { userId: 'owner-a' } });
+    for (let i = 0; i < 5; i++) events.next({ type: 'device.listChanged',
+      payload: { deviceId: 'device-owner-a', revokedAt: '2026-12-21T09:00:00Z' } });
+    expect(service.devices()).toEqual([]);
+    expect(requests.length).toBe(5);
+    requests[4].response.next([{ id: 'device-owner-a' }]);
+    await Promise.resolve();
+    expect(service.devices()).toEqual([]);
+    expect(requests.slice(4).map(r => r.path)).toEqual(['/devices', '/devices']);
+    requests[5].response.next([{ id: 'new' }, { id: 'other-owner', userId: 'owner-b' }, { id: 'old', revokedAt: 'yesterday' }]);
+    await Promise.resolve();
+    expect(service.devices().map(d => d.id)).toEqual(['new']);
+  });
+
+  it('invalidates a device read even when the local revoke completes without a realtime event', async () => {
+    const load = service.load();
+    const revoke = service.revokeDevice('device-owner-a');
+    requests[4].response.next(null);
+    await revoke;
+    completeLoad(0, 'owner-a');
+    await Promise.resolve();
+    expect(service.devices()).toEqual([]);
+    requests[5].response.next([{ id: 'phone' }]);
+    await load;
+    expect(service.devices().map(d => d.id)).toEqual(['phone']);
+  });
+
+  it('recovers the list after reconnect without refreshing unrelated account data', async () => {
+    const initial = service.load();
+    completeLoad(0, 'owner-a');
+    await initial;
+    (TestBed.inject(SignalrService).events$ as Subject<any>).next({ type: 'reconnected' });
+    expect(requests.slice(4).map(r => r.path)).toEqual(['/privacy', '/devices']);
+    requests[4].response.next({ marker: 'owner-a' });
+    requests[5].response.next([]);
+    await Promise.resolve();
+    expect(service.devices()).toEqual([]);
+  });
+
   it('does not apply a late privacy mutation after logout', async () => {
     const pending = service.updatePrivacy({} as any);
     const rejection = expectAsync(pending).toBeRejectedWithError('ACCOUNT_SESSION_CHANGED');

@@ -3,8 +3,8 @@ import { Capacitor } from '@capacitor/core';
 import { FirebaseMessaging, Importance, Visibility, type Notification as NativeFcmNotification } from '@capacitor-firebase/messaging';
 import { LocalNotifications } from '@capacitor/local-notifications';
 import { ToastController } from '@ionic/angular/standalone';
-import { deleteApp, initializeApp, getApps, type FirebaseApp, type FirebaseOptions } from 'firebase/app';
-import { getMessaging, getToken, isSupported, type MessagePayload, type Messaging, onMessage } from 'firebase/messaging';
+import type { FirebaseApp, FirebaseOptions } from 'firebase/app';
+import type { MessagePayload, Messaging } from 'firebase/messaging';
 import { firstValueFrom, timeout } from 'rxjs';
 import { environment } from '../../../environments/environment';
 import { FirebaseWebConfigResponse, MessageResponse, PushStatusResponse, PushTokenResponse, RealtimeEvent } from '../models/nivra.models';
@@ -126,7 +126,6 @@ export class PushService {
       for (const notification of this.browserNotifications) notification.close();
       for (const toast of this.foregroundToasts.keys()) void toast.dismiss(undefined, 'closed').catch(() => undefined);
     });
-    void this.deviceWipe.processPendingAccountWipes().catch(() => undefined);
     void this.consumePendingPushIntent().catch(() => undefined);
     void this.nativeDevice.addPushIntentListener(event => {
       if (event.data) void this.handlePushData({ ...event.data, nivraRouteIntent: 'tap' }, 'native-action').then(async () => {
@@ -213,6 +212,7 @@ export class PushService {
         return this.initializeDesktopNotifications(options);
       }
 
+      const { isSupported } = await import('firebase/messaging');
       const supported = await isSupported().catch(() => false);
       if (!current()) return false;
       this.supported.set(supported);
@@ -640,6 +640,7 @@ export class PushService {
   }
 
   private async firebaseAppForWebConfig(config: FirebaseOptions): Promise<FirebaseApp> {
+    const { getApps, deleteApp, initializeApp } = await import('firebase/app');
     const existing = getApps().find((candidate) => candidate.name === FIREBASE_APP_NAME);
     if (existing && this.firebaseOptionsMatch(existing.options, config)) {
       return existing;
@@ -662,6 +663,7 @@ export class PushService {
     const strictVapidKey = this.environmentVapidKey() || vapidKey;
     const tokenOptions = { vapidKey: strictVapidKey, serviceWorkerRegistration };
     const messaging = await this.messagingForWebConfig(firebaseConfig);
+    const { getToken } = await import('firebase/messaging');
     const token = await getToken(messaging, tokenOptions);
     return { provider: 'fcm', token };
   }
@@ -671,12 +673,13 @@ export class PushService {
       await this.deleteFirebaseMessagingApp();
     }
     const app = await this.firebaseAppForWebConfig(config);
+    const { getMessaging, onMessage } = await import('firebase/messaging');
     const messaging = getMessaging(app);
-    this.bindForegroundMessaging(messaging);
+    this.bindForegroundMessaging(messaging, onMessage);
     return messaging;
   }
 
-  private bindForegroundMessaging(messaging: Messaging): void {
+  private bindForegroundMessaging(messaging: Messaging, onMessage: typeof import('firebase/messaging').onMessage): void {
     if (this.foregroundBound) {
       return;
     }
@@ -808,6 +811,7 @@ export class PushService {
   }
 
   private async deleteFirebaseMessagingApp(): Promise<void> {
+    const { getApps, deleteApp } = await import('firebase/app');
     const apps = getApps().filter((candidate) =>
       candidate.name === FIREBASE_APP_NAME ||
       new RegExp(`^${FIREBASE_APP_NAME}-\\d+$`).test(candidate.name));

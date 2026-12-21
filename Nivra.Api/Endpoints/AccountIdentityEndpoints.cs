@@ -58,18 +58,42 @@ public static partial class EndpointExtensions
                 var encoded=JsonSerializer.Serialize(certificate,AccountIdentityPolicy.Json);
                 var changed=device.AccountCertificateJson!=encoded;
                 device.AccountCertificateJson=encoded;await db.SaveChangesAsync(ct);await tx.CommitAsync(ct);
-                if(changed){
-                    // The directory remains authoritative: this hint only invalidates caches.
-                    // Contacts still verify the certificate against their already pinned root.
-                    try{
-                        using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                        var conversations=await db.Conversations.AsNoTracking().Where(x=>x.Participants.Any(p=>p.UserId==user.UserId&&p.RemovedAt==null)).ToListAsync(deadline.Token);
-                        var audience=conversations.SelectMany(x=>x.Participants).Where(p=>p.RemovedAt==null).Select(p=>p.UserId).Append(user.UserId).Distinct().Select(GroupsFor.User).ToList();
-                        await hub.Clients.Groups(audience).SendAsync("device.listChanged",new {userId=user.UserId,deviceId=user.DeviceId,identityCertified=true},deadline.Token);
-                    }catch(Exception error){logs.CreateLogger("AccountDeviceCertificate").LogWarning(error,"Device directory hint failed after certificate commit; reconnect and directory refresh remain available.");}
-                }
+                if(changed) await NotifyDeviceDirectoryAsync(db, hub, logs, user.UserId, user.DeviceId, revokedAt: null);
                 return Results.NoContent();
             });
         });
+    }
+
+    // A best-effort cache invalidation after commit. Contacts must still verify the directory.
+    // Keep this payload separate from the owner's private hardware and wipe notifications.
+    private static async Task NotifyDeviceDirectoryAsync(NivraDbContext db, IHubContext<NivraHub> hub,
+        ILoggerFactory logs, string userId, string deviceId, DateTimeOffset? revokedAt)
+    {
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            var contacts = await db.Conversations.AsNoTracking()
+                .Where(chat => chat.Participants.Any(member => member.UserId == userId && member.RemovedAt == null))
+                .SelectMany(chat => chat.Participants)
+                .Where(peer => peer.UserId != userId && peer.RemovedAt == null
+                    && !db.Set<ContactBlockRecord>().Any(block =>
+                        (block.OwnerUserId == userId && block.ContactUserId == peer.UserId) ||
+                        (block.OwnerUserId == peer.UserId && block.ContactUserId == userId)))
+                .Select(peer => peer.UserId).Distinct().ToListAsync(deadline.Token);
+
+            // Revocation already sends a separate notification to the owner's sessions.
+            if (revokedAt is null) contacts.Add(userId);
+            if (contacts.Count == 0) return;
+            object hint = revokedAt is { } at
+                ? new { userId, deviceId, revokedAt = at }
+                : new { userId, deviceId, identityCertified = true };
+            await hub.Clients.Groups(contacts.Select(GroupsFor.User).ToArray())
+                .SendAsync("device.listChanged", hint, deadline.Token);
+        }
+        catch (Exception error)
+        {
+            logs.CreateLogger("DeviceDirectory").LogWarning(error,
+                "Device directory hint failed after commit; reconnect and directory refresh remain available.");
+        }
     }
 }

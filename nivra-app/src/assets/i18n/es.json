@@ -1607,5 +1607,9 @@
   "SCHEDULE.WHEN": "Fecha y hora local",
   "SCHEDULE.TTL": "La caducidad elegida empieza al preparar el primer envío, no al programarlo.",
   "SCHEDULE.CONFIRM": "Guardar programación",
-  "SCHEDULE.SAVED": "Mensaje programado en este dispositivo."
+  "SCHEDULE.SAVED": "Mensaje programado en este dispositivo.",
+  "IDENTITY.UPDATE_PENDING": "Comprobación pendiente",
+  "IDENTITY.UPDATE_PENDING_COPY": "Al comparar se comprobarán las llaves actuales. También puedes actualizar el QR y empezar de nuevo.",
+  "IDENTITY.REFRESH_QR": "Actualizar QR y reiniciar comparación",
+  "LAUNCH.CONNECTION_ERROR": "No se pudo iniciar la mensajería."
 }

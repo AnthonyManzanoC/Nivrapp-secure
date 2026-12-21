@@ -62,9 +62,10 @@ public sealed class PushNotificationService(
     private readonly PushTokenCipher? _durableTokenCipher = string.IsNullOrWhiteSpace(configuration["Security:TokenSigningKey"])
         ? null : new PushTokenCipher(configuration["Security:TokenSigningKey"]!);
     private readonly SemaphoreSlim _accessTokenLock = new(1, 1);
-    private string? _accessToken;
-    private string? _accessTokenCredentialKey;
-    private DateTimeOffset _accessTokenExpiresAt;
+    // Keep the bearer, scope and deadline in a single snapshot. A late 401
+    // for the old credential must not evict a replacement used by other phones.
+    private sealed record FcmAccess(string CredentialKey, string Value, DateTimeOffset ExpiresAt, DateTimeOffset RetryAfter);
+    private volatile FcmAccess? _accessToken;
 
     public bool IsConfigured
     {
@@ -551,29 +552,38 @@ public sealed class PushNotificationService(
     {
         try
         {
-            var accessToken = await GetAccessTokenAsync(fcmConfig, cancellationToken);
-            var client = httpClientFactory.CreateClient();
-            using var request = new HttpRequestMessage(
-                HttpMethod.Post,
-                $"https://fcm.googleapis.com/v1/projects/{Uri.EscapeDataString(fcmConfig.ProjectId)}/messages:send");
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
-            request.Content = new StringContent(
-                JsonSerializer.Serialize(new { message = CreateFcmMessage(token, title, body, data, includeNotificationPayload, silentDataOnly) }, JsonOptions),
-                Encoding.UTF8,
-                "application/json");
-
-            using var response = await client.SendAsync(request, cancellationToken);
-            if (response.IsSuccessStatusCode)
+            using var client = httpClientFactory.CreateClient();
+            FcmAccess? rejected = null;
+            for (var attempt = 0; attempt < 2; attempt++)
             {
-                return FcmSendResult.Success;
-            }
+                if (PushExpired(data, DateTimeOffset.UtcNow)) return FcmSendResult.TransientFailure;
+                var access = await GetAccessTokenAsync(fcmConfig, cancellationToken, rejected);
+                if (access is null || PushExpired(data, DateTimeOffset.UtcNow)) return FcmSendResult.TransientFailure;
+                using var request = new HttpRequestMessage(
+                    HttpMethod.Post,
+                    $"https://fcm.googleapis.com/v1/projects/{Uri.EscapeDataString(fcmConfig.ProjectId)}/messages:send");
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", access.Value);
+                request.Content = new StringContent(
+                    JsonSerializer.Serialize(new { message = CreateFcmMessage(token, title, body, data, includeNotificationPayload, silentDataOnly) }, JsonOptions),
+                    Encoding.UTF8, "application/json");
+                using var response = await client.SendAsync(request, cancellationToken);
+                if (response.IsSuccessStatusCode) return FcmSendResult.Success;
 
-            var result = response.StatusCode == HttpStatusCode.NotFound
-                ? FcmSendResult.FromNotFound(await response.Content.ReadAsStringAsync(cancellationToken))
-                : FcmSendResult.TransientFailure;
-            logger.LogWarning("FCM rejected a push notification with status {StatusCode}. Token unregistered: {Unregistered}.",
-                response.StatusCode, result.InvalidToken);
-            return result;
+                // A rejected server credential is different from an invalid
+                // recipient. Retry only this unaccepted request, never a timeout.
+                if (attempt == 0 && response.StatusCode == HttpStatusCode.Unauthorized)
+                {
+                    rejected = access;
+                    continue;
+                }
+                var result = response.StatusCode == HttpStatusCode.NotFound
+                    ? FcmSendResult.FromNotFound(await response.Content.ReadAsStringAsync(cancellationToken))
+                    : FcmSendResult.TransientFailure;
+                logger.LogWarning("FCM rejected a push notification with status {StatusCode}. Token unregistered: {Unregistered}.",
+                    response.StatusCode, result.InvalidToken);
+                return result;
+            }
+            return FcmSendResult.TransientFailure;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1041,26 +1051,27 @@ public sealed class PushNotificationService(
         return candidates.FirstOrDefault(File.Exists) ?? "";
     }
 
-    private async Task<string> GetAccessTokenAsync(FcmRuntimeConfig fcmConfig, CancellationToken cancellationToken)
+    private async Task<FcmAccess?> GetAccessTokenAsync(FcmRuntimeConfig fcmConfig, CancellationToken cancellationToken,
+        FcmAccess? rejected)
     {
         var now = DateTimeOffset.UtcNow;
         var credentialKey = $"{fcmConfig.ProjectId}:{fcmConfig.Account.ClientEmail}";
-        if (_accessTokenCredentialKey == credentialKey &&
-            !string.IsNullOrWhiteSpace(_accessToken) &&
-            _accessTokenExpiresAt > now.AddMinutes(5))
-        {
-            return _accessToken;
-        }
+        var cached = _accessToken;
+        if (cached is not null && !ReferenceEquals(cached, rejected) &&
+            cached.CredentialKey == credentialKey && cached.ExpiresAt > now) return cached;
 
         await _accessTokenLock.WaitAsync(cancellationToken);
         try
         {
             now = DateTimeOffset.UtcNow;
-            if (_accessTokenCredentialKey == credentialKey &&
-                !string.IsNullOrWhiteSpace(_accessToken) &&
-                _accessTokenExpiresAt > now.AddMinutes(5))
+            cached = _accessToken;
+            if (cached is not null && cached.CredentialKey == credentialKey && cached.ExpiresAt > now)
             {
-                return _accessToken;
+                if (!ReferenceEquals(cached, rejected)) return cached;
+                // A provider-wide authentication problem must not trigger a
+                // fresh OAuth request for every destination and retry batch.
+                if (cached.RetryAfter > now) return null;
+                _accessToken = null;
             }
 
             var assertion = CreateJwtAssertion(fcmConfig.Account, fcmConfig.Options.TokenUri, now);
@@ -1070,17 +1081,20 @@ public sealed class PushNotificationService(
                 ["assertion"] = assertion
             });
 
-            var client = httpClientFactory.CreateClient();
+            using var client = httpClientFactory.CreateClient();
             using var response = await client.PostAsync(fcmConfig.Options.TokenUri, content, cancellationToken);
             var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
             response.EnsureSuccessStatusCode();
             var token = JsonSerializer.Deserialize<OAuthTokenResponse>(responseBody, JsonOptions)
                 ?? throw new InvalidOperationException("FCM OAuth response did not include an access token.");
 
-            _accessToken = token.AccessToken;
-            _accessTokenCredentialKey = credentialKey;
-            _accessTokenExpiresAt = now.AddSeconds(Math.Max(token.ExpiresIn - 60, 60));
-            return _accessToken;
+            if (string.IsNullOrWhiteSpace(token.AccessToken) || token.ExpiresIn <= 0)
+                throw new InvalidOperationException("FCM returned an invalid OAuth token.");
+            var skew = Math.Min(360, token.ExpiresIn / 5);
+            var current = new FcmAccess(credentialKey, token.AccessToken, now.AddSeconds(token.ExpiresIn - skew),
+                rejected is null ? DateTimeOffset.MinValue : now.AddSeconds(30));
+            _accessToken = current;
+            return current;
         }
         finally
         {

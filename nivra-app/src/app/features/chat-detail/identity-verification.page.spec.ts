@@ -290,6 +290,103 @@ describe('Identity verification return and comparison', () => {
     expect(page.comparison).toBe('typed code');
   });
 
+  it('coalesces revocation and reconnect during QR generation and never publishes the old result', async () => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    spyOnProperty(navigator, 'onLine', 'get').and.returnValue(true);
+    const page = createPage();
+    const load = spyOn(page, 'loadIdentity').and.callThrough();
+    let release!: (value: string) => void;
+    let reached!: () => void;
+    const pending = new Promise<string>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { reached = resolve; });
+    let first = true;
+    spyOn<any>(page, 'qrForComparison').and.callFake(() => {
+      if (first) { first = false; reached(); return pending; }
+      return Promise.resolve('current');
+    });
+    const initial = page.loadIdentity();
+    await started;
+    other = directory('bob', 'D');
+    const newCode = (await deriveUnverifiedSafetyNumber(own, other)).display;
+    realtime.next({ type: 'device.listChanged', payload: { userId: 'bob', deviceId: 'tablet', revokedAt: '2026-12-20T01:00:00Z' } });
+    realtime.next({ type: 'reconnected', payload: null });
+    expect(load).toHaveBeenCalledTimes(1);
+    release('obsolete');
+    await initial;
+    expect(page.qr).not.toBe('obsolete');
+    expect(load).toHaveBeenCalledTimes(2);
+    await load.calls.mostRecent().returnValue;
+    expect(page.code).toBe(newCode);
+    expect(page.qr).toBe('current');
+    expect(page.loading).toBeFalse();
+    expect(page.refreshPending).toBeFalse();
+    expect(trust.confirm).not.toHaveBeenCalled();
+    expect(trust.check).not.toHaveBeenCalled();
+  });
+
+  it('checks a fresh directory after SignalR reconnect, deferring while offline or editing a code', async () => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    const online = spyOnProperty(navigator, 'onLine', 'get').and.returnValue(true);
+    const page = createPage();
+    await page.loadIdentity();
+    const load = spyOn(page, 'loadIdentity').and.callThrough();
+    online.and.returnValue(false);
+    realtime.next({ type: 'reconnected', payload: null });
+    expect(page.refreshPending).toBeTrue();
+    expect(load).not.toHaveBeenCalled();
+    online.and.returnValue(true);
+    window.dispatchEvent(new Event('online'));
+    expect(load).toHaveBeenCalledTimes(1);
+    await load.calls.mostRecent().returnValue;
+    page.updateComparison('entered by hand');
+    realtime.next({ type: 'connected', payload: null });
+    expect(page.refreshPending).toBeTrue();
+    realtime.next({ type: 'device.listChanged', payload: { userId: 'alice', deviceId: 'browser' } });
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(page.comparison).toBe('entered by hand');
+    page.updateComparison('');
+    expect(load).toHaveBeenCalledTimes(2);
+    await load.calls.mostRecent().returnValue;
+    expect(page.refreshPending).toBeFalse();
+    expect(trust.confirm).not.toHaveBeenCalled();
+  });
+
+  it('invalidates the trust write on a revocation before the comparison commits', async () => {
+    const page = createPage();
+    await page.loadIdentity();
+    page.comparison = page.code;
+    trust.confirm.and.callFake(async (_scope: string, _directory: PublicKeyDirectory, current: () => boolean) => {
+      expect(current()).toBeTrue();
+      realtime.next({ type: 'device.listChanged', payload: { userId: 'bob', revokedAt: '2026-12-20T01:00:00Z' } });
+      expect(current()).toBeFalse();
+    });
+    await page.confirm();
+    expect(trust.confirm).toHaveBeenCalledTimes(1);
+    expect(page.verified).toBeFalse();
+    expect(page.refreshPending).toBeTrue();
+    expect(page.busy).toBeFalse();
+    expect(page.comparison).toBe(page.code);
+  });
+
+  it('cannot restart a deferred refresh from a previous account on reconnection', async () => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    spyOnProperty(navigator, 'onLine', 'get').and.returnValue(true);
+    const page = createPage();
+    await page.loadIdentity();
+    page.updateComparison('entered by hand');
+    realtime.next({ type: 'device.listChanged', payload: { deviceId: 'tablet' } });
+    expect(page.refreshPending).toBeTrue();
+    const load = spyOn(page, 'loadIdentity').and.resolveTo();
+    session.set({ user: { id: 'carol', alias: 'carol' }, device: { id: 'phone' } });
+    realtime.next({ type: 'reconnected', payload: null });
+    page.updateComparison('');
+    expect(load).not.toHaveBeenCalled();
+    TestBed.flushEffects();
+    expect(page.refreshPending).toBeFalse();
+    expect(page.code).toBe('');
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
   it('uses checked ratchet proofs to reconcile a known identity while preserving its comparison date', async () => {
     const proof = { sourceDeviceId:'phone', sourceIdentity:'already-known', targetDeviceId:'browser', targetIdentity:'verified-certificate' };
     ratchet.deviceContinuities.and.resolveTo([proof]);

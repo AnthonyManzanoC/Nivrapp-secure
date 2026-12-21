@@ -21,6 +21,7 @@ describe('realtime failover and authenticated event scope', () => {
       on: (name: string, handler: (value: unknown) => void) => handlers.set(name, handler), off: (name: string) => handlers.delete(name),
       onreconnecting: jasmine.createSpy().and.callFake(handler => handlers.set('reconnecting', handler)), onreconnected: jasmine.createSpy(), onclose: jasmine.createSpy(),
       start: jasmine.createSpy('start').and.callFake(async () => { connection.state = HubConnectionState.Connected; }),
+      invoke: jasmine.createSpy('invoke').and.resolveTo([]),
       stop: jasmine.createSpy('stop').and.resolveTo() };
     build = spyOn(HubConnectionBuilder.prototype, 'build').and.returnValue(connection as HubConnection);
     TestBed.configureTestingModule({ providers: [
@@ -254,6 +255,45 @@ describe('realtime failover and authenticated event scope', () => {
     service.ngOnDestroy(); flushMicrotasks();
     tick(2000); window.dispatchEvent(new Event('online')); tick(401); flushMicrotasks();
     expect(connection.start).toHaveBeenCalledTimes(1);
+  }));
+  it('replaces a silent socket after wake without waiting for the full SignalR idle timeout', fakeAsync(() => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    connection.invoke.and.returnValue(new Promise(() => undefined));
+    void service.connect(); flushMicrotasks();
+    window.dispatchEvent(new Event('online'));
+    document.dispatchEvent(new Event('visibilitychange'));
+    tick(400);
+    expect(connection.invoke).toHaveBeenCalledOnceWith('Presence', []);
+    tick(9999);
+    expect(connection.stop).not.toHaveBeenCalled();
+    tick(2);
+    expect(connection.stop).toHaveBeenCalledTimes(1);
+    expect(connection.start).toHaveBeenCalledTimes(2);
+    expect(service.connected()).toBeTrue();
+  }));
+  it('keeps a live connection when a real event confirms activity before the wake probe returns', fakeAsync(() => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    connection.invoke.and.returnValue(new Promise(() => undefined));
+    void service.connect(); flushMicrotasks();
+    window.dispatchEvent(new Event('online')); tick(400);
+    handlers.get('message.received')!({ id: 'fresh' });
+    tick(20000);
+    expect(connection.invoke).toHaveBeenCalledTimes(1);
+    expect(connection.stop).not.toHaveBeenCalled();
+    expect(connection.start).toHaveBeenCalledTimes(1);
+  }));
+  it('never carries a pending wake or a stalled probe across an explicit disconnect', fakeAsync(() => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    void service.connect(); flushMicrotasks();
+    window.dispatchEvent(new Event('online'));
+    void service.disconnect(); flushMicrotasks(); tick(500);
+    expect(connection.start).toHaveBeenCalledTimes(1);
+    connection.invoke.and.returnValue(new Promise(() => undefined));
+    void service.connect(); flushMicrotasks();
+    window.dispatchEvent(new Event('online')); tick(400);
+    expect(connection.invoke).toHaveBeenCalledTimes(1);
+    void service.disconnect(); flushMicrotasks(); tick(20000);
+    expect(connection.start).toHaveBeenCalledTimes(2);
   }));
   it('forwards account app lock revisions only in the authenticated connection scope', async () => {
     await service.connect();

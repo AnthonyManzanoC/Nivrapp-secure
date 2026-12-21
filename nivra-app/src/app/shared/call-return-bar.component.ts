@@ -4,10 +4,7 @@ import { IonIcon } from '@ionic/angular/standalone';
 import { CallsService } from '../core/services/calls.service';
 import { TranslatePipe } from '../core/pipes/translate.pipe';
 
-export function globalCallReturnVisible(context: { url: string; authenticated: boolean; locked: boolean; active: boolean; phase: string }): boolean {
-  return context.authenticated && !context.locked && context.active && !['idle', 'ringing'].includes(context.phase)
-    && !/^\/app(?:\/|[?#]|$)/.test(context.url);
-}
+export { globalCallReturnVisible } from './call-return-visibility';
 
 /** One return surface shared by the shell and routes outside it. */
 @Component({

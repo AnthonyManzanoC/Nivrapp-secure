@@ -1167,7 +1167,11 @@ ion-popover.attachment-popover::part(content) {
 
 .composer-storage-warning ion-button {
   flex-shrink: 0;
+  min-height: 44px;
 }
+
+.composer-storage-warning .composer-error { min-width: 0; padding-block: 8px; overflow-wrap: anywhere; }
+.composer-storage-warning ion-spinner { width: 16px; height: 16px; margin-inline-end: 6px; }
 
 .composer-error {
   margin: 0;
@@ -2151,7 +2155,20 @@ ion-modal.private-chat-modal::part(content) { max-height: 90dvh; overflow: auto;
   color:var(--nivra-muted); font-size:12px; line-height:1.45;
 }
 .contact-identity-pending { margin-inline-end: 3px; vertical-align: -.15em; color: var(--nivra-amber); }
-.queued-text-status { margin:0; padding:10px 14px; border-top:1px solid var(--nivra-line); background:var(--nivra-panel-solid); color:var(--nivra-muted); font-size:12px; line-height:1.5; }
+.queued-text-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  padding: 8px 14px;
+  border-block-start: 1px solid var(--nivra-line);
+  background: var(--nivra-panel-solid);
+  color: var(--nivra-muted);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.queued-text-status ion-icon { flex: none; margin-top: 1px; font-size: 16px; color: var(--nivra-brand-2); }
 .incognito-confirm { max-width:520px;margin:auto;padding:32px 24px;color:var(--nivra-text);background:var(--nivra-panel-solid);border-radius:24px; }
 .incognito-confirm > ion-icon { font-size:32px;color:var(--nivra-brand-2); }
 .incognito-confirm h2 { margin:14px 0;font-size:25px; }

@@ -1607,5 +1607,9 @@
   "SCHEDULE.WHEN": "Local date and time",
   "SCHEDULE.TTL": "The chosen expiry starts when its first send is prepared, not when you schedule it.",
   "SCHEDULE.CONFIRM": "Save schedule",
-  "SCHEDULE.SAVED": "Message scheduled on this device."
+  "SCHEDULE.SAVED": "Message scheduled on this device.",
+  "IDENTITY.UPDATE_PENDING": "Verification pending",
+  "IDENTITY.UPDATE_PENDING_COPY": "Comparing will check the current keys. You can also refresh the QR code and start over.",
+  "IDENTITY.REFRESH_QR": "Refresh QR code and restart comparison",
+  "LAUNCH.CONNECTION_ERROR": "Messaging could not start."
 }

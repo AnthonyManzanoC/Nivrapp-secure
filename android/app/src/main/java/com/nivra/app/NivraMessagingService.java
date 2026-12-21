@@ -38,8 +38,10 @@ public class NivraMessagingService extends MessagingService {
 
     @Override
     public void onDeletedMessages() {
-        // FCM does not identify the discarded conversations. Reconcile the active
-        // session now if visible. Standard resume/bootstrap performs the same sync otherwise.
+        // No WebView is guaranteed to exist after a long idle period. Reconcile
+        // the routing token without showing an invented message or a stale call.
+        try { NivraNativePushRegistration.queueTokenRepair(this); }
+        catch (IllegalStateException unavailable) { /* The periodic worker remains the fallback. */ }
         NivraNativePlugin.publishPushMessagesDeleted(this);
     }
 

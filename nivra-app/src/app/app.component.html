@@ -2,17 +2,25 @@
   @if (accountView.ready()) {
   <ion-router-outlet [attr.inert]="appLock.isContentLocked() || dailyLaunch.visible() ? '' : null"></ion-router-outlet>
   @if (showCallBanner()) {
-    <app-call-return-bar class="floating" />
+    @defer (on immediate) { <app-call-return-bar class="floating" /> }
   }
-  <app-history-approval-dialog />
-  <app-android-update-dialog />
-  <app-desktop-update-dialog />
+  @defer (when messagingReady()) { <app-history-approval-dialog /> }
+  @if (messagingUnavailable() && !appLock.isContentLocked()) {
+    <div class="messaging-retry" role="alert">
+      <span>{{ 'LAUNCH.CONNECTION_ERROR' | translate:'No se pudo iniciar la mensajería.' }}</span>
+      <button type="button" (click)="retryMessaging()">{{ 'COMMON.RETRY' | translate:'Reintentar' }}</button>
+    </div>
+  }
+  @defer (when androidUpdates.show()) { <app-android-update-dialog /> }
+  @defer (when desktopUpdates.show()) { <app-desktop-update-dialog /> }
+  @defer (when showWebUpdate()) {
   <ion-toast
     [isOpen]="showWebUpdate()"
     [message]="'UPDATE.WEB_READY' | translate:'Hay una actualización de Nivra disponible.'"
     [buttons]="webUpdateButtons()" [duration]="10000" position="top"
     (didDismiss)="dismissWebUpdate($event.detail.role)">
   </ion-toast>
+  }
   @if (dailyLaunch.visible()) {
     <div class="daily-launch" role="status" aria-live="polite" aria-atomic="true">
       <div class="daily-launch-brand">

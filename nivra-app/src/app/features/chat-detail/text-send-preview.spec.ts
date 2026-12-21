@@ -23,6 +23,7 @@ describe('Nonblocking durable text composer', () => {
       textOutbox: { enqueue, forConversation: () => pending(), retry: jasmine.createSpy().and.resolveTo(), discard: jasmine.createSpy().and.resolveTo(),
         isRetiring: TextOutboxService.prototype.isRetiring, failureMessage: () => 'Caducado' },
       privateChatLocked: locked, composerGeneration: 0, destroyed: false, sending: false, textSaving: false, textQueueError: '', draft: ' Hola ', attachmentError: '',
+      recoveringTextIds: new Set<string>(),
       canSendMessages: () => true, isBlocked: () => false, currentPolicy: () => ({ ttlSeconds: null }),
       scrollBottom: jasmine.createSpy(), tr: (_key: string, fallback: string) => fallback,
     });
@@ -90,6 +91,34 @@ describe('Nonblocking durable text composer', () => {
     expect(h.page.failedTextAttempt()?.text).toBe('Hola');
     h.page.draft = 'Siguiente'; await h.page.send(); expect(h.enqueue).toHaveBeenCalledTimes(2);
     await h.page.retryFailedText(); expect(h.page.textOutbox.retry).toHaveBeenCalledWith(h.pending()[0].id);
+  });
+  it('serializes retry and discard for one message without freezing new sends', async () => {
+    const h = harness(); await h.page.send();
+    h.pending.update(rows => rows.map(row => ({ ...row, blocked: true })));
+    let finish!: () => void;
+    h.page.textOutbox.retry.and.returnValue(new Promise<void>(resolve => finish = resolve));
+    const retry = h.page.retryFailedText();
+    await h.page.retryFailedText(); await h.page.discardFailedText();
+    expect(h.page.textOutbox.retry).toHaveBeenCalledTimes(1);
+    expect(h.page.textOutbox.discard).not.toHaveBeenCalled();
+    h.page.draft = 'Siguiente'; await h.page.send();
+    expect(h.enqueue).toHaveBeenCalledTimes(2);
+    finish(); await retry;
+    expect(h.page.recoveringTextIds.size).toBe(0);
+  });
+  it('ignores a late discard failure after switching accounts and releases the recovery guard', async () => {
+    const h = harness(); await h.page.send();
+    h.pending.update(rows => rows.map(row => ({ ...row, blocked: true })));
+    let fail!: (error: Error) => void;
+    h.page.textOutbox.discard.and.returnValue(new Promise<void>((_, reject) => fail = reject));
+    const discard = h.page.discardFailedText();
+    await h.page.retryFailedText();
+    expect(h.page.textOutbox.retry).not.toHaveBeenCalled();
+    h.session.set({ user: { id: 'b' }, device: { id: 'phone-b' } });
+    h.page.textQueueError = 'Otro aviso';
+    fail(new Error('Error anterior')); await discard;
+    expect(h.page.textQueueError).toBe('Otro aviso');
+    expect(h.page.recoveringTextIds.size).toBe(0);
   });
   it('hides expired text and its resend actions while keeping the draft available', async () => {
     const h = harness(); await h.page.send();

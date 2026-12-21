@@ -9,7 +9,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.util.function.Function;
+import java.util.function.BiFunction;
 
 public final class NivraPushRegistrationWorker extends Worker {
     enum Renewal { COMPLETE, ALTERNATE, PROVIDER_UNAVAILABLE, RETRY_LATER }
@@ -34,17 +34,20 @@ public final class NivraPushRegistrationWorker extends Worker {
 
     private boolean renewAccount(Context context, JSONObject session, String token) {
         String fingerprint = session.optString("clusterFingerprint");
-        return needsRetry(session.optString("apiBaseUrl"), origin -> {
+        return needsRetry(session.optString("apiBaseUrl"), getRunAttemptCount(), (origin, readTimeoutMs) -> {
             if (isStopped() || !NivraNativePushRegistration.isCurrent(context, session, token)) return Renewal.COMPLETE;
-            if (!NivraApiFailover.probe(origin, fingerprint)) return Renewal.ALTERNATE;
+            if (!NivraApiFailover.probe(origin, fingerprint, readTimeoutMs)) return Renewal.ALTERNATE;
             return renew(context, session, token, origin);
         });
     }
 
-    static boolean needsRetry(String savedOrigin, Function<String, Renewal> attempt) {
+    static boolean needsRetry(String savedOrigin, int runAttemptCount, BiFunction<String, Integer, Renewal> attempt) {
         String[] origins = NivraApiFailover.recoveryOrigins(savedOrigin);
-        for (String origin : origins) {
-            Renewal result = attempt.apply(origin);
+        for (int i = 0; i < origins.length; i++) {
+            // Give a healthy standby an early chance. If both nodes were cold,
+            // the next WorkManager pass allows either one its full wake-up time.
+            boolean firstChoice = i == 0 && origins.length > 1 && runAttemptCount == 0;
+            Renewal result = attempt.apply(origins[i], firstChoice ? 8_000 : 45_000);
             if (result == Renewal.COMPLETE) return false;
             if (result == Renewal.RETRY_LATER) return true;
             // An accepted membership with FCM disabled may still be served by

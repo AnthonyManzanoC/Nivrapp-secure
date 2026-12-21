@@ -154,4 +154,5 @@ Check(!RetiresToken("""{"error":{"status":"NOT_FOUND","message":"Requested entit
     "a missing project, unrelated detail or provider outage preserves valid device registrations for retry");
 Check(!RetiresToken("<html>NOT_FOUND</html>") && !RetiresToken("""{"error":{"details":[null,{"@type":12}]}}"""),
     "nonstandard gateway responses cannot retire a registered phone");
+await FcmRecoveryChecks.RunAsync(Check);
 Console.WriteLine($"{checks} push checks passed.");

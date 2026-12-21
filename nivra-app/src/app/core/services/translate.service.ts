@@ -38,10 +38,8 @@ export class TranslateService {
     const version = ++this.requestVersion;
     this.pendingLanguage = normalized;
     try {
-      const [fallbackTerms, terms] = await Promise.all([
-        this.loadTerms('es'),
-        this.loadTerms(normalized),
-      ]);
+      const fallback = this.loadTerms('es');
+      const [fallbackTerms, terms] = await Promise.all([fallback, normalized === 'es' ? fallback : this.loadTerms(normalized)]);
       if (version !== this.requestVersion || normalized !== this.normalizeLanguage(this.currentLanguage())) return;
       this.fallbackTerms.set(fallbackTerms);
       this.loadedTerms.set(terms);

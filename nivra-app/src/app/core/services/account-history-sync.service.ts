@@ -57,7 +57,7 @@ export class AccountHistorySyncService implements OnDestroy {
   private restoreLatestOnWake = true;
   private readonly remoteHistory = this.signalr.events$.subscribe(event => {
     if (event.type === 'account.historyUpdated') this.requestRemoteRestore(event.payload);
-    if (event.type === 'reconnected') this.wake();
+    if (event.type === 'connected' || event.type === 'reconnected') this.onRealtimeConnected();
   });
   private readonly subscription=this.history.messagesStored$.subscribe(event=>{
     const session=this.auth.session();
@@ -106,6 +106,15 @@ export class AccountHistorySyncService implements OnDestroy {
     }
     void this.pump();
     this.scheduleRemoteRestore();
+  }
+
+  private onRealtimeConnected(): void {
+    if (!this.auth.session() || this.lock.isContentLocked()) return;
+    this.syncScope();
+    // A replacement hub emits "connected", even if the previous socket was
+    // lost during sleep. A scan taken before the join cannot cover that gap.
+    if (this.lastRestoreAt) this.remoteRestoreRequested = true;
+    this.resume();
   }
 
   ngOnDestroy():void{
@@ -239,12 +248,14 @@ export class AccountHistorySyncService implements OnDestroy {
             throw error;
           }
           owner.assert();
-          this.restoreLatestOnWake = false;
+          this.restoreLatestOnWake = this.remoteRestoreRequested && !this.recentRemoteIds.size;
           this.restoreComplete = restored;
           this.nextRestoreAt = Date.now() + (restored ? MINUTE : REALTIME_RESTORE_INTERVAL);
           if (!restored || this.recentRemoteIds.size) this.remoteRestoreRequested = true;
         }
-        if (captureDue) await this.capture(owner, !freshlyRegistered);
+        // messagesStored$ can fire while restore is awaiting a page. Its pump
+        // joined this run, so drain new work before releasing the account lock.
+        if (captureDue || this.queued.size) await this.capture(owner, !freshlyRegistered);
         owner.assert();
         this.state.set((this.restoreComplete || noPriorHistory) && !this.remoteRestoreRequested
           && this.scans.every(scan => scan.complete) && !this.queued.size ? 'ready' : 'syncing');

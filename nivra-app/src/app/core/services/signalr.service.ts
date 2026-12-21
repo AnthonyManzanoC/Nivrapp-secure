@@ -27,8 +27,12 @@ export class SignalrService implements OnDestroy {
   private reconnectAttempt = 0;
   private wakeTimer: number | null = null;
   private lastWakeAt = 0;
+  private wakeProbe: { connection: HubConnection; timer: number } | null = null;
   private readonly wake = () => this.scheduleNetworkWake();
-  private readonly visible = () => { if (document.visibilityState !== 'hidden') this.scheduleNetworkWake(); };
+  private readonly visible = () => {
+    if (document.visibilityState !== 'hidden') this.scheduleNetworkWake();
+    else this.cancelWakeProbe();
+  };
 
   readonly connectionState = signal<HubConnectionState>(HubConnectionState.Disconnected);
   readonly connected = computed(() => this.connectionState() === HubConnectionState.Connected);
@@ -101,8 +105,12 @@ export class SignalrService implements OnDestroy {
 
   async disconnect(options: { clearReconnect?: boolean } = {}): Promise<void> {
     const generation = ++this.connectionGeneration;
+    this.cancelWakeProbe();
     if (options.clearReconnect !== false) {
       this.clearReconnectTimer();
+      if (this.wakeTimer !== null) window.clearTimeout(this.wakeTimer);
+      this.wakeTimer = null;
+      this.lastWakeAt = 0;
     }
     const connection = this.connection;
     this.connection = null;
@@ -321,7 +329,11 @@ export class SignalrService implements OnDestroy {
     const scope = this.activeScope();
     const endpoint = this.api.url('/hubs/realtime');
     const current = () => this.connection === connection && !!scope && this.activeScope() === scope;
-    const forward = (type: string) => (payload: unknown) => { if (current()) this.events$.next({ type, payload }); };
+    const forward = (type: string) => (payload: unknown) => {
+      if (!current()) return;
+      this.cancelWakeProbe(connection);
+      this.events$.next({ type, payload });
+    };
     [
       'message.received',
       'account.historyUpdated',
@@ -382,6 +394,7 @@ export class SignalrService implements OnDestroy {
 
     connection.onreconnecting(error => {
       if (!current()) return;
+      this.cancelWakeProbe(connection);
       this.connectionState.set(HubConnectionState.Reconnecting);
       const status = (error as { statusCode?: number })?.statusCode;
       if (status === undefined || [0, 502, 503, 504].includes(status)) {
@@ -391,6 +404,7 @@ export class SignalrService implements OnDestroy {
     });
     connection.onreconnected(() => {
       if (!current()) return;
+      this.cancelWakeProbe(connection);
       this.clearReconnectTimer();
       this.reconnectAttempt = 0;
       this.connectionState.set(HubConnectionState.Connected);
@@ -398,6 +412,7 @@ export class SignalrService implements OnDestroy {
     });
     connection.onclose(() => {
       if (current()) {
+        this.cancelWakeProbe(connection);
         this.connectionState.set(HubConnectionState.Disconnected);
         this.scheduleReconnect();
       }
@@ -481,13 +496,45 @@ export class SignalrService implements OnDestroy {
   private scheduleNetworkWake(): void {
     if (this.wakeTimer !== null || !this.auth.accessToken() || !this.network.onlineHint()) return;
     if (Date.now() - this.lastWakeAt < 2000) return;
+    const scope = this.activeScope();
     this.wakeTimer = window.setTimeout(() => {
       this.wakeTimer = null;
+      if (!scope || scope !== this.activeScope()) return;
       this.lastWakeAt = Date.now();
       if (!this.auth.accessToken() || !this.network.onlineHint()) return;
       this.clearReconnectTimer();
-      void this.connect();
+      const connection = this.connection;
+      if (connection?.state === HubConnectionState.Connected && this.connectionScope === scope) {
+        this.checkAwakeConnection(connection, scope);
+      } else {
+        void this.connect().catch(() => undefined);
+      }
     }, 400);
+  }
+
+  private cancelWakeProbe(connection?: HubConnection): void {
+    if (!this.wakeProbe || (connection && this.wakeProbe.connection !== connection)) return;
+    window.clearTimeout(this.wakeProbe.timer);
+    this.wakeProbe = null;
+  }
+
+  private checkAwakeConnection(connection: HubConnection, scope: string): void {
+    // Android and suspended tabs can retain a Connected socket that no longer
+    // receives packets. Presence([]) is an authenticated, database-free round trip.
+    if (this.wakeProbe || document.visibilityState === 'hidden') return;
+    const probe = { connection, timer: window.setTimeout(() => {
+      if (this.wakeProbe !== probe) return;
+      this.wakeProbe = null;
+      if (connection !== this.connection || scope !== this.activeScope() ||
+          connection.state !== HubConnectionState.Connected || !this.network.onlineHint() ||
+          document.visibilityState === 'hidden') return;
+      void this.reconnectForEndpointChange().catch(() => undefined);
+    }, this.network.probeTimeoutMs() * 2) };
+    this.wakeProbe = probe;
+    // A hub error is also a response. Only total silence justifies replacing
+    // an established connection. A late reply cannot cancel a newer probe.
+    const answered = () => { if (this.wakeProbe === probe) this.cancelWakeProbe(connection); };
+    void connection.invoke('Presence', []).then(answered, answered);
   }
 
   private clearReconnectTimer(): void {

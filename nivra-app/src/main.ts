@@ -1,6 +1,5 @@
 import { RouteReuseStrategy, provideRouter, withHashLocation } from '@angular/router';
 import { bootstrapApplication } from '@angular/platform-browser';
-import { provideAnimations } from '@angular/platform-browser/animations';
 import { provideHttpClient, withInterceptors } from '@angular/common/http';
 import { IonicRouteStrategy, provideIonicAngular } from '@ionic/angular/standalone';
 
@@ -18,7 +17,6 @@ bootstrapApplication(AppComponent, {
     provideRouter(routes, ...(location.protocol === 'file:' ? [withHashLocation()] : [])),
     provideHttpClient(withInterceptors([authInterceptor, apiFailoverInterceptor])),
     provideAppInitializer(() => { void inject(ApiEndpointPool).prepare(); }),
-    provideAnimations(),
   ],
 })
   .catch((error) => console.error(error));

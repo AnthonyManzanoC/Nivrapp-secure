@@ -367,6 +367,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   sending = false;
   textSaving = false;
   textQueueError = '';
+  readonly recoveringTextIds = new Set<string>();
   downloadingId: string | null = null;
   attachmentError = '';
   actionMessageId: string | null = null;
@@ -683,8 +684,8 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     this.routeSub.add(this.realtime.events$.subscribe(event => {
       if (event.type === 'connected' || event.type === 'reconnected') void this.reviewContactTrust();
       if (event.type !== 'device.listChanged') return;
-      const certified = event.payload as { userId?: unknown; identityCertified?: boolean } | undefined;
-      if (certified?.identityCertified === true && typeof certified.userId === 'string' && certified.userId) {
+      const certified = event.payload as { userId?: unknown; identityCertified?: boolean; revokedAt?: string } | undefined;
+      if ((certified?.identityCertified === true || certified?.revokedAt) && typeof certified.userId === 'string' && certified.userId) {
         void this.reviewContactTrust(certified.userId);
       }
     }));
@@ -913,29 +914,25 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     return entry && (!entry.blocked || this.textOutbox.isRetiring(entry)) ? this.textOutbox.failureMessage(entry) : '';
   }
 
-  async retryFailedText(): Promise<void> {
-    const attempt = this.failedTextAttempt();
-    const conversation = this.conversation();
-    if (!attempt || !conversation || this.sending || this.isBlocked() || !this.canSendMessages()) return;
-    this.textQueueError = '';
-    try { await this.textOutbox.retry(attempt.message.id); }
-    catch (error) {
-      if (this.composerContextCurrent(conversation.id, attempt.userId, attempt.deviceId, attempt.generation)) {
-        this.textQueueError = error instanceof Error ? error.message : 'No se pudo reintentar el mensaje pendiente.';
-      }
-    }
-  }
+  retryFailedText(): Promise<void> { return this.recoverFailedText('retry'); }
+  discardFailedText(): Promise<void> { return this.recoverFailedText('discard'); }
 
-  async discardFailedText(): Promise<void> {
-    if (this.sending) return;
+  private async recoverFailedText(action: 'retry' | 'discard'): Promise<void> {
     const attempt = this.failedTextAttempt();
-    if (!attempt) return;
+    if (!attempt || this.sending || this.recoveringTextIds.has(attempt.message.id)) return;
+    if (action === 'retry' && (this.isBlocked() || !this.canSendMessages())) return;
+    const { id, conversationId } = attempt.message;
+    this.recoveringTextIds.add(id);
     this.textQueueError = '';
-    try { await this.textOutbox.discard(attempt.message.id); }
-    catch (error) {
-      if (this.composerContextCurrent(attempt.message.conversationId, attempt.userId, attempt.deviceId, attempt.generation)) {
-        this.textQueueError = error instanceof Error ? error.message : 'No se pudo eliminar el mensaje pendiente.';
+    try {
+      await this.textOutbox[action](id);
+    } catch (error) {
+      if (this.composerContextCurrent(conversationId, attempt.userId, attempt.deviceId, attempt.generation)) {
+        this.textQueueError = error instanceof Error ? error.message : action === 'retry'
+          ? 'No se pudo reintentar el mensaje pendiente.' : 'No se pudo eliminar el mensaje pendiente.';
       }
+    } finally {
+      this.recoveringTextIds.delete(id);
     }
   }
 

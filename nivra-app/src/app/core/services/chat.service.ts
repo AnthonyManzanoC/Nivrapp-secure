@@ -260,6 +260,7 @@ export class ChatService implements OnDestroy {
   readonly syncError = signal('');
   readonly lastSyncedAt = signal<number | null>(null);
   private remoteIndexRevision = 0;
+  private pendingInboxStates = new Map<string, ConversationInboxState>();
   readonly uploading = signal(false);
   readonly uploadStatus = signal('');
   readonly selectedConversationId = signal<string | null>(this.initialSelectedConversationId());
@@ -397,9 +398,10 @@ export class ChatService implements OnDestroy {
         void this.handleRealtimeConnected().catch(() => undefined);
       }
       if (event.type === 'device.listChanged') {
-        this.invalidateKeyDirectories();
-        this.auth.invalidateDeviceIdentity();
-        void this.syncMissedMessages();
+        const owner = (event.payload as { userId?: string } | undefined)?.userId;
+        this.invalidateKeyDirectories(owner ? [owner] : undefined);
+        if (!owner || owner === this.auth.session()?.user.id) this.auth.invalidateDeviceIdentity();
+        void this.syncMissedMessages().catch(() => undefined);
       }
     });
 
@@ -789,6 +791,15 @@ export class ChatService implements OnDestroy {
 
   private async handleRealtimeConnected(): Promise<void> {
     this.invalidateKeyDirectories();
+    // A request already underway may have taken its snapshot before SignalR
+    // rejoined. Finish that work, then cover the gap with one shared scan.
+    const pending = [this.resumeSyncInFlight, this.messageSyncInFlight].filter(Boolean);
+    if (pending.length) {
+      const generation = this.messageLoadGeneration;
+      const context = this.captureSendContext();
+      await Promise.allSettled(pending);
+      if (generation !== this.messageLoadGeneration || !this.isSendContextCurrent(context)) return;
+    }
     await this.resumeSoftSync();
   }
 
@@ -1949,7 +1960,19 @@ export class ChatService implements OnDestroy {
   private applyConversationInboxState(conversationId: string, state: unknown): boolean {
     if (!this.validConversationInboxState(state)) return false;
     const conversation = this.conversations().find(item => item.id === conversationId);
-    if (!conversation || state.revision <= (conversation.inboxState?.revision ?? -1)) return false;
+    if (!conversation) {
+      // A linked device can mark a newly created chat read before its row
+      // arrives here. Preserve the newest revision, including false.
+      const userId = this.auth.session()?.user.id;
+      if (!userId) return false;
+      const key = JSON.stringify([userId, conversationId]);
+      const pending = this.pendingInboxStates ??= new Map<string, ConversationInboxState>();
+      if (state.revision <= (pending.get(key)?.revision ?? -1)) return false;
+      pending.set(key, { markedUnread: state.markedUnread, revision: state.revision });
+      if (pending.size > 256) pending.delete(pending.keys().next().value!);
+      return true;
+    }
+    if (state.revision <= (conversation.inboxState?.revision ?? -1)) return false;
     const next = { ...conversation, inboxState: { markedUnread: state.markedUnread, revision: state.revision } };
     this.conversations.update(items => items.map(item => item.id === conversationId ? next : item));
     const accountKey = this.localAccountKey();
@@ -4684,8 +4707,15 @@ export class ChatService implements OnDestroy {
     const muted = this.readConversationFlag('muted');
     const now = new Date().toISOString();
     const current = new Map(this.conversations().map(item => [item.id, item.inboxState]));
+    const userId = this.pendingInboxStates?.size ? this.auth.session()?.user.id : null;
     return conversations.map((conversation) => {
-      const saved = current.get(conversation.id);
+      let saved = current.get(conversation.id);
+      if (userId) {
+        const key = JSON.stringify([userId, conversation.id]);
+        const pending = this.pendingInboxStates.get(key);
+        if (pending && pending.revision > (saved?.revision ?? -1)) saved = pending;
+        this.pendingInboxStates.delete(key);
+      }
       const incoming = conversation.inboxState;
       const inboxState = this.validConversationInboxState(incoming) && incoming.revision > (saved?.revision ?? -1)
         ? incoming : saved;
@@ -4854,6 +4884,7 @@ export class ChatService implements OnDestroy {
     this.directories.clear();
     this.readReceiptSentIds.clear();
     this.accountReadEvidence?.clear();
+    this.pendingInboxStates?.clear();
     this.pendingPublicReceipts?.clear();
     this.pendingReactionsByMessageId.clear();
     this.pendingReactionSends.clear();

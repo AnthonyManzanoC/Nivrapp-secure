@@ -89,6 +89,34 @@ describe('live chat list refresh', () => {
     expect(service.syncError()).toBe('');
   });
 
+  it('covers the gap after a pre-reconnection HTTP snapshot, coalescing simultaneous connection events', async () => {
+    const service = harness();
+    service.invalidateKeyDirectories = jasmine.createSpy();
+    const response = new Subject<any[]>();
+    service.api.get.and.returnValues(response, of([conversation(), conversation('arrived-while-offline')]));
+    const before = service.resumeSoftSync();
+    for (let index = 0; index < 8; index++) await Promise.resolve();
+    const first = service.handleRealtimeConnected(), second = service.handleRealtimeConnected();
+    expect(service.api.get).toHaveBeenCalledTimes(1);
+    response.next([conversation()]); response.complete();
+    await Promise.all([before, first, second]);
+    expect(service.api.get).toHaveBeenCalledTimes(2);
+    expect(service.syncMissedMessages).toHaveBeenCalledTimes(2);
+    expect(service.conversations().map((row: any) => row.id)).toContain('arrived-while-offline');
+  });
+
+  it('drops a reconnect recovery queued against a different session', async () => {
+    const service = harness();
+    service.invalidateKeyDirectories = jasmine.createSpy();
+    const pending = deferred<boolean>();
+    service.messageSyncInFlight = pending.promise;
+    const recovery = service.handleRealtimeConnected();
+    service.auth.session.set(session('other-phone'));
+    pending.resolve(true);
+    await recovery;
+    expect(service.api.get).not.toHaveBeenCalled();
+  });
+
   it('keeps readable chats visible and leaves a retryable status after an actual background failure', async () => {
     const service = harness(); service.syncMissedMessages.and.resolveTo(false);
     await expectAsync(service.resumeSoftSync()).toBeRejected();

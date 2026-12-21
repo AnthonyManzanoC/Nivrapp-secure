@@ -18,6 +18,51 @@ describe('automatic account history recovery boundaries',()=>{
     service=Object.assign(Object.create(AccountHistorySyncService.prototype),{auth:{session,sessionGeneration:generation},lock:{isContentLocked:()=>false,lockCycle},identity,archive,history,api,network:{readTimeoutMs:()=>30_000},
       running:null,scope:'alice-web',scans:[],scanPrepared:true,scanAt:Date.now(),queued:new Map(),uploaded:new Set(),retryAt:0,nextRestoreAt:0,restoreComplete:false,remoteRestoreRequested:false,recentRemoteIds:new Set<string>(),remoteRestoreTimer:null,lastRestoreAt:0,state:signal('idle')});
   });
+  it('coalesces replacement hub events into one follow-up scan even when the prior snapshot is still running', fakeAsync(() => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    const scope = service.syncScope();
+    service.lastRestoreAt = Date.now();
+    service.running = { scope };
+    service.nextRestoreAt = Date.now() + 60_000;
+    spyOn(service, 'pump').and.resolveTo();
+    service.onRealtimeConnected();
+    service.onRealtimeConnected();
+    expect(service.remoteRestoreRequested).toBeTrue();
+    expect(service.remoteRestoreTimer).toBeNull();
+    service.running = null;
+    service.pump.calls.reset();
+    service.scheduleRemoteRestore();
+    tick(2499);
+    expect(service.pump).not.toHaveBeenCalled();
+    tick(1);
+    expect(service.pump).toHaveBeenCalledTimes(1);
+    expect(service.nextRestoreAt).toBe(0);
+  }));
+
+  it('archives a sibling-bound photo saved during a background read in that same turn, once', async () => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    service.syncScope();
+    service.scanPrepared = true;
+    service.scanAt = Date.now();
+    const photo = { ...message, payload: { type:'file', fileId:'test_id', fileMime:'image/png', text:'Foto' } };
+    const page = new Subject<any>();
+    api.get.and.returnValue(page);
+    const running = service.pump();
+    for (let turn = 0; turn < 30 && !api.get.calls.any(); turn++) await new Promise(done => setTimeout(done, 5));
+    expect(api.get).toHaveBeenCalledTimes(1);
+    service.queued.set(photo.id, photo);
+    await service.pump();
+    expect(api.post).not.toHaveBeenCalled();
+    page.next({ messages: [], next: '0', hasMore: false }); page.complete();
+    await running;
+    await service.pump();
+    expect(identity.sealHistory).toHaveBeenCalledOnceWith(photo);
+    expect(api.post).toHaveBeenCalledOnceWith('/account/history-sync', { messages: [{ messageId: photo.id }] });
+    expect(service.queued.size).toBe(0);
+    expect(service.uploaded.has(photo.id)).toBeTrue();
+    expect(service.state()).toBe('ready');
+  });
+
   it('merges repeated hints from trusted sibling sessions and waits for the bounded restore interval', fakeAsync(() => {
     service.syncScope();
     service.nextRestoreAt = Date.now() + 60_000;

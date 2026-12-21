@@ -115,6 +115,8 @@ export class HistoryDeviceSyncService implements OnDestroy {
     });
     this.realtime.events$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(event => {
       if (event.type === 'device.listChanged') {
+        const owner = (event.payload as { userId?: string } | undefined)?.userId;
+        if (owner && owner !== this.auth.session()?.user.id) return;
         this.invalidateSourcePreference();
       }
       if (['connected', 'reconnected', 'history.requested', 'history.available', 'device.listChanged'].includes(event.type)) void this.pump();

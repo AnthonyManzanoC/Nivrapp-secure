@@ -317,6 +317,7 @@ await MessagePushChecks.Run(app.Services);
 await MessageDeliveryChecks.Run(app,tokens);
 await MessageCursorChecks.Run(app, tokens, args.Contains("--measure-sync"));
 await ConversationInboxChecks.Run(app, tokens);
+await DeviceRevocationChecks.Run(app, tokens);
 await CommunityChecks.Run(app,tokens);
 await GroupConversationChecks.Run(app, tokens);
 await GroupHistoryChecks.Run(app, tokens);

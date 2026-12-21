@@ -486,19 +486,29 @@
         <p class="composer-error" role="status">{{ queueWarning }}</p>
         @if (textOutbox.needsStorageRecovery()) {
           <ion-button fill="clear" size="small" [disabled]="textOutbox.recoveringStorage()"
-            (click)="textOutbox.recoverStorage()">{{ textOutbox.recoveringStorage() ? 'Comprobando…' : 'Reintentar' }}</ion-button>
+            [attr.aria-busy]="textOutbox.recoveringStorage()" (click)="textOutbox.recoverStorage()">
+            @if (textOutbox.recoveringStorage()) {
+              <ion-spinner name="crescent" aria-hidden="true" /> Comprobando…
+            } @else {
+              {{ 'COMMON.RETRY' | translate:'Reintentar' }}
+            }
+          </ion-button>
         }
       </div>
     } @else if (textQueueError) {
       <p class="composer-error" role="alert">{{ textQueueError }}</p>
     }
     @if (failedTextAttempt(); as failed) {
-      <app-failed-text-send [text]="failed.text" [reason]="textOutbox.failureMessage(failed.message)" [busy]="sending"
+      <app-failed-text-send [text]="failed.text" [reason]="textOutbox.failureMessage(failed.message)"
+        [busy]="sending || recoveringTextIds.has(failed.message.id)"
         [retryDisabled]="sending || isBlocked() || !canSendMessages()"
         (retry)="retryFailedText()" (discard)="discardFailedText()" />
     }
     @if (pendingTextStatus(); as pendingStatus) {
-      <p class="queued-text-status" role="status" aria-live="polite">{{ pendingStatus }}</p>
+      <p class="queued-text-status" role="status" aria-atomic="true">
+        <ion-icon name="time-outline" aria-hidden="true" />
+        <span>{{ pendingStatus }}</span>
+      </p>
     }
     @if (identityChanged()) {
       <app-chat-identity-change-notice [disabled]="sending || profileActionBusy" (verify)="verifyIdentity()" />

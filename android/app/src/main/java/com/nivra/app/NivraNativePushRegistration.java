@@ -11,6 +11,7 @@ import android.util.Base64;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.work.BackoffPolicy;
 import androidx.work.Constraints;
+import androidx.work.Data;
 import androidx.work.ExistingWorkPolicy;
 import androidx.work.ExistingPeriodicWorkPolicy;
 import androidx.work.NetworkType;
@@ -426,17 +427,21 @@ final class NivraNativePushRegistration {
     static synchronized long beginTokenLookup() { return tokenOrder.begin(); }
 
     private static void observeToken(Context context, String token, long observation) {
-        try { reconcileObservedToken(context, token, observation); }
+        try { reconcileObservedToken(context, token, observation, false); }
         catch (Exception unavailable) { queueTokenRepair(context); }
     }
 
-    static synchronized void reconcileObservedToken(Context context, String token, long observation) throws Exception {
+    static synchronized void reconcileObservedToken(Context context, String token, long observation, boolean forceRenewal) throws Exception {
         if (token == null || token.trim().isEmpty()) throw new IllegalStateException("FCM token unavailable.");
         if (!tokenOrder.accept(observation)) return;
-        reconcileToken(context, token);
+        reconcileToken(context, token, forceRenewal);
     }
 
     static synchronized void reconcileToken(Context context, String token) throws Exception {
+        reconcileToken(context, token, false);
+    }
+
+    private static void reconcileToken(Context context, String token, boolean forceRenewal) throws Exception {
         if (token == null || token.trim().isEmpty()) return;
         JSONObject root = registry(context);
         boolean replaced = !token.equals(root.optString("routingToken"));
@@ -447,7 +452,8 @@ final class NivraNativePushRegistration {
         for (int i = 0; i < accounts.length(); i++) {
             JSONObject account = accounts.getJSONObject(i);
             String pendingToken = account.optString("pendingToken");
-            if (pendingToken.isEmpty() && registrationFresh(token, account.optString("registeredToken"), account.optLong("registeredAt"), now, account.optBoolean("fcmReady"))) continue;
+            if (!needsRegistration(forceRenewal, pendingToken, token, account.optString("registeredToken"),
+                    account.optLong("registeredAt"), now, account.optBoolean("fcmReady"))) continue;
             pending = true;
             if (!token.equals(pendingToken)) {
                 account.put("pendingToken", token);
@@ -460,6 +466,11 @@ final class NivraNativePushRegistration {
 
     static boolean registrationFresh(String token, String registeredToken, long registeredAt, long now, boolean fcmReady) {
         return token != null && !token.isEmpty() && token.equals(registeredToken) && fcmReady && registeredAt > 0 && now >= registeredAt && now - registeredAt < REGISTRATION_FRESH_MS;
+    }
+
+    static boolean needsRegistration(boolean forceRenewal, String pendingToken, String token, String registeredToken,
+                                     long registeredAt, long now, boolean fcmReady) {
+        return forceRenewal || !pendingToken.isEmpty() || !registrationFresh(token, registeredToken, registeredAt, now, fcmReady);
     }
 
     static synchronized void resumePending(Context context) {
@@ -498,10 +509,11 @@ final class NivraNativePushRegistration {
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build();
         WorkManager.getInstance(context).enqueueUniqueWork(WORK_NAME, policy, work);
     }
-    private static synchronized void queueTokenRepair(Context context) {
+    static synchronized void queueTokenRepair(Context context) {
         // The worker checks for a saved session before contacting Firebase. The
         // callback may run while Android Keystore is temporarily unavailable.
         OneTimeWorkRequest repair = new OneTimeWorkRequest.Builder(NivraPushMaintenanceWorker.class)
+            .setInputData(new Data.Builder().putBoolean(NivraPushMaintenanceWorker.FORCE_RENEWAL, true).build())
             .setConstraints(new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build();
         WorkManager.getInstance(context).enqueueUniqueWork(TOKEN_REPAIR_WORK_NAME, ExistingWorkPolicy.KEEP, repair);

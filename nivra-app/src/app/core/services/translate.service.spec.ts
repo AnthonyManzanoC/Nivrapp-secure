@@ -22,6 +22,14 @@ describe('TranslateService language loading', () => {
     service = TestBed.inject(TranslateService);
   });
 
+  it('downloads the Spanish dictionary only once for both the current language and fallback', async () => {
+    service.use('es-EC');
+    expect(requests.map(r => r.url)).toEqual(['assets/i18n/es.json']);
+    respond(requests[0], 'Español');
+    await settle();
+    expect(service.instant('TEST')).toBe('Español');
+  });
+
   it('ignores a slower response for a previously selected language', async () => {
     service.use('en');
     const old = requests.splice(0);

@@ -9,6 +9,7 @@ describe('Failed text recovery controls', () => {
     ] });
     const fixture = TestBed.createComponent(FailedTextSendComponent);
     fixture.componentRef.setInput('text', 'Mensaje pendiente con un enlace ' + 'a'.repeat(600));
+    fixture.componentRef.setInput('reason', 'Revisa la identidad de tu contacto.');
     const retry = jasmine.createSpy(), discard = jasmine.createSpy();
     fixture.componentInstance.retry.subscribe(retry); fixture.componentInstance.discard.subscribe(discard);
     fixture.detectChanges();
@@ -24,9 +25,17 @@ describe('Failed text recovery controls', () => {
     const buttons = host.querySelectorAll('button');
     buttons[0].click(); buttons[1].click();
     expect(retry).toHaveBeenCalledTimes(1); expect(discard).toHaveBeenCalledTimes(1);
-    fixture.componentRef.setInput('retryDisabled', true); fixture.componentRef.setInput('busy', true); fixture.detectChanges();
+    fixture.componentRef.setInput('busy', true); fixture.detectChanges();
     buttons[0].click(); buttons[1].click();
     expect(retry).toHaveBeenCalledTimes(1); expect(discard).toHaveBeenCalledTimes(1);
-    expect(host.querySelector('[role="status"]')?.textContent).toContain('Mensaje sin enviar');
+    expect(host.querySelector('.actions')?.getAttribute('aria-busy')).toBe('true');
+    const status = host.querySelector('[role="status"]')?.textContent;
+    expect(status).toContain('Mensaje sin enviar');
+    expect(status).toContain('Revisa la identidad de tu contacto.');
+    expect(status).not.toContain('Mensaje pendiente con un enlace');
+    expect(host.querySelectorAll('.hint').length).toBe(1);
+    fixture.componentRef.setInput('busy', false); fixture.componentRef.setInput('retryDisabled', true); fixture.detectChanges();
+    buttons[0].click(); buttons[1].click();
+    expect(retry).toHaveBeenCalledTimes(1); expect(discard).toHaveBeenCalledTimes(2);
   });
 });

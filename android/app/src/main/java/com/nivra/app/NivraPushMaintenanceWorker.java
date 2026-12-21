@@ -10,6 +10,7 @@ import java.util.concurrent.TimeUnit;
 
 /** Reconciles the FCM routing token using the existing authenticated device. */
 public final class NivraPushMaintenanceWorker extends Worker {
+    static final String FORCE_RENEWAL = "forceRenewal";
     public NivraPushMaintenanceWorker(@NonNull Context context, @NonNull WorkerParameters parameters) {
         super(context, parameters);
     }
@@ -26,7 +27,8 @@ public final class NivraPushMaintenanceWorker extends Worker {
                 if (isStopped() || NivraNativePushRegistration.readAll(context).isEmpty()) {
                     return Result.success();
                 }
-                NivraNativePushRegistration.reconcileObservedToken(context, token, observation);
+                NivraNativePushRegistration.reconcileObservedToken(context, token, observation,
+                    getInputData().getBoolean(FORCE_RENEWAL, false));
             }
             return Result.success();
         } catch (InterruptedException interrupted) {

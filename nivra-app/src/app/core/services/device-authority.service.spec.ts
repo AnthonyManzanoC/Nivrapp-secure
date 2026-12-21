@@ -29,6 +29,8 @@ describe('signed device synchronization authority', () => {
     expect(path).toBe('/devices/authority/platform'); expect(body.deviceId).toBe('web');
     expect(body.privateJwk).toBeUndefined(); expect(JSON.stringify(body)).not.toContain(secret.recoveryEntropy);
     expect(await verifyAccountIdentity(secret.rootKey, identityBytes(['nivra-device-platform-v1', 'alice', secret.rootKey, 'web', body.platform]), body.signature)).toBeTrue();
+    events.next({ type: 'device.listChanged', payload: { userId: 'friend', deviceId: 'remote' } }); await settle();
+    expect(api.get).not.toHaveBeenCalled();
     events.next({ type: 'device.listChanged' }); await settle();
     expect(api.post).toHaveBeenCalledTimes(1); expect(api.get).toHaveBeenCalled(); expect(service.authority()?.primaryDeviceId).toBe('apk');
   });
