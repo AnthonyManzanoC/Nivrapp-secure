@@ -447,7 +447,7 @@ final class NivraNativePushRegistration {
         if (token == null || token.trim().isEmpty()) return;
         JSONObject root = registry(context);
         boolean replaced = !token.equals(root.optString("routingToken"));
-        boolean changed = replaced, pending = false;
+        boolean addedPending = false, pending = false;
         root.put("routingToken", token);
         JSONArray accounts = root.optJSONArray("accounts");
         long now = System.currentTimeMillis();
@@ -459,11 +459,19 @@ final class NivraNativePushRegistration {
             pending = true;
             if (!token.equals(pendingToken)) {
                 account.put("pendingToken", token);
-                changed = true;
+                addedPending = true;
             }
         }
-        if (changed) write(context, root);
-        if (pending) enqueueRegistration(context, replaced ? ExistingWorkPolicy.REPLACE : ExistingWorkPolicy.KEEP);
+        if (replaced || addedPending) write(context, root);
+        if (pending) enqueueRegistration(context, renewalPolicy(replaced, addedPending));
+    }
+
+    static ExistingWorkPolicy renewalPolicy(boolean tokenReplaced, boolean addedPending) {
+        if (tokenReplaced) return ExistingWorkPolicy.REPLACE;
+        // A running worker already took its account snapshot. If another account
+        // just became due, queue one pass after it, preserving its retry backoff.
+        // Repeated observations of the same pending set need no extra pass.
+        return addedPending ? ExistingWorkPolicy.APPEND_OR_REPLACE : ExistingWorkPolicy.KEEP;
     }
 
     static boolean registrationFresh(String token, String registeredToken, long registeredAt, long now, boolean fcmReady) {

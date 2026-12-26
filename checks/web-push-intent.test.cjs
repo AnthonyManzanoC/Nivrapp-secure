@@ -48,14 +48,41 @@ function workerHarness({ visible = true, existing = true, acknowledge = true, ac
     idbGet = async (_db,store,key) => store === 'state' ? saved.get(key) : undefined;
     idbGetAll = async () => records;`, context);
   async function dispatch(name, data) {
-    let complete;
-    handlers.get(name)({ ...data, waitUntil: promise => { complete = promise; } });
-    await complete;
+    const pending = [];
+    handlers.get(name)({ ...data, waitUntil: promise => pending.push(promise) });
+    await Promise.all(pending);
   }
   return { posted, shown, opened, saved, focused: () => focused, dispatch, context };
 }
 const privateMessage = { type: 'message', nivraWebPush: '1', conversationId: 'private-chat', recipientUserId: 'alice', recipientDeviceId: 'browser-alice' };
 const receive = data => ({ data: { json: () => ({ data }) } });
+
+test('waking after days removes only expired incoming rings, even without a terminal push', async () => {
+  const old = { ...privateMessage, type: 'incoming_call', callId: 'expired', expiresAt: String(Date.now() - 3 * 86400000) };
+  for (const [event, payload] of [['activate', {}], ['message', { data: { type: 'nivra.push.resumed' } }], ['push', receive(privateMessage)]]) {
+    const closed = [];
+    const notices = [old, { ...old, callId: 'live', expiresAt: String(Date.now() + 60000) },
+      { ...old, callId: 'other', recipientUserId: 'bob', recipientDeviceId: 'browser-bob', expiresAt: undefined },
+      { ...old, type: 'missed_call' }, { ...old, type: 'message' }, { ...old, recipientDeviceId: '' }];
+    const worker = workerHarness({ existing: false, existingNotifications: notices.map(data => ({ data, close: () => closed.push(data) })) });
+    await worker.dispatch(event, payload);
+    assert.deepEqual(closed, [old]);
+    assert.equal(worker.shown.length, event === 'push' ? 1 : 0);
+  }
+});
+
+test('a late ring tap can open the app but cannot answer or reject an expired invitation', async () => {
+  const worker = workerHarness({ existing: false });
+  for (const action of ['accept', 'decline']) {
+    const data = { ...privateMessage, type: 'incoming_call', callId: 'expired', expiresAt: String(Date.now() - 1), action };
+    await worker.dispatch('notificationclick', { notification: { data, close() {} }, action });
+    assert.equal(worker.saved.get('pendingClick').action, undefined);
+    assert.equal(worker.saved.get('pendingClick').nivraRouteIntent, 'tap');
+    data.expiresAt = String(Date.now() + 60000);
+    await worker.dispatch('notificationclick', { notification: { data, close() {} }, action });
+    assert.equal(worker.saved.get('pendingClick').action, action);
+  }
+});
 
 test('subscription rotation wakes a sleeping tab without passing keys or opening a window', async () => {
   for (const existing of [true, false]) {

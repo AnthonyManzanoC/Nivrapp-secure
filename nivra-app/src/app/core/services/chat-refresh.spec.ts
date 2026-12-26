@@ -80,6 +80,7 @@ describe('live chat list refresh', () => {
     for (let index = 0; index < 8; index++) await Promise.resolve();
     expect(service.api.get).toHaveBeenCalledOnceWith('/conversations');
     expect(service.signalr.joinConversation).toHaveBeenCalledWith('chat');
+    expect(service.syncMissedMessages).toHaveBeenCalledTimes(1);
     expect(service.listUpdating()).toBeFalse();
     response.next([conversation('new-chat'), conversation()]); response.complete();
     await refresh;
@@ -170,11 +171,13 @@ describe('live chat list refresh', () => {
     service.api.get.and.returnValue(response);
     const recovery = service.resumeSoftSync();
     for (let index = 0; index < 8; index++) await Promise.resolve();
+    expect(service.syncMissedMessages).toHaveBeenCalledTimes(1);
     service.messageLoadGeneration += 2;
     response.next([conversation('old-response')]); response.complete();
     await recovery;
     expect(service.conversations().map((item: any) => item.id)).toEqual(['chat']);
-    expect(service.syncMissedMessages).not.toHaveBeenCalled();
+    expect(service.syncMissedMessages).toHaveBeenCalledTimes(1);
+    expect(service.lastSyncedAt()).toBeNull();
     expect(service.networkRecovery.recovered).not.toHaveBeenCalled();
   });
 
@@ -183,6 +186,7 @@ describe('live chat list refresh', () => {
     service.syncError.set('refresh');
     service.api.get.and.returnValue(throwError(() => failure));
     await expectAsync(service.resumeSoftSync()).toBeRejectedWith(failure);
+    expect(service.syncMissedMessages).toHaveBeenCalledTimes(1);
     expect(service.syncError()).toBe('refresh');
     expect(service.networkRecovery.failed).toHaveBeenCalledOnceWith(failure);
     expect(service.networkRecovery.recovered).not.toHaveBeenCalled();

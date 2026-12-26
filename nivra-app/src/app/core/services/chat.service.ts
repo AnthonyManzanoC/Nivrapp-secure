@@ -217,6 +217,7 @@ export class ChatService implements OnDestroy {
   private messageSyncScope = '';
   private lastMessageSyncError: unknown = null;
   private syncCatchupPending = false;
+  private catchupTimer?: number;
   private messageSyncCursors = new Map<string, MessageSyncCursor>();
   private hasBootstrappedSession = false;
   private launchCacheSaveTimer: number | null = null;
@@ -602,12 +603,17 @@ export class ChatService implements OnDestroy {
       // Realtime handshakes may remain pending on mobile networks. HTTP and
       // cached conversations must continue to refresh independently.
       void this.rejoinSelectedConversation().catch(() => undefined);
-      await this.refreshRemoteConversationIndex(context, generation);
+      // On a returning device the local index is already usable. A slow list
+      // request must not block the authenticated, device-scoped envelope scan.
+      const [index, messages] = await Promise.allSettled([
+        this.refreshRemoteConversationIndex(context, generation),
+        this.syncMissedMessages(take),
+      ]);
       if (generation !== this.messageLoadGeneration || !this.isSendContextCurrent(context)) return;
-      const updated = await this.syncMissedMessages(take);
-      if (generation !== this.messageLoadGeneration || !this.isSendContextCurrent(context)) return;
-      if (!updated) throw this.lastMessageSyncError ?? new Error('No se pudieron actualizar los mensajes.');
+      if (messages.status === 'rejected') throw messages.reason;
+      if (!messages.value) throw this.lastMessageSyncError ?? new Error('No se pudieron actualizar los mensajes.');
       void this.refreshAccountReadState().catch(() => undefined);
+      if (index.status === 'rejected') throw index.reason;
       this.syncError.set('');
       this.lastSyncedAt.set(Date.now());
       this.networkRecovery?.recovered();
@@ -662,8 +668,33 @@ export class ChatService implements OnDestroy {
   }
 
   private stopAutomaticSync(): void {
+    this.cancelCatchup();
     if (this.automaticSyncTimer !== null) window.clearInterval(this.automaticSyncTimer);
     this.automaticSyncTimer = null;
+  }
+
+  private cancelCatchup(): void {
+    if (this.catchupTimer !== undefined) window.clearTimeout(this.catchupTimer);
+    this.catchupTimer = undefined;
+  }
+
+  // The bootstrap is a latest-page preview. Fill the gap from the durable
+  // cursor even if the socket never finishes its first handshake. Long gaps
+  // continue in bounded bursts without fetching the entire chat list again.
+  private scheduleCatchup(context: ChatSendContext, generation: number): void {
+    if (this.catchupTimer !== undefined || this.messageSyncInFlight) return;
+    this.catchupTimer = window.setTimeout(() => {
+      this.catchupTimer = undefined;
+      const active = () => generation === this.messageLoadGeneration && this.isSendContextCurrent(context)
+        && this.auth.isAuthenticated() && !this.privateChats?.appLock?.isContentLocked?.();
+      if (!active() || document.visibilityState === 'hidden' || navigator.onLine === false
+          || this.networkRecovery?.pending || this.messageSyncInFlight) return;
+      void this.syncMissedMessages().then(updated => {
+        if (!active()) return;
+        if (updated) void this.refreshAccountReadState().catch(() => undefined);
+        else this.networkRecovery?.failed(this.lastMessageSyncError);
+      }).catch(error => { if (active()) this.networkRecovery?.failed(error); });
+    }, 2500);
   }
 
   private async bootstrapCore(): Promise<void> {
@@ -720,6 +751,7 @@ export class ChatService implements OnDestroy {
       void this.refreshPresenceForConversations().catch(() => undefined);
       const firstBootstrap = !this.hasBootstrappedSession;
       this.hasBootstrappedSession = true;
+      if (firstBootstrap && !this.auth.isFirstUseOfNewAccount?.()) this.scheduleCatchup(context, generation);
       void this.refreshAccountReadState().catch(() => undefined);
       this.syncError.set('');
       this.lastSyncedAt.set(Date.now());
@@ -739,9 +771,21 @@ export class ChatService implements OnDestroy {
     if (!session || !this.auth.isAuthenticated()) return Promise.resolve(false);
     const scope = `${session.user.id}:${session.device.id}`;
     if (this.messageSyncInFlight && this.messageSyncScope === scope) return this.messageSyncInFlight;
+    this.cancelCatchup();
+    const generation = this.messageLoadGeneration;
+    const context = this.captureSendContext();
     this.messageSyncScope = scope;
-    const operation = this.syncMissedMessagesCore(take).finally(() => {
+    const operation = this.syncMissedMessagesCore(take).then(updated => {
+      if (this.messageSyncInFlight === operation) {
+        this.messageSyncInFlight = null;
+        if (updated && this.syncCatchupPending && generation === this.messageLoadGeneration && this.isSendContextCurrent(context)) {
+          this.scheduleCatchup(context, generation);
+        }
+      }
+      return updated;
+    }, error => {
       if (this.messageSyncInFlight === operation) this.messageSyncInFlight = null;
+      throw error;
     });
     this.messageSyncInFlight = operation;
     return operation;
@@ -5042,6 +5086,7 @@ export class ChatService implements OnDestroy {
     this.refreshChatsInFlight = null;
     this.resumeSyncInFlight = null;
     this.messageSyncInFlight = null;
+    this.cancelCatchup();
     this.syncCatchupPending = false;
     this.messageSyncCursors?.clear();
     this.bootstrapInFlight = null;

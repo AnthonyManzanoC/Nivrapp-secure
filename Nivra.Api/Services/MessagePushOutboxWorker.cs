@@ -63,9 +63,10 @@ public sealed class MessagePushOutboxWorker(IServiceScopeFactory scopes, TimePro
             row.RecipientUserId == job.RecipientUserId && row.LeaseId == lease, ct);
         if (leased is null) return;
         job = leased;
-        var message = await db.Messages.AsNoTracking().FirstOrDefaultAsync(row => row.Id == job.MessageId, ct);
-        var currentMember = message is not null && await db.Conversations.AnyAsync(conversation => conversation.Id == message.ConversationId &&
-            conversation.Participants.Any(participant => participant.UserId == job.RecipientUserId && participant.RemovedAt == null), ct);
+        var messages = db.Messages.AsNoTracking().Where(message => db.Conversations.Any(conversation =>
+            conversation.Id == message.ConversationId && conversation.Participants.Any(participant =>
+                participant.UserId == job.RecipientUserId && participant.RemovedAt == null)));
+        var message = await MessagePushOutbox.RoutesFor(messages, job).SingleOrDefaultAsync(ct);
         var pushes = scope.ServiceProvider.GetRequiredService<PushNotificationService>();
         var completed = MessagePushOutbox.CompletedDestinations(job);
         using var progressLock = new SemaphoreSlim(1, 1);
@@ -86,10 +87,11 @@ public sealed class MessagePushOutboxWorker(IServiceScopeFactory scopes, TimePro
             }
             finally { progressLock.Release(); }
         }
-        var result = currentMember
+        var result = message is not null
             ? await MessagePushOutbox.DispatchAsync(message, job, clock.GetUtcNow(), token =>
-                pushes.DispatchMessageAsync(job.RecipientUserId, message!.ConversationId, message.Id, message.SenderUserId, token,
-                    completed, CompleteDestination, (job.Attempts - 1) * PushNotificationService.ParallelBatchSize, job.ExpiresAt), ct)
+                pushes.DispatchMessageAsync(job.RecipientUserId, message.ConversationId, message.MessageId, message.SenderUserId, token,
+                    completed, CompleteDestination, (job.Attempts - 1) * PushNotificationService.ParallelBatchSize,
+                    message.ExpiresAt is { } ttl && ttl < job.ExpiresAt ? ttl : job.ExpiresAt, job.CreatedAt), ct)
             : MessagePushDelivery.Discard;
         var now = clock.GetUtcNow();
         var owned = db.MessagePushOutbox.Where(row => row.MessageId == job.MessageId && row.RecipientUserId == job.RecipientUserId && row.LeaseId == lease);

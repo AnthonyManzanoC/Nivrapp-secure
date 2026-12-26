@@ -10,31 +10,34 @@ namespace Nivra.Api.Services;
 public sealed class CallPushOutboxWorker(IServiceScopeFactory scopes, TimeProvider clock,
     ILogger<CallPushOutboxWorker> logger) : BackgroundService
 {
-    private DateTimeOffset nextPrune;
-    private DateTimeOffset nextExpiry;
+    // An old call can wait on a database lock or a slow SignalR client. Keep
+    // polling for new invitations throughout that wait, with one loop per job.
+    protected override Task ExecuteAsync(CancellationToken stoppingToken) => Task.WhenAll(
+        RunPeriodicallyAsync(RunOnceAsync, TimeSpan.FromSeconds(1), "delivery", stoppingToken),
+        RunPeriodicallyAsync(ExpireRingingAsync, TimeSpan.FromSeconds(5), "expiry", stoppingToken),
+        RunPeriodicallyAsync(PruneAsync, TimeSpan.FromMinutes(1), "cleanup", stoppingToken));
 
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    private async Task RunPeriodicallyAsync(Func<CancellationToken, Task> run, TimeSpan interval, string operation, CancellationToken stoppingToken)
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+        using var timer = new PeriodicTimer(interval, clock);
         do
         {
-            try { await RunOnceAsync(stoppingToken); }
+            try { await run(stoppingToken); }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-            catch (Exception error) { logger.LogWarning(error, "Call notification outbox will retry after a dependency failure."); }
+            catch (Exception error) { logger.LogWarning(error, "Call notification {Operation} will retry after a dependency failure.", operation); }
         } while (await timer.WaitForNextTickAsync(stoppingToken));
+    }
+
+    private async Task PruneAsync(CancellationToken ct)
+    {
+        await using var scope = scopes.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<NivraDbContext>();
+        var cutoff = clock.GetUtcNow().AddDays(-1);
+        await db.CallPushOutbox.Where(item => item.ExpiresAt < cutoff).Take(250).ExecuteDeleteAsync(ct);
     }
 
     public async Task RunOnceAsync(CancellationToken ct)
     {
-        if (clock.GetUtcNow() >= nextExpiry)
-        {
-            nextExpiry = clock.GetUtcNow().AddSeconds(5);
-            try { await ExpireRingingAsync(ct); }
-            catch (Exception error) when (!ct.IsCancellationRequested)
-            {
-                logger.LogWarning(error, "Call expiry maintenance will retry; notification delivery can continue.");
-            }
-        }
         List<CallPushOutboxItem> jobs;
         await using (var scope = scopes.CreateAsyncScope())
         {
@@ -42,15 +45,6 @@ public sealed class CallPushOutboxWorker(IServiceScopeFactory scopes, TimeProvid
             var now = clock.GetUtcNow();
             jobs = await db.CallPushOutbox.AsNoTracking().Where(CallPushOutbox.Ready(now))
                 .OrderByDescending(item => item.AnsweredDeviceId != null).ThenBy(item => item.NextAttemptAt).Take(8).ToListAsync(ct);
-            if (now >= nextPrune)
-            {
-                nextPrune = now.AddMinutes(1);
-                try { await db.CallPushOutbox.Where(item => item.ExpiresAt < now.AddDays(-1)).Take(250).ExecuteDeleteAsync(ct); }
-                catch (Exception error) when (!ct.IsCancellationRequested)
-                {
-                    logger.LogWarning(error, "Call notification cleanup will retry; notification delivery can continue.");
-                }
-            }
         }
         await Parallel.ForEachAsync(jobs, new ParallelOptions { MaxDegreeOfParallelism = 2, CancellationToken = ct },
             async (job, token) =>

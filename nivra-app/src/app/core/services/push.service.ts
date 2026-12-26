@@ -61,7 +61,7 @@ export class PushService {
   private foregroundBound = false;
   private serviceWorkerBound = false;
   private nativeBound = false;
-  private registration: { scope: string; promise: Promise<boolean> } | null = null;
+  private registration: { scope: string; promise: Promise<boolean>; webSubscriptionChanged?: boolean } | null = null;
   private registrationRevision = 0;
   private statusRead: { scope: string; revision: number; promise: Promise<boolean> } | null = null;
   private permissionRead = 0;
@@ -183,10 +183,18 @@ export class PushService {
     if (this.registration?.scope === scope) return this.registration.promise;
     const promise = this.initializeForScope(scope, options).finally(() => {
       if (this.registration?.promise !== promise) return;
+      const subscriptionChanged = this.registration.webSubscriptionChanged;
       this.registration = null;
       this.registering.set(false);
       if (this.destroyRef.destroyed || scope !== this.pushScope()) return;
       if (!Capacitor.isNativePlatform()) {
+        // An in-flight request may have confirmed the old endpoint. Read the
+        // current subscription once after it settles, or on the next resume.
+        if (subscriptionChanged) {
+          this.lastWebSuccessAt = 0;
+          if (this.canRepairWeb()) void this.initialize().catch(() => undefined);
+          return;
+        }
         if (this.registeredOnServer() === true && this.lastWebSuccessAt) this.cancelWebRepair();
         else this.scheduleWebRepair();
         return;
@@ -455,7 +463,8 @@ export class PushService {
     const payload = raw as { type?: string; intent?: string; data?: Record<string, string> } | null;
     if (payload?.type === 'nivra.push.subscriptionChanged') {
       this.lastWebSuccessAt = 0;
-      if (this.canRepairWeb()) void this.initialize().catch(() => undefined);
+      if (this.registration && this.registration.scope === this.pushScope()) this.registration.webSubscriptionChanged = true;
+      else if (this.canRepairWeb()) void this.initialize().catch(() => undefined);
       return;
     }
     if (payload?.type !== 'nivra.push' && payload?.type !== 'nivra.push.received') return;
@@ -742,6 +751,8 @@ export class PushService {
 
   private async registerFirebaseMessagingServiceWorker(): Promise<ServiceWorkerRegistration> {
     const registration = await navigator.serviceWorker.register('/firebase-messaging-sw.js', { scope: '/' });
+    try { registration.active?.postMessage({ type: 'nivra.push.resumed' }); }
+    catch { /* A worker being replaced must not block subscription repair. */ }
     await registration.update?.().catch(() => undefined);
     return this.waitForActiveServiceWorker(registration);
   }

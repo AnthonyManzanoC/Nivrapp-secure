@@ -159,7 +159,8 @@ public sealed class PushNotificationService(
 
     public Task<bool> DispatchMessageAsync(string userId, string conversationId, string messageId,
         string senderUserId, CancellationToken cancellationToken, IReadOnlySet<string>? completedPushTokenIds = null,
-        Func<string, Task>? completePushToken = null, int destinationOffset = 0, DateTimeOffset? expiresAt = null) => SendToUserAsync(
+        Func<string, Task>? completePushToken = null, int destinationOffset = 0, DateTimeOffset? expiresAt = null,
+        DateTimeOffset? queuedAt = null) => SendToUserAsync(
             userId,
             "Nivra",
             "Nuevo mensaje privado",
@@ -173,7 +174,7 @@ public sealed class PushNotificationService(
                 ["tag"] = $"nivra-message-{conversationId}"
             },
             cancellationToken, parallelDelivery: true, completedPushTokenIds: completedPushTokenIds, completePushToken: completePushToken,
-            destinationOffset: destinationOffset);
+            destinationOffset: destinationOffset, messageQueuedAt: queuedAt);
 
     public async Task SendIncomingCallAsync(
         string userId,
@@ -355,7 +356,8 @@ public sealed class PushNotificationService(
         string? excludeDeviceId = null,
         IReadOnlySet<string>? completedPushTokenIds = null,
         Func<string, Task>? completePushToken = null,
-        int destinationOffset = 0)
+        int destinationOffset = 0,
+        DateTimeOffset? messageQueuedAt = null)
     {
         var pushOptions = options.CurrentValue;
         FcmRuntimeConfig? fcmConfig = null;
@@ -405,9 +407,27 @@ public sealed class PushNotificationService(
         {
             return excludeDeviceId != null; // No other linked device needs to stop ringing.
         }
+        // On a partial retry a phone whose old address was rejected can disappear
+        // from the query while another session is already acknowledged. Keep the
+        // original job available for its replacement, without resending to the PC.
+        // Use the actual snapshot above so a concurrent registration cannot be
+        // mistaken for a destination that we already tried.
+        var waitingForRotation = false;
+        if (pushType == "message" && messageQueuedAt is { } queued && completedPushTokenIds is { Count: > 0 })
+        {
+            var activeDevices = tokens.Select(token => token.DeviceId).Distinct().ToArray();
+            var acknowledged = completedPushTokenIds.ToArray();
+            waitingForRotation = await db.PushTokens.AsNoTracking().AnyAsync(old =>
+                old.UserId == userId && old.RevokedAt > queued && !acknowledged.Contains(old.Id) &&
+                !activeDevices.Contains(old.DeviceId) &&
+                db.Devices.Any(device => device.UserId == userId && device.Id == old.DeviceId &&
+                    device.IsTrusted && device.RevokedAt == null) &&
+                db.Sessions.Any(session => session.UserId == userId && session.DeviceId == old.DeviceId &&
+                    session.RevokedAt == null && session.ExpiresAt > now), cancellationToken);
+        }
         // Keep a bounded send batch. The durable message dispatcher also records progress.
         if (completedPushTokenIds is not null) tokens.RemoveAll(token => completedPushTokenIds.Contains(token.Id));
-        if (tokens.Count == 0) return true;
+        if (tokens.Count == 0) return !waitingForRotation;
         // Advance the starting batch on durable retries too: permanently slow
         // early destinations must not keep a later, healthy device unattempted.
         if (parallelDelivery)
@@ -515,7 +535,7 @@ public sealed class PushNotificationService(
         // Messages can also recheck partial failures without repeating accepted
         // destinations because their outbox persists per-destination progress.
         if (!invalid.IsEmpty && (sentCount == 0 || obsoleteRejection || completePushToken is not null)) return false;
-        return transientCount == 0 && unreadableCount == 0 && skippedCount == 0;
+        return !waitingForRotation && transientCount == 0 && unreadableCount == 0 && skippedCount == 0;
     }
 
     private static IQueryable<PushTokenRecord> PushDestinations(

@@ -37,11 +37,16 @@ public static class MessagePushOutbox
         row.CompletedAt == null && row.ExpiresAt > now && row.NextAttemptAt <= now &&
         (row.LeaseUntil == null || row.LeaseUntil <= now);
 
-    public static bool ShouldSend(MessageEnvelope? message, MessagePushOutboxItem row, DateTimeOffset now) =>
-        message is not null && message.Id == row.MessageId && row.CompletedAt == null && row.ExpiresAt > now &&
-        (message.ExpiresAt == null || message.ExpiresAt > now) && row.RecipientUserId != message.SenderUserId &&
-        message.Recipients.Any(recipient => recipient.UserId == row.RecipientUserId) &&
-        !message.Receipts.Any(receipt => receipt.UserId == row.RecipientUserId && (receipt.ReadAt != null || receipt.DeletedAt != null));
+    public sealed record Route(string MessageId, string ConversationId, string SenderUserId, DateTimeOffset? ExpiresAt);
+
+    // Ask PostgreSQL only for routing fields. Loading an entire encrypted group
+    // envelope once per recipient also loads every other device's ciphertext.
+    public static IQueryable<Route> RoutesFor(IQueryable<MessageEnvelope> messages, MessagePushOutboxItem row) =>
+        messages.Where(message => message.Id == row.MessageId && message.SenderUserId != row.RecipientUserId &&
+            message.Recipients.Any(recipient => recipient.UserId == row.RecipientUserId) &&
+            !message.Receipts.Any(receipt => receipt.UserId == row.RecipientUserId &&
+                (receipt.AccountReadAt != null || receipt.ReadAt != null || receipt.DeletedAt != null)))
+            .Select(message => new Route(message.Id, message.ConversationId, message.SenderUserId, message.ExpiresAt));
 
     public static TimeSpan RetryDelay(int attempts) => TimeSpan.FromSeconds(Math.Min(300, Math.Pow(2, Math.Clamp(attempts, 1, 9))));
 
@@ -57,11 +62,14 @@ public static class MessagePushOutbox
             .ExecuteUpdateAsync(update => update.SetProperty(row => row.LeaseId, leaseId)
                 .SetProperty(row => row.LeaseUntil, now + LeaseLifetime).SetProperty(row => row.Attempts, row => row.Attempts + 1), ct);
 
-    public static async Task<MessagePushDelivery> DispatchAsync(MessageEnvelope? message, MessagePushOutboxItem row, DateTimeOffset now,
+    public static async Task<MessagePushDelivery> DispatchAsync(Route? message, MessagePushOutboxItem row, DateTimeOffset now,
         Func<CancellationToken, Task<bool>> send, CancellationToken ct, TimeSpan? sendBudget = null)
     {
-        if (!ShouldSend(message, row, now)) return MessagePushDelivery.Discard;
-        var budget = row.ExpiresAt - now;
+        if (message is null || message.MessageId != row.MessageId || row.CompletedAt != null ||
+            message.SenderUserId == row.RecipientUserId) return MessagePushDelivery.Discard;
+        var deadlineAt = message.ExpiresAt is { } ttl && ttl < row.ExpiresAt ? ttl : row.ExpiresAt;
+        if (deadlineAt <= now) return MessagePushDelivery.Discard;
+        var budget = deadlineAt - now;
         if (budget > (sendBudget ?? SendBudget)) budget = sendBudget ?? SendBudget;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(budget);

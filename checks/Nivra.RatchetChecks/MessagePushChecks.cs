@@ -106,6 +106,17 @@ public static class MessagePushChecks
         Check(first.CompletedAt is not null && MessagePushOutbox.CompletedDestinations(first).Count==9 && transport.Succeeded["push-token-08"]==1,
             "a replacement worker resumes persisted per-destination progress without notifying an already acknowledged device again");
         transport.Attempts.Clear();transport.Succeeded.Clear();
+        const string privateRead="msg-push-account-read";
+        await Mutate(db=>
+        {
+            var message=Message(privateRead);
+            message.Receipts.Add(new() {UserId=recipient,DeviceId="dev-push-00",AccountReadAt=now});
+            db.Messages.Add(message);MessagePushOutbox.Enqueue(db,message);
+            return Task.CompletedTask;
+        });
+        await worker.RunOnceAsync(CancellationToken.None);
+        Check((await ReadJob(privateRead)).CompletedAt is not null&&transport.Attempts.IsEmpty,
+            "marking read with public receipts disabled suppresses delayed delivery on every linked device");
         const string racingMessage="msg-push-racing";
         await Mutate(db=>{var message=Message(racingMessage);db.Messages.Add(message);MessagePushOutbox.Enqueue(db,message);return Task.CompletedTask;});
         var otherWorker=new MessagePushOutboxWorker(scopes,TimeProvider.System,NullLogger<MessagePushOutboxWorker>.Instance);
@@ -184,6 +195,32 @@ public static class MessagePushChecks
             transport.Succeeded.Count==9 && transport.Succeeded.Values.All(count=>count==1),
             "a replacement worker delivers to the renewed destination without replaying successful devices");
 
+        // A healthy PC accepts the message. The mobile address expires, and
+        // the worker retries before the phone can renew its registration.
+        const string partial="msg-push-partial-rotation";
+        transport.Attempts.Clear();transport.Succeeded.Clear();
+        transport.RejectAsync=id=>Task.FromResult(id=="push-token-07");
+        await Mutate(db=>{var message=Message(partial);db.Messages.Add(message);MessagePushOutbox.Enqueue(db,message);return Task.CompletedTask;});
+        await worker.RunOnceAsync(CancellationToken.None);
+        transport.RejectAsync=null;
+        await Mutate(async db=>(await db.MessagePushOutbox.SingleAsync(row=>row.MessageId==partial)).NextAttemptAt=DateTimeOffset.UtcNow.AddSeconds(-1));
+        await otherWorker.RunOnceAsync(CancellationToken.None);
+        var partialJob=await ReadJob(partial);
+        Check(partialJob.CompletedAt is null && partialJob.Attempts==2 && transport.Succeeded.Count==8 &&
+            transport.Succeeded.Values.All(count=>count==1), "desktop acceptance cannot strand an inactive phone during token rotation");
+        await using(var renewScope=provider.CreateAsyncScope())
+        {
+            var store=new PgSqlNivraStore(renewScope.ServiceProvider.GetRequiredService<NivraDbContext>());
+            Check(await store.TryRenewNativePushTokenAsync(new PushTokenRecord {
+                Id="replacement-07",UserId=recipient,DeviceId="dev-push-07",Provider="webpush",TokenHash="replacement-hash-07",
+                TokenCiphertext=pushes.ProtectToken(Subscription("replacement-07")),CreatedAt=DateTimeOffset.UtcNow
+            },"refresh-push-07"),"the previously inactive phone can renew without relaunching");
+        }
+        await worker.RunOnceAsync(CancellationToken.None);
+        Check((await ReadJob(partial)).CompletedAt is not null && transport.Succeeded.GetValueOrDefault("replacement-07")==1 &&
+            transport.Succeeded.Count==9 && transport.Succeeded.Values.All(count=>count==1),
+            "replacement mobile address receives the pending message once without replaying other sessions");
+
         // Simulate an installation whose only remaining address just expired.
         await Mutate(async db=>
         {
@@ -198,11 +235,41 @@ public static class MessagePushChecks
         Check(!await RingPhone() && transport.Attempts.GetValueOrDefault("refreshed-phone")==1 && transport.Succeeded.IsEmpty,
             "an invitation with only a retired destination stays retryable until its original deadline");
         transport.RejectAsync=null;
+        const string awaitingAddress="msg-push-waiting-address", pendingCall="call-awaiting-address";
+        var backoff=DateTimeOffset.UtcNow.AddMinutes(4);
+        await Mutate(db=>
+        {
+            var message=Message(awaitingAddress);
+            db.Messages.Add(message);MessagePushOutbox.Enqueue(db,message);
+            var job=db.MessagePushOutbox.Local.Single(row=>row.MessageId==awaitingAddress);
+            job.Attempts=8;job.NextAttemptAt=backoff;
+            var call=new CallSession {Id=pendingCall,InitiatorUserId=sender,ConversationId=chatId,
+                ParticipantUserIds=[sender,recipient],StartedAt=DateTimeOffset.UtcNow,Status=CallStatus.Ringing,Type=CallType.Voice};
+            db.Calls.Add(call);CallPushOutbox.Enqueue(db,call);
+            var invitation=db.CallPushOutbox.Local.Single(row=>row.CallId==pendingCall);
+            invitation.Attempts=4;invitation.NextAttemptAt=DateTimeOffset.UtcNow.AddSeconds(15);
+            return Task.CompletedTask;
+        });
+        Check(!await RenewPhone("push-token-08",Subscription("retired")) && (await ReadJob(awaitingAddress)).NextAttemptAt>DateTimeOffset.UtcNow,
+            "rejected renewal cannot trigger pending delivery");
         Check(!await RenewPhone("push-token-08",Subscription("retired")) &&
               await RenewPhone("rotated-phone",Subscription("rotated-phone")),
             "background renewal cannot resurrect a retired address but can register its replacement");
+        var awakened=await ReadJob(awaitingAddress);
+        Check(awakened.NextAttemptAt<=DateTimeOffset.UtcNow && awakened.Attempts==8 && awakened.CompletedAt is null,
+            "replacement address wakes a waiting message without resetting prior attempts");
+        await Mutate(async db=>
+        {
+            var invitation=await db.CallPushOutbox.SingleAsync(item=>item.CallId==pendingCall);
+            Check(invitation.NextAttemptAt<=DateTimeOffset.UtcNow && invitation.Attempts==4 && invitation.CompletedAt is null,
+                "replacement address wakes the pending invitation before its backoff elapses");
+            db.Calls.Remove(await db.Calls.SingleAsync(item=>item.Id==pendingCall));
+        });
         Check(await RingPhone() && transport.Succeeded.GetValueOrDefault("rotated-phone")==1 && transport.Succeeded.Count==1,
             "an invitation retry reaches the replacement address without reopening the app");
+        await worker.RunOnceAsync(CancellationToken.None);
+        Check((await ReadJob(awaitingAddress)).CompletedAt is not null && transport.Succeeded.GetValueOrDefault("rotated-phone")==2,
+            "the queued message also arrives on the renewed address before the previous four-minute delay");
 
         await using(var renewalScope=provider.CreateAsyncScope())
         {

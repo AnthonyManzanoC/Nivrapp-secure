@@ -6,6 +6,7 @@ import android.os.SystemClock;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 import androidx.work.BackoffPolicy;
+import androidx.work.ExistingWorkPolicy;
 import androidx.work.ListenableWorker;
 import androidx.work.OneTimeWorkRequest;
 import androidx.work.WorkInfo;
@@ -66,14 +67,54 @@ public class NativePushRecoveryInstrumentedTest {
             .put("registeredToken", token).put("registeredAt", System.currentTimeMillis()).put("fcmReady", true);
         JSONObject root = new JSONObject().put("version", 2).put("routingToken", token)
             .put("accounts", new JSONArray().put(account)).put("pendingWipes", new JSONArray());
-        Method write = NivraNativePushRegistration.class.getDeclaredMethod("write", Context.class, JSONObject.class);
-        write.setAccessible(true);
-        write.invoke(null, context, root);
+        writeRegistry(root);
         String ciphertext = preferences.getString("ciphertext", null);
         assertNotNull(ciphertext);
         NivraNativePushRegistration.reconcileToken(context, token);
         assertEquals(ciphertext, preferences.getString("ciphertext", null));
         assertEquals("test-user", NivraNativePushRegistration.readAll(context).get(0).getString("userId"));
+    }
+
+    @Test public void newlyDueSecondAccountQueuesOneFollowUpWithoutReplacingTheFirst() throws Exception {
+        WorkManager manager = WorkManager.getInstance(context);
+        String name = NivraNativePushRegistration.WORK_NAME;
+        for (WorkInfo prior : manager.getWorkInfosForUniqueWork(name).get(10, TimeUnit.SECONDS))
+            org.junit.Assume.assumeTrue("Lab registration already in progress", prior.getState().isFinished());
+        // Hold the original job in the queue. No Firebase lookup or HTTP request is needed.
+        OneTimeWorkRequest first = new OneTimeWorkRequest.Builder(NivraPushRegistrationWorker.class)
+            .setInitialDelay(1, TimeUnit.DAYS).build();
+        workIds.add(first.getId());
+        manager.enqueueUniqueWork(name, ExistingWorkPolicy.KEEP, first).getResult().get(10, TimeUnit.SECONDS);
+        String token = "synthetic-routing-token";
+        JSONObject a = new JSONObject().put("userId", "one").put("deviceId", "phone").put("pendingToken", token);
+        JSONObject b = new JSONObject().put("userId", "two").put("deviceId", "phone").put("registeredToken", token)
+            .put("registeredAt", System.currentTimeMillis() - TimeUnit.DAYS.toMillis(7)).put("fcmReady", true);
+        writeRegistry(new JSONObject().put("version", 2).put("routingToken", token)
+            .put("accounts", new JSONArray().put(a).put(b)).put("pendingWipes", new JSONArray()));
+        NivraNativePushRegistration.reconcileToken(context, token);
+        NivraNativePushRegistration.reconcileToken(context, token);
+        assertEquals(token, NivraNativePushRegistration.readAll(context).get(1).getString("pendingToken"));
+        // Both enqueues are asynchronous. Wait for a subsequent KEEP operation
+        // on the same queue before counting the jobs, even on a slow emulator.
+        OneTimeWorkRequest barrier = new OneTimeWorkRequest.Builder(NivraPushRegistrationWorker.class)
+            .setInitialDelay(1, TimeUnit.DAYS).build();
+        workIds.add(barrier.getId());
+        manager.enqueueUniqueWork(name, ExistingWorkPolicy.KEEP, barrier).getResult().get(10, TimeUnit.SECONDS);
+        int followers = 0;
+        for (WorkInfo info : manager.getWorkInfosForUniqueWork(name).get(10, TimeUnit.SECONDS)) {
+            if (info.getId().equals(first.getId()) || info.getState().isFinished()) continue;
+            workIds.add(info.getId());
+            assertEquals(WorkInfo.State.BLOCKED, info.getState());
+            followers++;
+        }
+        assertEquals(WorkInfo.State.ENQUEUED, manager.getWorkInfoById(first.getId()).get(10, TimeUnit.SECONDS).getState());
+        assertEquals(1, followers);
+    }
+
+    private void writeRegistry(JSONObject root) throws Exception {
+        Method write = NivraNativePushRegistration.class.getDeclaredMethod("write", Context.class, JSONObject.class);
+        write.setAccessible(true);
+        write.invoke(null, context, root);
     }
 
     private UUID enqueue(Class<? extends ListenableWorker> type) throws Exception {

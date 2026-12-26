@@ -426,6 +426,7 @@ public sealed class PgSqlNivraStore(NivraDbContext db) : INivraStore
                 candidate.UserId == pushToken.UserId && candidate.DeviceId == pushToken.DeviceId, cancellationToken);
             if (refreshTokenHash is not null && !NativePushRegistrationPolicy.CanRenewDestination(existing, pushToken.UserId, pushToken.DeviceId, pushToken.Provider))
                 return false;
+            var newDestination = existing is null || existing.RevokedAt is not null;
             if (existing is null) db.PushTokens.Add(pushToken);
             else
             {
@@ -434,9 +435,37 @@ public sealed class PgSqlNivraStore(NivraDbContext db) : INivraStore
                 existing.RevokedAt = null;
             }
             await db.SaveChangesAsync(cancellationToken);
+            if (newDestination && pushToken.Provider.ToLowerInvariant() is "fcm" or "fcm-fid" or "fcmfid" or "webpush")
+                await WakePendingPushAsync(pushToken.UserId, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             return true;
         });
+
+    // A new address may be the first usable route after an offline token
+    // rotation. Shorten the existing backoff, without extending an alert's
+    // lifetime, replaying acknowledged destinations or stealing a worker lease.
+    // The normal workers still check membership, reads, blocks and call state.
+    private Task WakePendingPushAsync(string userId, CancellationToken ct) =>
+        db.Database.ExecuteSqlInterpolatedAsync($"""
+            WITH calls AS (
+                SELECT "CallId" FROM public.call_push_outbox
+                WHERE "RecipientUserId" = {userId} AND "Attempts" > 0 AND "CompletedAt" IS NULL
+                    AND "AnsweredDeviceId" IS NULL AND "ExpiresAt" > statement_timestamp()
+                    AND "NextAttemptAt" > statement_timestamp() AND "LeaseId" IS NULL
+                ORDER BY "NextAttemptAt" LIMIT 4 FOR UPDATE SKIP LOCKED
+            ), due_calls AS (
+                UPDATE public.call_push_outbox q SET "NextAttemptAt" = statement_timestamp()
+                FROM calls WHERE q."RecipientUserId" = {userId} AND q."CallId" = calls."CallId"
+            ), messages AS (
+                SELECT "MessageId" FROM public.message_push_outbox
+                WHERE "RecipientUserId" = {userId} AND "Attempts" > 0 AND "CompletedAt" IS NULL
+                    AND "ExpiresAt" > statement_timestamp() AND "NextAttemptAt" > statement_timestamp()
+                    AND "LeaseId" IS NULL
+                ORDER BY "NextAttemptAt" LIMIT 16 FOR UPDATE SKIP LOCKED
+            )
+            UPDATE public.message_push_outbox q SET "NextAttemptAt" = statement_timestamp()
+            FROM messages WHERE q."RecipientUserId" = {userId} AND q."MessageId" = messages."MessageId"
+            """, ct);
 
     public Task<PushTokenRecord?> GetPushTokenAsync(string pushTokenId, CancellationToken cancellationToken = default)
     {

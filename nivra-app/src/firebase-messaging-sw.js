@@ -4,6 +4,7 @@ self.addEventListener('install', () => {
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(self.clients.claim());
+  event.waitUntil(closeExpiredRings().catch(() => undefined));
 });
 
 self.addEventListener('pushsubscriptionchange', event => {
@@ -18,10 +19,27 @@ self.addEventListener('pushsubscriptionchange', event => {
 });
 
 self.addEventListener('message', (event) => {
+  if (event.data?.type === 'nivra.push.resumed') {
+    event.waitUntil(closeExpiredRings().catch(() => undefined));
+    return;
+  }
   if (event.data?.type !== 'nivra.push.privacyChanged') return;
   // The current policy is read locally; prior routing metadata avoids canceling unchanged call alerts.
   event.waitUntil(closeProtectedNotifications(event.data.previousScopes).catch(() => undefined));
 });
+
+function expiredRing(data) {
+  return normalizeType(data?.type) === 'incoming-call' && Number(data.expiresAt) > 0 && Number(data.expiresAt) <= Date.now();
+}
+
+// requireInteraction can outlive the worker and the call. A sleeping browser
+// cannot rely on a timer or on a terminal push arriving before its TTL.
+async function closeExpiredRings() {
+  for (const notification of await self.registration.getNotifications()) {
+    const data = notification.data;
+    if (data?.recipientUserId && data.recipientDeviceId && data.callId && expiredRing(data)) notification.close();
+  }
+}
 
 async function closeProtectedNotifications(previousScopes) {
   const state = await readPushState();
@@ -38,7 +56,8 @@ self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const data = normalizeData(event.notification.data || {});
   data.nivraRouteIntent = 'tap';
-  if (event.action) data.action = event.action;
+  delete data.action;
+  if (event.action && !expiredRing(data)) data.action = event.action;
   event.waitUntil((async () => {
     const state = await readPushState();
     if (!registeredScope(state, data)) return;
@@ -57,6 +76,7 @@ self.addEventListener('notificationclick', (event) => {
 
 let firebaseBackgroundBound = false;
 self.addEventListener('push', (event) => {
+  event.waitUntil(closeExpiredRings().catch(() => undefined));
   const payload = readStandardWebPushPayload(event);
   const data = normalizeData(payload?.data || payload || {});
   // Continue to handle data-only deliveries when a cold worker cannot load

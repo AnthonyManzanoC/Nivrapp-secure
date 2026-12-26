@@ -197,25 +197,32 @@ var pushMessage = new MessageEnvelope { Id="push-policy", ConversationId="chat",
     Recipients=[new() { UserId="recipient", DeviceId="phone", Ciphertext="opaque" }] };
 var pushJob = new MessagePushOutboxItem { MessageId=pushMessage.Id, RecipientUserId="recipient", CreatedAt=pushNow, ExpiresAt=pushNow.AddHours(1), NextAttemptAt=pushNow };
 var providerCalls = 0;
+MessagePushOutbox.Route? PushRoute() => MessagePushOutbox.RoutesFor(new[] { pushMessage }.AsQueryable(), pushJob).SingleOrDefault();
 Task<bool> SendPush(CancellationToken _) { providerCalls++; return Task.FromResult(true); }
-Check(await MessagePushOutbox.DispatchAsync(pushMessage,pushJob,pushNow,SendPush,CancellationToken.None)==MessagePushDelivery.Sent && providerCalls==1,
+Check(await MessagePushOutbox.DispatchAsync(PushRoute(),pushJob,pushNow,SendPush,CancellationToken.None)==MessagePushDelivery.Sent && providerCalls==1,
     "durable notification delivery accepts a live encrypted message without accessing plaintext");
 pushMessage.Receipts.Add(new() { UserId="recipient",DeviceId="other-phone",ReadAt=pushNow });
-Check(await MessagePushOutbox.DispatchAsync(pushMessage,pushJob,pushNow,SendPush,CancellationToken.None)==MessagePushDelivery.Discard && providerCalls==1,
+Check(await MessagePushOutbox.DispatchAsync(PushRoute(),pushJob,pushNow,SendPush,CancellationToken.None)==MessagePushDelivery.Discard && providerCalls==1,
     "a read acknowledgement on another device suppresses stale message notifications");
+pushMessage.Receipts.Clear();
+pushMessage.Receipts.Add(new() { UserId="recipient", DeviceId="desktop", AccountReadAt=pushNow });
+Check(PushRoute() is null, "a private account read suppresses a pending alert even with public receipts disabled");
+pushMessage.Receipts.Clear();
+pushMessage.Receipts.Add(new() { UserId="sender", DeviceId="other-phone", AccountReadAt=pushNow });
+Check(PushRoute() is not null, "another account's read cannot suppress this recipient's alert");
 pushMessage.Receipts.Clear(); pushMessage.ExpiresAt=pushNow;
-Check(await MessagePushOutbox.DispatchAsync(pushMessage,pushJob,pushNow,SendPush,CancellationToken.None)==MessagePushDelivery.Discard && providerCalls==1,
+Check(await MessagePushOutbox.DispatchAsync(PushRoute(),pushJob,pushNow,SendPush,CancellationToken.None)==MessagePushDelivery.Discard && providerCalls==1,
     "expired message privacy policy prevents durable notification retries");
 pushMessage.ExpiresAt=null; pushJob.CompletedAt=pushNow;
-Check(await MessagePushOutbox.DispatchAsync(pushMessage,pushJob,pushNow,SendPush,CancellationToken.None)==MessagePushDelivery.Discard && providerCalls==1,
+Check(await MessagePushOutbox.DispatchAsync(PushRoute(),pushJob,pushNow,SendPush,CancellationToken.None)==MessagePushDelivery.Discard && providerCalls==1,
     "a completed notification job cannot dispatch again");
 pushJob.CompletedAt=null;
-Check(await MessagePushOutbox.DispatchAsync(pushMessage,pushJob,pushNow,async token=>{await Task.Delay(Timeout.Infinite,token);return true;},CancellationToken.None,TimeSpan.FromMilliseconds(20))==MessagePushDelivery.Retry,
+Check(await MessagePushOutbox.DispatchAsync(PushRoute(),pushJob,pushNow,async token=>{await Task.Delay(Timeout.Infinite,token);return true;},CancellationToken.None,TimeSpan.FromMilliseconds(20))==MessagePushDelivery.Retry,
     "a stalled notification transport releases its bounded lease for a later durable retry");
 using(var shutdown = new CancellationTokenSource())
 {
     shutdown.Cancel(); var propagated=false;
-    try { await MessagePushOutbox.DispatchAsync(pushMessage,pushJob,pushNow,token=>Task.FromCanceled<bool>(token),shutdown.Token); }
+    try { await MessagePushOutbox.DispatchAsync(PushRoute(),pushJob,pushNow,token=>Task.FromCanceled<bool>(token),shutdown.Token); }
     catch(OperationCanceledException) { propagated=true; }
     Check(propagated,"worker shutdown cancellation is preserved rather than acknowledged as a successful notification");
 }

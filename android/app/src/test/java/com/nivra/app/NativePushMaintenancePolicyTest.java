@@ -1,5 +1,6 @@
 package com.nivra.app;
 
+import androidx.work.ExistingWorkPolicy;
 import org.junit.Test;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -25,6 +26,15 @@ public class NativePushMaintenancePolicyTest {
 
     @Test public void freshConfirmedTokenDoesNotRestartTheRegistrationQueue() {
         assertTrue(NivraNativePushRegistration.registrationFresh("routing-a", "routing-a", NOW - 1000, NOW, true));
+    }
+
+    @Test public void newlyDueAccountGetsAnotherPassAfterTheRunningSnapshot() {
+        assertEquals(ExistingWorkPolicy.APPEND_OR_REPLACE, NivraNativePushRegistration.renewalPolicy(false, true));
+    }
+
+    @Test public void duplicateLookupsKeepRetryBackoffAndRotationSupersedesOldWork() {
+        assertEquals(ExistingWorkPolicy.KEEP, NivraNativePushRegistration.renewalPolicy(false, false));
+        assertEquals(ExistingWorkPolicy.REPLACE, NivraNativePushRegistration.renewalPolicy(true, true));
     }
 
     @Test public void anExplicitDeliveryGapRepairsEvenARecentlyConfirmedToken() {

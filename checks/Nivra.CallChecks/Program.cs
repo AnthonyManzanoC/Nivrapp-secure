@@ -1,11 +1,14 @@
 using System.Text.Json;
+using System.Data.Common;
 using System.Net;
 using System.Reflection;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Logging.Abstractions;
 using Nivra.Api.Domain;
@@ -289,6 +292,22 @@ var discarded = await CallPushOutbox.DispatchAsync(outboxCall, job, job.ExpiresA
 Check(discarded == CallPushDelivery.Discard && sends == 1, "expired work is discarded before invoking any push provider");
 var bounded = await CallPushOutbox.DispatchAsync(outboxCall, job, started, async (_, token) => { await Task.Delay(Timeout.Infinite, token); return false; }, CancellationToken.None, TimeSpan.FromMilliseconds(20));
 Check(bounded == CallPushDelivery.Retry, "a stalled push provider times out for a later durable retry");
+var blockedDatabase = new BlockedCallDatabase();
+await using (var services = new ServiceCollection()
+    .AddDbContext<NivraDbContext>(options => options.UseNpgsql(db.Database.GetConnectionString()).AddInterceptors(blockedDatabase))
+    .BuildServiceProvider())
+using (var worker = new CallPushOutboxWorker(services.GetRequiredService<IServiceScopeFactory>(), TimeProvider.System,
+    NullLogger<CallPushOutboxWorker>.Instance))
+{
+    await worker.StartAsync(CancellationToken.None);
+    try
+    {
+        await blockedDatabase.AllStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Check(blockedDatabase.Waiting == 3, "call delivery, expiry and cleanup can each start while the other database operations are stalled");
+    }
+    finally { await worker.StopAsync(CancellationToken.None); }
+    Check(blockedDatabase.Waiting == 0, "shutdown cancels and awaits all pending call worker operations");
+}
 using (var stopped = new CancellationTokenSource())
 {
     stopped.Cancel(); var cancelled = false;
@@ -359,6 +378,24 @@ sealed class CallClientFixture(Func<string, object?[], CancellationToken, Task> 
 {
     public Task SendCoreAsync(string method, object?[] args, CancellationToken cancellationToken = default) =>
         send(method, args, cancellationToken);
+}
+
+// Hold each query before the provider opens a socket. A serialized worker
+// would wait forever on the first operation without polling the other queues.
+sealed class BlockedCallDatabase : DbConnectionInterceptor
+{
+    private int waiting;
+    public int Waiting => Volatile.Read(ref waiting);
+    public TaskCompletionSource AllStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public override async ValueTask<InterceptionResult> ConnectionOpeningAsync(DbConnection connection,
+        ConnectionEventData eventData, InterceptionResult result, CancellationToken cancellationToken = default)
+    {
+        if (Interlocked.Increment(ref waiting) == 3) AllStarted.TrySetResult();
+        try { await Task.Delay(Timeout.Infinite, cancellationToken); }
+        finally { Interlocked.Decrement(ref waiting); }
+        throw new InvalidOperationException("An offline call check cannot open a database connection.");
+    }
 }
 
 sealed class ManualClock : TimeProvider

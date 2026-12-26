@@ -55,6 +55,39 @@ describe('Web Push receipt and notification click', () => {
     expect(handled).not.toHaveBeenCalled();
   });
 
+  for (const outcome of ['visible', 'hidden', 'account changed']) {
+    it(`handles rotation during an in-flight web registration when ${outcome}`, async () => {
+      let scope = 'alice';
+      Object.assign(service, {
+        auth: { isAuthenticated: () => true },
+        destroyRef: { destroyed: false },
+        registering: { set: jasmine.createSpy() },
+        registeredOnServer: () => true,
+        webRepairTimer: null,
+      });
+      spyOn(service, 'pushScope').and.callFake(() => scope);
+      spyOn(service, 'canRepairWeb').and.returnValue(outcome !== 'hidden');
+      let finish!: () => void;
+      const pending = new Promise<void>(resolve => finish = resolve);
+      const register = spyOn(service, 'initializeForScope').and.callFake(async () => {
+        await pending;
+        service.lastWebSuccessAt = Date.now();
+        return true;
+      });
+      const first = service.initialize();
+      service.handleServiceWorkerMessage({ type: 'nivra.push.subscriptionChanged' });
+      service.handleServiceWorkerMessage({ type: 'nivra.push.subscriptionChanged' });
+      expect(register).toHaveBeenCalledTimes(1);
+      if (outcome === 'account changed') scope = 'bob';
+      finish();
+      await first;
+      await service.registration?.promise;
+      expect(register).toHaveBeenCalledTimes(outcome === 'visible' ? 2 : 1);
+      if (outcome === 'hidden') expect(service.lastWebSuccessAt).toBe(0);
+      expect(handled).not.toHaveBeenCalled();
+    });
+  }
+
   it('replaces a subscription that expired during sleep while preserving a live one', async () => {
     const existing = { expirationTime: Date.now() - 1000, unsubscribe: jasmine.createSpy().and.resolveTo(true) };
     const renewed = { expirationTime: null };

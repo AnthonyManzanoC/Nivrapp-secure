@@ -1,4 +1,5 @@
 import { signal } from '@angular/core';
+import { fakeAsync, flushMicrotasks, tick } from '@angular/core/testing';
 import { of, Subject, throwError } from 'rxjs';
 import { HttpErrorResponse } from '@angular/common/http';
 import { ChatService } from './chat.service';
@@ -65,6 +66,43 @@ describe('continuous HTTP message synchronization', () => {
     expect(h.query().get('since')).toBe('2026-10-23T11:55:00.000Z');
     expect(h.query().get('sinceId')).toBe('');
   });
+
+  it('continues a long gap on an existing browser without a socket or a second list refresh', fakeAsync(() => {
+    const h = harness({ at, id: '00' });
+    const s = h.service;
+    s.auth.isAuthenticated = () => true;
+    s.refreshAccountReadState = jasmine.createSpy().and.resolveTo();
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    spyOnProperty(navigator, 'onLine', 'get').and.returnValue(true);
+    let count = 0;
+    s.api.get.and.callFake(() => of(page(String(++count).padStart(2, '0'), count <= 8)));
+    s.scheduleCatchup(s.captureSendContext(), s.messageLoadGeneration);
+    s.scheduleCatchup(s.captureSendContext(), s.messageLoadGeneration);
+    tick(2500); flushMicrotasks();
+    expect(count).toBe(8);
+    tick(2500); flushMicrotasks();
+    expect(h.query(8).get('sinceId')).toBe('08');
+    expect(JSON.parse(h.records.get(key)!)).toEqual({at,id:'09',caughtUp:true});
+    tick(30000);
+    expect(count).toBe(9);
+    expect(s.refreshAccountReadState).toHaveBeenCalledTimes(2);
+  }));
+
+  it('drops a deferred scan on lock, logout, offline or account replacement', fakeAsync(() => {
+    const s = harness().service;
+    s.auth.isAuthenticated = () => true;
+    s.messageLoadGeneration = 1;
+    let locked = true;
+    s.privateChats = {appLock: {isContentLocked: () => locked}};
+    const online = spyOnProperty(navigator, 'onLine', 'get').and.returnValue(true);
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    const schedule = () => s.scheduleCatchup(s.captureSendContext(), s.messageLoadGeneration);
+    schedule(); tick(2500);
+    locked = false; online.and.returnValue(false); schedule(); tick(2500);
+    online.and.returnValue(true); schedule(); s.messageLoadGeneration++; tick(2500);
+    schedule(); s.auth.session.set(null); tick(2500);
+    expect(s.api.get).not.toHaveBeenCalled();
+  }));
 
   it('does not adopt an old server response as a certified composite cursor', async () => {
     const h = harness({ at, id: 'a' });
