@@ -10,6 +10,19 @@ import static org.junit.Assert.*;
 public class NativePushMaintenancePolicyTest {
     private static final long NOW = TimeUnit.DAYS.toMillis(20);
 
+    @Test public void aFirstLoginNeedsDurableLookupBeforeFirebaseCanCallBack() {
+        assertTrue(NivraNativePushRegistration.needsTokenLookup("", "", "", 0, NOW, false));
+        assertTrue(NivraNativePushRegistration.needsTokenLookup("", "routing-b", "routing-a", NOW, NOW, true));
+        assertTrue(NivraNativePushRegistration.needsTokenLookup("", "routing-a", "routing-a",
+            NOW - TimeUnit.DAYS.toMillis(6), NOW, true));
+        assertTrue(NivraNativePushRegistration.needsTokenLookup("", "routing-a", "routing-a", NOW, NOW, false));
+    }
+
+    @Test public void aPendingRenewalOrFreshAccountDoesNotNeedAnotherBootstrap() {
+        assertFalse(NivraNativePushRegistration.needsTokenLookup("routing-a", "routing-a", "", 0, NOW, false));
+        assertFalse(NivraNativePushRegistration.needsTokenLookup("", "routing-a", "routing-a", NOW - 1, NOW, true));
+    }
+
     @Test public void freshConfirmedTokenDoesNotRestartTheRegistrationQueue() {
         assertTrue(NivraNativePushRegistration.registrationFresh("routing-a", "routing-a", NOW - 1000, NOW, true));
     }

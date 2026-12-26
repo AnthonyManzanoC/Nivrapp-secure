@@ -56,14 +56,14 @@ describe('Message information and receipt evidence',()=>{
   });
   it('keeps realtime read evidence when an older HTTP receipt response arrives',()=>{
     const state=signal({chat:[message({receipts:[{userId:'a',deviceId:'phone',readAt:read}]})]});
-    const service=Object.assign(Object.create(ChatService.prototype),{messagesByConversation:state,persistExistingMessage:()=>undefined}) as any;
+    const service=Object.assign(Object.create(ChatService.prototype),{auth:{session:()=>({user:{id:'me'}})},messagesByConversation:state,persistExistingMessage:()=>undefined}) as any;
     service.mergeMessageReceipts('message',[{userId:'a',deviceId:'phone',deliveredAt:delivered}]);
     expect(state().chat[0].receipts?.[0].readAt).toBe(read);
     expect(state().chat[0].receipts?.[0].deliveredAt).toBe(delivered);
   });
   it('keeps realtime read evidence when an older synchronized envelope is replayed',()=>{
     const state=signal({chat:[message({receipts:[{userId:'a',deviceId:'phone',readAt:read}]})]});
-    const service=Object.assign(Object.create(ChatService.prototype),{messagesByConversation:state,pendingHistoryEnvelopes:new Map(),applyPendingReactions:(value:ChatMessageVm)=>value,persistLocalMessage:()=>undefined,touchConversationFromMessage:()=>undefined,scheduleMessageExpiry:()=>undefined}) as any;
+    const service=Object.assign(Object.create(ChatService.prototype),{auth:{session:()=>({user:{id:'me'}})},messagesByConversation:state,pendingHistoryEnvelopes:new Map(),applyPendingReactions:(value:ChatMessageVm)=>value,persistLocalMessage:()=>undefined,touchConversationFromMessage:()=>undefined,scheduleMessageExpiry:()=>undefined}) as any;
     service.upsertMessage(message({receipts:[{userId:'a',deviceId:'phone',deliveredAt:delivered}]}));
     expect(state().chat[0].receipts?.[0].readAt).toBe(read);
   });

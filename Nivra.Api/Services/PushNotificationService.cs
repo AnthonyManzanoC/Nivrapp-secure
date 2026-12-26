@@ -1,4 +1,5 @@
 using System.Net;
+using System.Collections.Concurrent;
 using System.Buffers.Binary;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
@@ -399,7 +400,7 @@ public sealed class PushNotificationService(
                     conversation.Type == ConversationType.Group && !conversation.Participants.Any(participant =>
                         participant.UserId == userId && participant.RemovedAt == null), cancellationToken)) return true;
         }
-        var tokens = await destinations.ToListAsync(cancellationToken);
+        var tokens = await destinations.AsNoTracking().ToListAsync(cancellationToken);
         if (tokens.Count == 0)
         {
             return excludeDeviceId != null; // No other linked device needs to stop ringing.
@@ -416,9 +417,8 @@ public sealed class PushNotificationService(
             tokens = tokens.Skip(offset).Concat(tokens.Take(offset)).ToList();
         }
 
-        var changed = false;
+        var invalid = new ConcurrentQueue<PushTokenRecord>();
         var sentCount = 0;
-        var invalidCount = 0;
         var unreadableCount = 0;
         var skippedCount = 0;
         var transientCount = 0;
@@ -472,14 +472,9 @@ public sealed class PushNotificationService(
             {
                 Interlocked.Increment(ref sentCount);
             }
-            if (result.InvalidToken)
-            {
-                token.RevokedAt = DateTimeOffset.UtcNow;
-                Interlocked.Increment(ref invalidCount);
-                changed = true;
-            }
+            if (result.InvalidToken) invalid.Enqueue(token);
             else if (!result.Sent) Interlocked.Increment(ref transientCount);
-            if ((result.Sent || result.InvalidToken) && completePushToken is not null)
+            if (result.Sent && completePushToken is not null)
                 await completePushToken(token.Id);
         }
 
@@ -489,9 +484,19 @@ public sealed class PushNotificationService(
         }
         else foreach (var token in tokens) await DeliverAsync(token);
 
-        if (changed)
+        // A native renewal can replace the protected value in the same row while
+        // the provider is processing our request. Retire only the snapshot sent.
+        // Run updates serially after parallel delivery: DbContext is not thread-safe.
+        var obsoleteRejection = false;
+        foreach (var rejected in invalid)
         {
-            await db.SaveChangesAsync(cancellationToken);
+            var retiredAt = DateTimeOffset.UtcNow;
+            var retired = await db.PushTokens.Where(current =>
+                    current.Id == rejected.Id && current.UserId == userId && current.DeviceId == rejected.DeviceId &&
+                    current.RevokedAt == null && current.Provider == rejected.Provider &&
+                    current.TokenHash == rejected.TokenHash && current.TokenCiphertext == rejected.TokenCiphertext)
+                .ExecuteUpdateAsync(update => update.SetProperty(current => current.RevokedAt, retiredAt), cancellationToken);
+            if (retired == 0) obsoleteRejection = true;
         }
 
         if (pushType.Contains("call", StringComparison.OrdinalIgnoreCase) || sentCount == 0)
@@ -502,10 +507,14 @@ public sealed class PushNotificationService(
                 userId,
                 tokens.Count,
                 sentCount,
-                invalidCount,
+                invalid.Count,
                 unreadableCount,
                 skippedCount);
         }
+        // Keep an undelivered wake-up eligible while Android rotates its token.
+        // Messages can also recheck partial failures without repeating accepted
+        // destinations because their outbox persists per-destination progress.
+        if (!invalid.IsEmpty && (sentCount == 0 || obsoleteRejection || completePushToken is not null)) return false;
         return transientCount == 0 && unreadableCount == 0 && skippedCount == 0;
     }
 

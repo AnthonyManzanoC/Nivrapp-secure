@@ -53,6 +53,8 @@ export class AccountHistorySyncService implements OnDestroy {
   private remoteRestoreRequested = false;
   private readonly recentRemoteIds = new Set<string>();
   private remoteRestoreTimer: number | null = null;
+  private captureTimer: number | null = null;
+  private waitingForIdentity = false;
   private lastRestoreAt = 0;
   private restoreLatestOnWake = true;
   private readonly remoteHistory = this.signalr.events$.subscribe(event => {
@@ -91,7 +93,13 @@ export class AccountHistorySyncService implements OnDestroy {
       const ready = this.identity.state();
       untracked(() => {
         this.syncScope(scope);
-        if (ready === 'ready' || ready === 'password') void this.pump();
+        if (ready === 'ready' || ready === 'password') {
+          if (this.waitingForIdentity) {
+            this.waitingForIdentity = false;
+            this.retryAt = 0;
+          }
+          void this.pump();
+        }
       });
     });
   }
@@ -125,6 +133,7 @@ export class AccountHistorySyncService implements OnDestroy {
     this.subscription.unsubscribe();
     this.remoteHistory.unsubscribe();
     this.cancelRemoteRestoreTimer();
+    this.cancelCaptureTimer();
   }
   private currentScope(): string {
     const session = this.auth.session();
@@ -146,7 +155,9 @@ export class AccountHistorySyncService implements OnDestroy {
       this.recentRemoteIds.clear();
       this.lastRestoreAt = 0;
       this.restoreLatestOnWake = true;
+      this.waitingForIdentity = false;
       this.cancelRemoteRestoreTimer();
+      this.cancelCaptureTimer();
       this.state.set('idle');
     }
     return scope;
@@ -190,6 +201,27 @@ export class AccountHistorySyncService implements OnDestroy {
     this.remoteRestoreTimer = null;
   }
 
+  private cancelCaptureTimer(): void {
+    if (this.captureTimer != null) window.clearTimeout(this.captureTimer);
+    this.captureTimer = null;
+  }
+
+  // Continue bounded local batches without making another download due.
+  // A photo queued during the last POST would otherwise wait for the 15 s tick.
+  private scheduleCaptureContinuation(scope: string): void {
+    if (this.destroyed || this.captureTimer != null || this.running || this.currentScope() !== scope
+        || this.lock.isContentLocked() || document.visibilityState === 'hidden' || navigator.onLine === false) return;
+    const live = this.queued.size > 0;
+    const backlog = this.scanPrepared ? this.scans.some(scan => !scan.complete)
+      : this.restoreComplete && !this.auth.isFirstUseOfNewAccount?.();
+    if (!live && !backlog) return;
+    const delay = Math.max(live ? 750 : 5000, this.retryAt - Date.now());
+    this.captureTimer = window.setTimeout(() => {
+      this.captureTimer = null;
+      if (scope === this.currentScope()) void this.pump();
+    }, delay);
+  }
+
   private owner(): SyncOwner {
     const session=this.auth.session();if(this.destroyed||!session||this.lock.isContentLocked())throw Error('La cuenta está bloqueada.');
     const scope = this.currentScope(), userId = session.user.id, deviceId = session.device.id;
@@ -216,14 +248,17 @@ export class AccountHistorySyncService implements OnDestroy {
     const captureDue = this.queued.size > 0 || !freshlyRegistered && (!this.scanPrepared
       || this.scans.some(scan => !scan.complete) || now > this.scanAt + 5 * MINUTE);
     if (!restoreDue && !captureDue) return;
+    this.cancelCaptureTimer();
     const operation = { scope };
     this.running = operation;
     try{
       const owner=this.owner(),root=await this.identity.historyRoot(); owner.assert();
       if (!root) {
+        this.waitingForIdentity = true;
         this.retryAt = Date.now() + 15_000;
         return;
       }
+      this.waitingForIdentity = false;
       if(!navigator.locks)throw Error('El almacenamiento necesita exclusión entre pestañas.');
       await navigator.locks.request(`nivra-account-history:${owner.userId}:${owner.deviceId}`,{ifAvailable:true},async lease=>{
         owner.assert();
@@ -258,7 +293,7 @@ export class AccountHistorySyncService implements OnDestroy {
         if (captureDue || this.queued.size) await this.capture(owner, !freshlyRegistered);
         owner.assert();
         this.state.set((this.restoreComplete || noPriorHistory) && !this.remoteRestoreRequested
-          && this.scans.every(scan => scan.complete) && !this.queued.size ? 'ready' : 'syncing');
+          && (freshlyRegistered || this.scanPrepared) && this.scans.every(scan => scan.complete) && !this.queued.size ? 'ready' : 'syncing');
       });
     }catch(error){
       // Older API versions and offline dependencies keep P2P/history recovery intact; never declare success.
@@ -271,6 +306,7 @@ export class AccountHistorySyncService implements OnDestroy {
       if(this.running===operation){
         this.running=null;
         this.scheduleRemoteRestore();
+        this.scheduleCaptureContinuation(scope);
       }
     }
   }
@@ -348,7 +384,9 @@ export class AccountHistorySyncService implements OnDestroy {
 
   private async capture(owner = this.owner(), includeScan = true):Promise<void>{
     if(this.scanPrepared&&Date.now()>this.scanAt+5*MINUTE&&this.scans.every(scan=>scan.complete))this.scanPrepared=false;
-    if(includeScan && !this.scanPrepared){
+    // The first outgoing message should not wait for every local catalogue
+    // (including older devices) to open. Prepare it on the next idle turn.
+    if(includeScan && !this.scanPrepared && !this.queued.size){
       const accounts=[...new Set([owner.userId,...await this.history.accountKeysForUser(owner.userId)])].filter(key=>key===owner.userId||key.startsWith(owner.userId+':'));owner.assert();
       const scans:Scan[]=[];
       const previous=new Map(this.scans.map(scan=>[JSON.stringify([scan.account,scan.conversation]),scan]));
@@ -364,7 +402,7 @@ export class AccountHistorySyncService implements OnDestroy {
     for(let turn=0;turn<MAX_PAGES_PER_TURN;turn++){
       let messages=[...this.queued.values()].filter(message=>!this.uploaded.has(message.id)).slice(0,PAGE_SIZE);
       if(!messages.length){
-        if (!includeScan) return;
+        if (!includeScan || !this.scanPrepared) return;
         const scan=this.scans.find(value=>!value.complete);if(!scan)return;
         const options={limit:PAGE_SIZE,before:scan.before,beforeId:scan.beforeId};
         const [primary,deliveries]=await Promise.all([this.history.conversationMessagesPage(scan.account,scan.conversation,options),this.history.conversationMessagesPage(scan.account,'ratchet-receipt:'+scan.conversation,options)]);owner.assert();

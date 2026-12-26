@@ -1,4 +1,5 @@
 import { Injectable, OnDestroy, inject } from '@angular/core';
+import { mergeReceiptEvidence } from '../utils/receipt-time';
 import { firstValueFrom, Subject, timeout } from 'rxjs';
 import { environment } from '../../../environments/environment';
 import { ChatMessageVm, ChatPayload, MessageHistoryRecoveryResponse, MessageResponse } from '../models/nivra.models';
@@ -225,7 +226,13 @@ export class HistoryArchiveService implements OnDestroy {
         const saved = await this.history.messageById(owner.userId, record.conversationId, record.id);
         if (!saved) throw Error('No se pudo guardar el historial recibido.');
         owner.assert();
-        if (record === message && !saved.decryptError) imported.push({ message: saved, guard });
+        if (record === message && !saved.decryptError) {
+          // Preserve the local edit, but carry the current server receipts into
+          // the open conversation even when the payload was already readable.
+          const retained = server.receipts?.length
+            ? { ...saved, receipts: mergeReceiptEvidence(saved.receipts ?? [], server.receipts) } : saved;
+          imported.push({ message: retained, guard });
+        }
       }
     }
     // Publish only rows retained by the local merge. A readable live row can

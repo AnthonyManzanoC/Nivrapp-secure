@@ -3,7 +3,7 @@
   <p class="intro">{{ 'NOTIFY.INTRO' | translate:'Revisa estos pasos si no recibes mensajes o llamadas. Puedes comprobar los ajustes sin pedir permisos.' }}</p>
   <ul aria-live="polite" aria-relevant="text">
     <li [class.ok]="permissionOk()" [class.warn]="blocked()">
-      <ion-icon [name]="permissionOk() ? 'checkmark-circle-outline' : blocked() ? 'alert-circle-outline' : 'ellipse-outline'" aria-hidden="true" />
+      <i class="status-mark" aria-hidden="true"></i>
       <strong>{{ 'NOTIFY.PERMISSION' | translate:'1. Permiso del dispositivo' }}</strong>
       <span>{{ ('NOTIFY.PERMISSION_' + permission()) | translate:permissionLabel() }}</span>
       @if (android && permission() === 'granted') {
@@ -21,18 +21,26 @@
       }
     </li>
     <li [class.ok]="checked() && reachable()" [class.warn]="checked() && !reachable()">
-      <ion-icon [name]="!checked() ? 'ellipse-outline' : reachable() ? 'checkmark-circle-outline' : 'alert-circle-outline'" aria-hidden="true" />
+      <i class="status-mark" aria-hidden="true" [class.checking]="busy()"></i>
       <strong>{{ 'NOTIFY.CONNECTION' | translate:'2. Conexión con Nivra' }}</strong>
-      <span>{{ (!checked() ? 'NOTIFY.UNCHECKED' : reachable() ? 'NOTIFY.CONNECTED' : 'NOTIFY.OFFLINE') | translate:(!checked() ? 'Sin comprobar' : reachable() ? 'Disponible' : 'No se pudo comprobar. Revisa tu conexión y vuelve a intentar.') }}</span>
+      <span>
+        @if (busy()) {
+          {{ 'NOTIFY.CHECKING' | translate:'Comprobando…' }}
+        } @else if (checkedAt(); as last) {
+          {{ 'NOTIFY.CONNECTED' | translate:'Disponible' }} · <time [attr.datetime]="last.iso">{{ last.time }}</time>
+        } @else {
+          {{ (checked() ? 'NOTIFY.OFFLINE' : 'NOTIFY.UNCHECKED') | translate:(checked() ? 'No se pudo comprobar. Revisa tu conexión y vuelve a intentar.' : 'Sin comprobar') }}
+        }
+      </span>
     </li>
     @if (!desktop) {
       <li [class.ok]="checked() && reachable() && push.serverReady()" [class.warn]="checked() && reachable() && !push.serverReady()">
-        <ion-icon [name]="!checked() || !reachable() ? 'ellipse-outline' : push.serverReady() ? 'checkmark-circle-outline' : 'alert-circle-outline'" aria-hidden="true" />
+        <i class="status-mark" aria-hidden="true"></i>
         <strong>{{ 'NOTIFY.SERVICE' | translate:'3. Servicio de avisos' }}</strong>
         <span>{{ (!checked() || !reachable() ? 'NOTIFY.UNCHECKED' : push.serverReady() ? 'NOTIFY.CONFIGURED' : 'NOTIFY.SERVER_PENDING') | translate:(!checked() || !reachable() ? 'Sin comprobar' : push.serverReady() ? 'Configurado' : 'No está disponible en el servidor. No se arregla cambiando los permisos del teléfono.') }}</span>
       </li>
       <li [class.ok]="registered() === true" [class.warn]="registered() === false">
-        <ion-icon [name]="registered() === null ? 'ellipse-outline' : registered() ? 'checkmark-circle-outline' : 'alert-circle-outline'" aria-hidden="true" />
+        <i class="status-mark" aria-hidden="true"></i>
         <strong>{{ 'NOTIFY.REGISTRATION' | translate:'4. Registro de este dispositivo' }}</strong>
         @if (registered() === false && (blocked() || !push.serverReady())) {
           <span>{{ 'BROADCAST.UNCONFIRMED' | translate:'Sin confirmar' }}</span>

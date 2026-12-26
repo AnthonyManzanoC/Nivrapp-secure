@@ -15,9 +15,27 @@ li {
   border-radius: 14px;
   background: var(--nivra-panel-solid);
 }
-li > ion-icon { grid-row: 1 / 3; font-size: 21px; color: var(--nivra-muted); }
-li.ok > ion-icon { color: var(--nivra-brand-2); }
-li.warn > ion-icon { color: var(--nivra-amber); }
+li > ion-icon, .status-mark { grid-row: 1 / 3; font-size: 21px; color: var(--nivra-muted); }
+.status-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1.5px solid var(--nivra-line);
+  font-size: 14px;
+  line-height: 1;
+  font-weight: 700;
+  font-style: normal;
+  box-sizing: border-box;
+}
+li.ok .status-mark { background: var(--nivra-brand); color: var(--nivra-on-brand); border-color: transparent; }
+li.ok .status-mark::before { content: '✓'; }
+li.warn { border-color: color-mix(in srgb, var(--nivra-amber) 50%, var(--nivra-line)); }
+li.warn .status-mark { color: var(--nivra-amber); border-color: currentColor; }
+li.warn .status-mark::before { content: '!'; }
+.status-mark.checking { border-inline-start-color: var(--nivra-brand-2); }
+time { white-space: nowrap; font-variant-numeric: tabular-nums; }
 li > strong, li > span { grid-column: 2; }
 strong { font-size: 14px; line-height: 1.45; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0; }
@@ -61,7 +79,7 @@ a { color: var(--nivra-brand-2); display: inline-block; padding: 16px 0; font-si
   .actions button, .channel-warning button { width: 100%; flex-basis: 100%; }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .working { animation: checking 1s linear infinite; }
+  .working, .status-mark.checking { animation: checking 1s linear infinite; }
   @keyframes checking { to { transform: rotate(1turn); } }
 }
 .channel-warning {

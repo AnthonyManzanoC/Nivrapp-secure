@@ -55,6 +55,29 @@ describe('Communities ownership and network retries',()=>{
     expect(api.get).toHaveBeenCalledTimes(2);
     expect(service.items()).toEqual([updated]);
   }));
+  it('recovers a timed-out directory without losing the last snapshot or repeating a write',fakeAsync(()=>{
+    spyOnProperty(document, 'visibilityState').and.returnValue('visible');
+    api.get.calls.reset();
+    api.get.and.returnValues(new Subject(), of([{...item,name:'Recuperada'}]));
+    void service.load();
+    tick(30_000);
+    expect(service.loading()).toBeFalse();
+    expect(service.items()).toEqual([item]);
+    tick(3000);
+    expect(api.get).toHaveBeenCalledTimes(2);
+    expect(service.items()[0].name).toBe('Recuperada');
+    expect(service.error()).toBe('');
+    expect(api.post).not.toHaveBeenCalled();
+  }));
+  it('cancels delayed community reads on account change and never retries an authorization failure',fakeAsync(()=>{
+    spyOnProperty(document, 'visibilityState').and.returnValue('visible');
+    api.get.calls.reset();
+    api.get.and.returnValues(throwError(()=>({status:503})),throwError(()=>({status:403})));
+    void service.load(); tick();
+    session.set({user:{id:'B'},device:{id:'B'}}); TestBed.flushEffects(); tick(60000);
+    expect(service.items()).toEqual([]);
+    expect(api.get).toHaveBeenCalledTimes(2);
+  }));
   it('restores the directory when connectivity returns',fakeAsync(()=>{
     api.get.and.returnValue(throwError(()=>({status:0})));
     void service.load();

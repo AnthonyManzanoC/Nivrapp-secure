@@ -27,8 +27,9 @@ public final class NivraPushMaintenanceWorker extends Worker {
                 if (isStopped() || NivraNativePushRegistration.readAll(context).isEmpty()) {
                     return Result.success();
                 }
-                NivraNativePushRegistration.reconcileObservedToken(context, token, observation,
+                FcmTokenOrder.Decision decision = NivraNativePushRegistration.reconcileObservedToken(context, token, observation,
                     getInputData().getBoolean(FORCE_RENEWAL, false));
+                if (decision == FcmTokenOrder.Decision.RETRY) return Result.retry();
             }
             return Result.success();
         } catch (InterruptedException interrupted) {

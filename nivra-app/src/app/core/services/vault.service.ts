@@ -65,6 +65,7 @@ export class VaultService {
   private scopeEpoch = 0;
   private destroyed = false;
   private readonly roomRevisions = new Map<string, number>();
+  private roomJoinRevision = 0;
   private searchRevision = 0;
   private loadRevision = 0;
   private voiceRevision = 0;
@@ -128,7 +129,10 @@ export class VaultService {
       if (event.type === 'connected' || event.type === 'reconnected') {
         void this.rejoinActiveRoom();
       }
-      if (event.type === 'disconnected') this.joinedRoomId.set(null);
+      if (event.type === 'disconnected') {
+        this.roomJoinRevision++;
+        this.joinedRoomId.set(null);
+      }
     });
 
     effect(() => {
@@ -230,7 +234,7 @@ export class VaultService {
       if (rooms !== null) this.rooms.set(rooms.filter(room => !this.pendingRoomLeaves.has(room.id)));
       this.items.set(decoded);
       const activeId = this.activeRoomId();
-      if (activeId && rooms !== null && !rooms.some((room) => room.id === activeId && !room.closedAt && this.currentMember(room)?.status === 'Active')) {
+      if (activeId && rooms !== null && !rooms.some((room) => room.id === activeId && this.roomAvailable(room) && this.currentMember(room)?.status === 'Active')) {
         this.clearRoomMessages(activeId);
         this.setActiveRoom(null);
       }
@@ -381,8 +385,10 @@ export class VaultService {
     }
     this.setActiveRoom(roomId);
     this.joinedRoomId.set(null);
+    const joinRevision = ++this.roomJoinRevision;
     await this.realtime.joinVaultRoom(roomId);
     this.checkContext(context);
+    if (!this.isCurrentJoin(roomId, joinRevision)) return;
     this.joinedRoomId.set(roomId);
     this.messagesByRoom.update((state) => ({ ...state, [roomId]: state[roomId] ?? [] }));
   }
@@ -954,8 +960,9 @@ export class VaultService {
     const roomRevision = this.roomRevisions.get(room.id) ?? 0;
     const checkRoom = () => {
       this.checkContext(context);
-      if (room.closedAt || this.pendingRoomLeaves.has(room.id) || (this.roomRevisions.get(room.id) ?? 0) !== roomRevision) throw new Error('La sala ya se cerró.');
+      if (!this.roomAvailable(room) || this.pendingRoomLeaves.has(room.id) || (this.roomRevisions.get(room.id) ?? 0) !== roomRevision) throw new Error('La sala ya se cerró.');
     };
+    checkRoom();
     if (room.retentionMode === 'BurnOnExit' && !room.members.some(member => member.userId !== context.userId && member.status === 'Active')) {
       throw new Error('Espera a que tu contacto entre al chat incógnito. Los mensajes temporales no se guardan para entregarlos después.');
     }
@@ -1186,18 +1193,29 @@ export class VaultService {
     }
     const roomId = this.activeRoomId();
     const room = roomId ? this.rooms().find((candidate) => candidate.id === roomId) : null;
-    if (roomId && (!room || this.currentMember(room)?.status === 'Active')) {
+    if (roomId && !this.pendingRoomLeaves.has(roomId) && (!room || (this.roomAvailable(room) && this.currentMember(room)?.status === 'Active'))) {
+      const joinRevision = ++this.roomJoinRevision;
       this.joinedRoomId.set(null);
       try {
         await this.realtime.joinVaultRoom(roomId);
-        if (this.isCurrent(context) && this.activeRoomId() === roomId) this.joinedRoomId.set(roomId);
-      } catch { if (this.isCurrent(context)) await this.load(); }
+        if (this.isCurrent(context) && this.isCurrentJoin(roomId, joinRevision)) this.joinedRoomId.set(roomId);
+      } catch { if (this.isCurrent(context) && this.isCurrentJoin(roomId, joinRevision)) await this.load(); }
       if (!this.isCurrent(context)) return;
     }
   }
 
+  private isCurrentJoin(roomId: string, revision: number): boolean {
+    if (this.roomJoinRevision !== revision || this.activeRoomId() !== roomId || this.pendingRoomLeaves.has(roomId)) return false;
+    const room = this.activeRoom();
+    return !room || (this.roomAvailable(room) && this.currentMember(room)?.status === 'Active');
+  }
+
   private setActiveRoom(roomId: string | null): void {
     this.ensureCurrentScope();
+    if (roomId !== this.activeRoomId()) {
+      this.roomJoinRevision++;
+      this.joinedRoomId.set(null);
+    }
     const key = this.activeRoomStorageKey();
     this.activeRoomId.set(roomId);
     if (!key) return;

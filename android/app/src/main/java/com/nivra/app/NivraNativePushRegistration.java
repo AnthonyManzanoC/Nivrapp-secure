@@ -44,6 +44,7 @@ final class NivraNativePushRegistration {
     static final String MAINTENANCE_WORK_NAME = "nivra-native-push-maintenance";
     static final String ACTION_PRIVACY_CHANGED = "com.nivra.app.NOTIFICATION_PRIVACY_CHANGED";
     private static final String TOKEN_REPAIR_WORK_NAME = "nivra-native-push-token-repair";
+    private static final String TOKEN_BOOTSTRAP_WORK_NAME = "nivra-native-push-token-bootstrap";
     private static final long REGISTRATION_FRESH_MS = TimeUnit.HOURS.toMillis(24);
     private static final FcmTokenOrder tokenOrder = new FcmTokenOrder();
     private NivraNativePushRegistration() { }
@@ -64,7 +65,7 @@ final class NivraNativePushRegistration {
         write(context, root);
         clearNewlyProtectedNotifications(context, root, previousPrivacy);
         if (isScopeChange(previousUser, previousDevice, next.optString("userId"), next.optString("deviceId"))) clearCallNotifications(context, previousUser, previousDevice);
-        schedule(context, accounts, registrationChanged);
+        schedule(context, root, registrationChanged);
     }
 
     static synchronized void syncAll(Context context, JSObject options) throws Exception {
@@ -100,7 +101,7 @@ final class NivraNativePushRegistration {
             if (indexOf(next, prior.optString("userId"), prior.optString("deviceId")) < 0)
                 clearNotifications(context, prior.optString("userId"), prior.optString("deviceId"));
         }
-        if (next.length() == 0) cancelWork(context); else schedule(context, next, registrationChanged);
+        if (next.length() == 0) cancelWork(context); else schedule(context, root, registrationChanged);
     }
 
     private static boolean hasNewEpoch(JSONObject next, JSONObject previous) {
@@ -431,10 +432,11 @@ final class NivraNativePushRegistration {
         catch (Exception unavailable) { queueTokenRepair(context); }
     }
 
-    static synchronized void reconcileObservedToken(Context context, String token, long observation, boolean forceRenewal) throws Exception {
+    static synchronized FcmTokenOrder.Decision reconcileObservedToken(Context context, String token, long observation, boolean forceRenewal) throws Exception {
         if (token == null || token.trim().isEmpty()) throw new IllegalStateException("FCM token unavailable.");
-        if (!tokenOrder.accept(observation)) return;
-        reconcileToken(context, token, forceRenewal);
+        FcmTokenOrder.Decision decision = tokenOrder.decide(observation, forceRenewal);
+        if (decision == FcmTokenOrder.Decision.APPLY) reconcileToken(context, token, forceRenewal);
+        return decision;
     }
 
     static synchronized void reconcileToken(Context context, String token) throws Exception {
@@ -473,6 +475,12 @@ final class NivraNativePushRegistration {
         return forceRenewal || !pendingToken.isEmpty() || !registrationFresh(token, registeredToken, registeredAt, now, fcmReady);
     }
 
+    static boolean needsTokenLookup(String pendingToken, String routingToken, String registeredToken,
+                                    long registeredAt, long now, boolean fcmReady) {
+        // A pending token already has its own durable renewal worker.
+        return pendingToken.isEmpty() && !registrationFresh(routingToken, registeredToken, registeredAt, now, fcmReady);
+    }
+
     static synchronized void resumePending(Context context) {
         // The process can die between saving an FCM callback and WorkManager
         // accepting the request. A fresh lookup is not required to resume that
@@ -484,16 +492,29 @@ final class NivraNativePushRegistration {
         }
     }
 
-    private static void schedule(Context context, JSONArray accounts, boolean registrationChanged) {
+    private static void schedule(Context context, JSONObject root, boolean registrationChanged) {
         // A new epoch needs a worker with the new scope or credentials.
         // Repeated resume/privacy syncs should preserve an existing retry's backoff.
+        boolean pending = false, needsLookup = false;
+        JSONArray accounts = root.optJSONArray("accounts");
+        String routingToken = root.optString("routingToken");
+        long now = System.currentTimeMillis();
         for (int i = 0; i < accounts.length(); i++) {
             JSONObject account = accounts.optJSONObject(i);
-            if (account == null || account.optString("pendingToken").isEmpty()) continue;
+            if (account == null) continue;
+            String token = account.optString("pendingToken");
+            pending |= !token.isEmpty();
+            needsLookup |= needsTokenLookup(token, routingToken, account.optString("registeredToken"),
+                account.optLong("registeredAt"), now, account.optBoolean("fcmReady"));
+        }
+        if (pending) {
             if (registrationChanged) enqueueRegistration(context, ExistingWorkPolicy.REPLACE);
             else enqueueRegistration(context, ExistingWorkPolicy.KEEP);
-            break;
         }
+        // The process may disappear before getToken() calls back, especially on
+        // an offline first login. Schedule a network-constrained lookup now.
+        // Keep this separate so it cannot consume a forced delivery-gap repair.
+        if (needsLookup) enqueueTokenLookup(context, TOKEN_BOOTSTRAP_WORK_NAME, false);
         PeriodicWorkRequest maintenance = new PeriodicWorkRequest.Builder(NivraPushMaintenanceWorker.class, 12, TimeUnit.HOURS, 1, TimeUnit.HOURS)
             .setConstraints(new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build();
@@ -512,15 +533,19 @@ final class NivraNativePushRegistration {
     static synchronized void queueTokenRepair(Context context) {
         // The worker checks for a saved session before contacting Firebase. The
         // callback may run while Android Keystore is temporarily unavailable.
+        enqueueTokenLookup(context, TOKEN_REPAIR_WORK_NAME, true);
+    }
+    private static void enqueueTokenLookup(Context context, String workName, boolean forceRenewal) {
         OneTimeWorkRequest repair = new OneTimeWorkRequest.Builder(NivraPushMaintenanceWorker.class)
-            .setInputData(new Data.Builder().putBoolean(NivraPushMaintenanceWorker.FORCE_RENEWAL, true).build())
+            .setInputData(new Data.Builder().putBoolean(NivraPushMaintenanceWorker.FORCE_RENEWAL, forceRenewal).build())
             .setConstraints(new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build();
-        WorkManager.getInstance(context).enqueueUniqueWork(TOKEN_REPAIR_WORK_NAME, ExistingWorkPolicy.KEEP, repair);
+        WorkManager.getInstance(context).enqueueUniqueWork(workName, ExistingWorkPolicy.KEEP, repair);
     }
     private static void cancelWork(Context context) {
         WorkManager work = WorkManager.getInstance(context);
         work.cancelUniqueWork(WORK_NAME); work.cancelUniqueWork(MAINTENANCE_WORK_NAME); work.cancelUniqueWork(TOKEN_REPAIR_WORK_NAME);
+        work.cancelUniqueWork(TOKEN_BOOTSTRAP_WORK_NAME);
     }
 
     static synchronized boolean isCurrent(Context context, JSONObject snapshot, String token) {

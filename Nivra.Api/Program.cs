@@ -172,6 +172,7 @@ builder.Services.AddRateLimiter(options =>
         });
     });
 
+    HistorySyncRateLimit.AddTo(options);
     options.AddPolicy("auth", context =>
     {
         var current = context.GetCurrentUser();

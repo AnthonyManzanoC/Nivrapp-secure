@@ -63,6 +63,10 @@ export class PushService {
   private nativeBound = false;
   private registration: { scope: string; promise: Promise<boolean> } | null = null;
   private registrationRevision = 0;
+  private statusRead: { scope: string; revision: number; promise: Promise<boolean> } | null = null;
+  private permissionRead = 0;
+  private webRepairTimer: number | null = null;
+  private webRepairAttempt = 0;
   private lastWebSuccessAt = 0;
   private observedNativeSession = false;
   private registrationEpoch = 0;
@@ -120,7 +124,7 @@ export class PushService {
     document.addEventListener('visibilitychange', foregroundRepair);
     const desktopEvents = this.desktop.events$.subscribe(data => void this.handlePushData(data, 'desktop-inactive').catch(() => undefined));
     this.destroyRef.onDestroy(() => {
-      desktopEvents.unsubscribe(); this.cancelNativeRepair();
+      desktopEvents.unsubscribe(); this.cancelNativeRepair(); this.cancelWebRepair();
       window.removeEventListener('online', foregroundRepair); window.removeEventListener('focus', foregroundRepair);
       document.removeEventListener('visibilitychange', foregroundRepair);
       for (const notification of this.browserNotifications) notification.close();
@@ -144,6 +148,7 @@ export class PushService {
       const pushScope = this.pushScope();
       if (pushScope !== this.observedPushScope) {
         this.observedPushScope = pushScope;
+        this.cancelWebRepair();
         for (const toast of this.foregroundToasts.keys()) void toast.dismiss(undefined, 'account-changed').catch(() => undefined);
         this.tokenId.set(null); this.registeredOnServer.set(null); this.serverReady.set(false);
         this.lastWebSuccessAt = 0;
@@ -180,7 +185,12 @@ export class PushService {
       if (this.registration?.promise !== promise) return;
       this.registration = null;
       this.registering.set(false);
-      if (this.destroyRef.destroyed || scope !== this.pushScope() || !Capacitor.isNativePlatform()) return;
+      if (this.destroyRef.destroyed || scope !== this.pushScope()) return;
+      if (!Capacitor.isNativePlatform()) {
+        if (this.registeredOnServer() === true && this.lastWebSuccessAt) this.cancelWebRepair();
+        else this.scheduleWebRepair();
+        return;
+      }
       if (this.nativeRegistrationReady()) {
         this.lastNativeSuccessAt = Date.now(); this.nativeRepairAttempt = 0; this.cancelNativeRepair();
       } else this.scheduleNativeRepair();
@@ -290,11 +300,12 @@ export class PushService {
   }
 
   async refreshPermission(): Promise<NotificationPermission | 'unsupported'> {
+    const request = ++this.permissionRead;
     const scope = this.pushScope();
     if (Capacitor.isNativePlatform()) {
       const result = await this.nativePermissions.check().catch(() => null);
       const settings = await this.nativeDevice.notificationStatus?.().catch(() => undefined);
-      if (scope !== this.pushScope()) return this.permission();
+      if (this.destroyRef.destroyed || request !== this.permissionRead || scope !== this.pushScope()) return this.permission();
       const permission = result ? this.mapNativePermission(result.receive) : this.permission();
       // Android 13 reports notifications disabled before the first runtime
       // permission too. That is an opportunity to ask, not a settings denial.
@@ -352,16 +363,42 @@ export class PushService {
     }, delay);
   }
 
-  async refreshStatus(): Promise<boolean> {
-    const revision = this.registrationRevision;
-    const session = this.auth.session();
-    const scope = session ? session.user.id + ':' + session.device.id : '';
-    const generation = this.auth.sessionGeneration?.();
-    const current = () => {
-      const now = this.auth.session();
-      return !!scope && !!now && scope === now.user.id + ':' + now.device.id && generation === this.auth.sessionGeneration?.();
-    };
-    if (!this.auth.isAuthenticated()) return false;
+  private cancelWebRepair(): void {
+    if (this.webRepairTimer !== null) window.clearTimeout(this.webRepairTimer);
+    this.webRepairTimer = null;
+    this.webRepairAttempt = 0;
+  }
+
+  private canRepairWeb(): boolean {
+    return !this.destroyRef.destroyed && !Capacitor.isNativePlatform() && !this.isElectronRuntime()
+      && this.auth.isAuthenticated() && document.visibilityState !== 'hidden' && navigator.onLine !== false
+      && 'serviceWorker' in navigator && 'Notification' in window && Notification.permission === 'granted'
+      && this.permission() !== 'unsupported';
+  }
+
+  private scheduleWebRepair(): void {
+    if (this.webRepairTimer !== null || !this.canRepairWeb()) return;
+    const scope = this.pushScope();
+    const delay = Math.min(300_000, 15_000 * 2 ** Math.min(this.webRepairAttempt++, 5));
+    this.webRepairTimer = window.setTimeout(() => {
+      this.webRepairTimer = null;
+      if (scope === this.pushScope() && this.canRepairWeb()) void this.initialize().catch(() => undefined);
+    }, delay);
+  }
+
+  refreshStatus(): Promise<boolean> {
+    if (this.destroyRef.destroyed || !this.auth.isAuthenticated()) return Promise.resolve(false);
+    const scope = this.pushScope(), revision = this.registrationRevision;
+    if (this.statusRead?.scope === scope && this.statusRead.revision === revision) return this.statusRead.promise;
+    const promise = this.readStatus(scope, revision).finally(() => {
+      if (this.statusRead?.promise === promise) this.statusRead = null;
+    });
+    this.statusRead = { scope, revision, promise };
+    return promise;
+  }
+
+  private async readStatus(scope: string, revision: number): Promise<boolean> {
+    const current = () => !this.destroyRef.destroyed && !!scope && scope === this.pushScope();
     await this.refreshPermission();
     if (!current() || !await this.auth.ensureFreshSession() || !current()) return false;
     const status = await firstValueFrom(this.api.get<PushStatusResponse>('/push-tokens/status').pipe(timeout(12_000))).catch(() => null);
@@ -370,6 +407,12 @@ export class PushService {
     if (!status) { this.serverReady.set(false); this.registeredOnServer.set(null); return false; }
     this.serverReady.set(Capacitor.isNativePlatform() ? status.fcmReady ?? status.serverReady : status.serverReady);
     this.registeredOnServer.set(status.hasRegistration ?? null);
+    if (status.hasRegistration === false && this.permission() === 'granted') {
+      this.lastNativeSuccessAt = 0;
+      this.lastWebSuccessAt = 0;
+      if (Capacitor.isNativePlatform()) this.scheduleNativeRepair();
+      else this.scheduleWebRepair();
+    }
     return true;
   }
 
@@ -382,6 +425,8 @@ export class PushService {
     if (this.tokenId() !== id) return;
     this.registrationRevision++;
     this.tokenId.set(null);
+    this.cancelWebRepair();
+    this.cancelNativeRepair();
     this.registeredOnServer.set(false);
   }
 
@@ -455,6 +500,7 @@ export class PushService {
     if (options.requestPermission && permission === 'default') {
       permission = this.mapNativePermission((await this.nativePermissions.request()).receive);
       if (!current()) return false;
+      this.permissionRead++;
       this.permission.set(permission);
     }
     if (permission !== 'granted') return false;

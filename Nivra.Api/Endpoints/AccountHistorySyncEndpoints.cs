@@ -38,7 +38,7 @@ public static partial class EndpointExtensions
 
     public static void MapAccountHistorySyncEndpoints(this WebApplication app)
     {
-        var routes=app.MapGroup("/account/history-sync").RequireRateLimiting("auth");
+        var routes=app.MapGroup("/account/history-sync").RequireRateLimiting(HistorySyncRateLimit.Name);
         routes.MapPost("/",async Task<IResult>(AccountHistoryUpload request,HttpContext http,NivraDbContext db,TimeProvider clock,IConfiguration configuration,
             IHubContext<NivraHub> hub,ILoggerFactory loggerFactory,CancellationToken ct)=>{
             var current=http.GetCurrentUser();if(current is null)return Results.Unauthorized();

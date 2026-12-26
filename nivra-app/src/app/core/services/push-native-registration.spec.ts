@@ -192,6 +192,45 @@ describe('saved account push registration and routing', () => {
     expect(api.get).not.toHaveBeenCalled();
   });
 
+  it('coalesces diagnostics from the guide and resume for the same active registration', async () => {
+    session.set(account()); await flush();
+    const status = new Subject<any>();
+    api.get.and.returnValue(status);
+    const first = service.refreshStatus();
+    expect(service.refreshStatus()).toBe(first);
+    for (let i = 0; i < 15 && !api.get.calls.any(); i++) await Promise.resolve();
+    expect(api.get).toHaveBeenCalledTimes(1);
+    status.next({ hasRegistration: true, fcmReady: true });
+    expect(await first).toBeTrue();
+    expect(service.registeredOnServer()).toBeTrue();
+  });
+
+  it('retries a missing browser registration once per interval and cancels on account change', async () => {
+    session.set(account()); await flush();
+    (Capacitor.isNativePlatform as jasmine.Spy).and.returnValue(false);
+    spyOnProperty(document, 'visibilityState').and.returnValue('visible');
+    spyOnProperty(Notification, 'permission').and.returnValue('granted');
+    api.get.and.returnValue(of({ hasRegistration: false, serverReady: true }));
+    await service.refreshStatus();
+    const timer = (service as any).webRepairTimer;
+    expect(timer).not.toBeNull();
+    await service.refreshStatus();
+    expect((service as any).webRepairTimer).toBe(timer);
+    session.set(account('bob')); await flush();
+    expect((service as any).webRepairTimer).toBeNull();
+  });
+
+  it('ignores an older OS permission check that resolves after the current one', async () => {
+    session.set(account()); await flush();
+    let finish!: (value: any) => void;
+    nativePermissions.check.and.returnValues(new Promise(resolve => finish = resolve), Promise.resolve({ receive: 'granted' }));
+    const old = service.refreshPermission();
+    expect(await service.refreshPermission()).toBe('granted');
+    finish({ receive: 'denied' });
+    expect(await old).toBe('granted');
+    expect(service.permission()).toBe('granted');
+  });
+
   it('keeps a fresh registration when an older diagnostic finishes late', async () => {
     session.set(account()); await flush();
     const status = new Subject<any>();

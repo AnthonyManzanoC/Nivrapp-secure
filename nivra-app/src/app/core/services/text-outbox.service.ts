@@ -50,6 +50,7 @@ export class TextOutboxService {
   private readonly paused = new Map<string, number>();
   private readonly acknowledged = new Set<string>();
   private readonly confirming = new Map<string, Promise<void>>();
+  private earlyConfirmations?: { scope: string; generation: number | undefined; ids: Set<string> };
 
   constructor() {
     effect(() => {
@@ -66,6 +67,7 @@ export class TextOutboxService {
         this.sessionGeneration = generation;
         this.scope = scope; const epoch = ++this.epoch;
         this.acknowledged.clear();
+        if (this.earlyConfirmations?.scope !== scope || this.earlyConfirmations.generation !== generation) this.earlyConfirmations = undefined;
         this.entries.set([]);
         this.storageError.set('');
         this.recoveringStorage.set(false);
@@ -207,6 +209,7 @@ export class TextOutboxService {
         if (this.running.get(scope + ':' + entry.conversationId) !== id) await this.retire(entry, scope, epoch);
         return;
       }
+      if (entry.lastFailure === 'rate-limit' && entry.retryAt > Date.now()) return;
       const next = { ...entry, blocked: false, retryAt: 0, lastFailure: undefined };
       await this.persist(scope, next);
       if (epoch === this.epoch) this.entries.update(rows => rows.map(row => row.id === id ? next : row));
@@ -227,8 +230,30 @@ export class TextOutboxService {
     this.wake();
   }
   reconcile(messages: ChatMessageVm[]): void {
-    const confirmed = new Set(messages.filter(row => row.mine && !row.decryptError && row.status !== 'sending' && row.clientMessageId)
+    const session = this.auth.session();
+    if (!session) return;
+    const scope = `${session.user.id}:text-outbox:v1:${session.device.id}`;
+    const generation = this.auth.sessionGeneration?.();
+    const confirmed = new Set(messages.filter(row => row.mine && !row.decryptError && row.status !== 'sending' && row.clientMessageId
+        && row.senderUserId === session.user.id && row.senderDeviceId === session.device.id)
       .map(row => this.messageIdentity(row)));
+    if (!confirmed.size) return;
+    if (this.needsStorageRecovery() || this.scope !== scope || this.sessionGeneration !== generation) {
+      // SignalR and history can both finish before the encrypted queue opens.
+      // Buffer identities only, never plaintext or references to chat payloads.
+      if (this.earlyConfirmations?.scope !== scope || this.earlyConfirmations.generation !== generation) {
+        this.earlyConfirmations = { scope, generation, ids: new Set() };
+      }
+      const ids = this.earlyConfirmations.ids;
+      for (const id of confirmed) {
+        ids.add(id);
+        if (ids.size > 2048) ids.delete(ids.values().next().value!);
+      }
+      return;
+    }
+    this.applyConfirmations(confirmed);
+  }
+  private applyConfirmations(confirmed: Set<string>): void {
     for (const entry of this.entries()) if (confirmed.has(this.messageIdentity(entry))) {
       void this.acknowledge(entry, this.scope, this.epoch);
     }
@@ -329,15 +354,16 @@ export class TextOutboxService {
     const code = (error as { code?: string })?.code;
     if ((code === 'ratchet_locked' || code === 'delivery_locked') && (this.appLock.isContentLocked() || !this.allowed(entry))) return;
     const status = Number((error as { status?: number })?.status);
-    const transient = status === 0 || [408, 425, 429, 500, 502, 503, 504].includes(status)
-      || (error as Error)?.name === 'TimeoutError' || (error as { retryable?: boolean })?.retryable === true;
-    const retryAfter = (error as { headers?: { get?(name: string): string | null } })?.headers?.get?.('Retry-After');
+    const transient = code !== 'identity_changed' && (status === 0 || [408, 425, 429, 500, 502, 503, 504].includes(status)
+      || (error as Error)?.name === 'TimeoutError' || (error as { retryable?: boolean })?.retryable === true);
+    const retryAfter = (error as { headers?: { get?(name: string): string | null } })?.headers?.get?.('Retry-After')?.trim();
     const hintedDelay = retryAfter ? (/^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now()) : 0;
+    const serverWait = transient && Number.isSafeInteger(hintedDelay) && hintedDelay > 0 ? hintedDelay : 0;
     const next = { ...entry, attempts: entry.attempts + 1, blocked: !transient,
       failureSchema: 1,
-      lastFailure: this.failureKind(error, status),
+      lastFailure: serverWait ? 'rate-limit' as const : this.failureKind(error, status),
       lastStatus: Number.isFinite(status) ? status : 0,
-      retryAt: Date.now() + Math.max(Math.min(300000, Number.isFinite(hintedDelay) ? hintedDelay : 0),
+      retryAt: Date.now() + Math.max(serverWait,
         this.network.retryDelayMs(entry.attempts, 2000, 60000)) };
     let saved = true;
     try { await this.persist(scope, next); } catch { saved = false; }
@@ -345,8 +371,8 @@ export class TextOutboxService {
     const hint = this.wakeHints.get(id);
     const ready = hint?.recipient && (next.lastFailure === 'recipient-keys' || next.lastFailure === 'encryption');
     const connected = hint?.network && next.lastStatus === 0 && next.lastFailure !== 'identity';
-    if (transient && !retryAfter && (ready || connected)) next.retryAt = 0;
-    if (!saved) next.lastFailure = 'storage';
+    if (transient && !serverWait && (ready || connected)) next.retryAt = 0;
+    if (!saved && next.lastFailure !== 'identity' && next.lastFailure !== 'rate-limit') next.lastFailure = 'storage';
     this.entries.update(rows => rows.map(row => row.id === id ? next : row));
   }
   recoverStorage(): Promise<void> {
@@ -368,6 +394,7 @@ export class TextOutboxService {
       // An unverified record stays on disk and never participates in delivery.
       // Other authenticated rows can still be sent with their original IDs.
       for (const row of valid) {
+        if (row.lastFailure === 'identity') row.blocked = true;
         if (row.blocked && row.lastStatus === 0 && row.failureSchema !== 1
           && (row.lastFailure === undefined || row.lastFailure === 'unknown')) {
           row.blocked = false;
@@ -381,6 +408,11 @@ export class TextOutboxService {
       this.protectedRows = rows.length - valid.length;
       this.storageError.set(this.protectedRows ? 'Hay mensajes pendientes que este dispositivo aún no puede abrir. Se conservaron cifrados.' : '');
       this.entries.set(valid.sort((a, b) => a.queueOrder - b.queueOrder));
+      const early = this.earlyConfirmations;
+      this.earlyConfirmations = undefined;
+      // acknowledge() marks matching rows synchronously and serializes cleanup
+      // behind this restore. Never wait on that cleanup from inside restore.
+      if (early?.scope === scope && early.generation === this.sessionGeneration) this.applyConfirmations(early.ids);
       this.needsStorageRecovery.set(false);
       this.restoreRetryAt = 0;
       this.restoreFailures = 0;
@@ -446,7 +478,8 @@ export class TextOutboxService {
     if (document.visibilityState === 'hidden') return;
     if (navigator.onLine !== false) {
       for (const attempt of this.wakeHints.values()) attempt.network = true;
-      this.entries.update(rows => rows.map(row => !row.blocked && row.lastStatus === 0 ? { ...row, retryAt: 0 } : row));
+      this.entries.update(rows => rows.map(row => !row.blocked && row.lastStatus === 0 && row.lastFailure !== 'rate-limit'
+        ? { ...row, retryAt: 0 } : row));
     }
     this.wake();
   }

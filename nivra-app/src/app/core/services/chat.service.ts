@@ -2862,12 +2862,14 @@ export class ChatService implements OnDestroy {
     if (this.removedHistoryMessageIds?.has(message.id)) return;
     const existing = this.messagesByConversation()[message.conversationId]?.find(item => item.id === message.id);
     if (message.payload && !message.decryptError) this.pendingHistoryEnvelopes.delete(message.id);
-    if (message.decryptError && existing?.payload && !existing.decryptError) {
+    let receiptOnly = false;
+    if (existing?.payload && !existing.decryptError && (message.decryptError || options.persist === false
+        || this.isViewOnceOpened(existing) || (existing.status === 'editado' && !this.isViewOnceOpened(message)))) {
       this.pendingHistoryEnvelopes.delete(message.id);
       const incoming = message.receipts ?? [];
       const existingReceipts = existing.receipts ?? [];
-      // A failed decrypt only contributes newer receipt evidence. Preserve
-      // the working body and avoid an unnecessary encrypted storage write.
+      // A delayed cache, recovery or duplicate delivery may contribute
+      // receipts, but must not resurrect opened media or revert an edit.
       const advancesReceipt = incoming.some(receipt => {
         if (!receipt.userId || !receipt.deviceId) return false;
         const previous = existingReceipts.find(row => row.userId === receipt.userId && row.deviceId === receipt.deviceId);
@@ -2876,23 +2878,24 @@ export class ChatService implements OnDestroy {
       });
       if (!advancesReceipt) return;
       message = { ...existing, receipts: incoming };
+      receiptOnly = true;
     }
     // A delayed cache read must not undo a message already supplied by the
     // network or recovered from an approved key transfer in this session.
-    if (options.persist === false && existing && (!existing.decryptError || message.decryptError)) return;
+    if (!receiptOnly && options.persist === false && existing && message.decryptError) return;
     const withReceipts = existing?.receipts?.length ? { ...message, receipts: mergeReceiptEvidence(existing.receipts, message.receipts ?? []) } : message;
     const withAccountRead = this.applyAccountReadEvidence(withReceipts);
     const pendingPublic = this.pendingPublicReceipts?.get(message.id);
     if (pendingPublic) this.pendingPublicReceipts.delete(message.id);
     const withPublicRead = pendingPublic ? this.applyPublicReceiptEvidence(withAccountRead, pendingPublic) : withAccountRead;
-    const messageWithPendingReactions = this.applyPendingReactions(withPublicRead);
+    const messageWithPendingReactions = this.applyPendingReactions(this.withOutgoingStatus(withPublicRead));
     this.messagesByConversation.update((state) => {
       const current = state[messageWithPendingReactions.conversationId] ?? [];
       const next = [...current.filter((item) => item.id !== messageWithPendingReactions.id), messageWithPendingReactions]
         .sort((left, right) => new Date(left.at).getTime() - new Date(right.at).getTime());
       return { ...state, [messageWithPendingReactions.conversationId]: next };
     });
-    if (options.persist !== false || withPublicRead !== withReceipts) {
+    if (receiptOnly || options.persist !== false || withPublicRead !== withReceipts) {
       this.persistLocalMessage(messageWithPendingReactions);
     }
     this.touchConversationFromMessage(messageWithPendingReactions);
@@ -3784,11 +3787,18 @@ export class ChatService implements OnDestroy {
         deletedByUserId: opening.userId, deviceId: opening.deviceId,
       });
     }
-    if (this.isViewOnceOpened(message)) return { ...message, receipts };
-    const peerReceipts = receipts.filter(receipt => receipt.userId !== evidence.ownerUserId);
-    const status = !message.deleteAfterRead && peerReceipts.some(receipt => receipt.readAt) ? 'visto'
-      : peerReceipts.some(receipt => receipt.deliveredAt) ? 'entregado' : message.status;
-    return { ...message, receipts, status };
+    return this.withOutgoingStatus({ ...message, receipts });
+  }
+
+  private withOutgoingStatus(message: ChatMessageVm): ChatMessageVm {
+    if (!message.mine || !message.receipts?.length || message.decryptError || this.isViewOnceOpened(message)
+        || message.status === 'editado' || message.status === 'sending') return message;
+    const owner = this.auth.session()?.user.id;
+    if (!owner || owner !== message.senderUserId) return message;
+    const peer = message.receipts.filter(receipt => receipt.userId && receipt.userId !== owner);
+    const status = !message.deleteAfterRead && peer.some(receipt => earliestReceiptTime(receipt.readAt, null)) ? 'visto'
+      : peer.some(receipt => earliestReceiptTime(receipt.deliveredAt, null)) ? 'entregado' : message.status;
+    return status === message.status ? message : { ...message, status };
   }
 
   private applyReadSync(payload: unknown): void {
@@ -3886,7 +3896,7 @@ export class ChatService implements OnDestroy {
             return message;
           }
           changed = true;
-          return { ...message, receipts: mergeReceiptEvidence(message.receipts ?? [], receipts) };
+          return this.withOutgoingStatus({ ...message, receipts: mergeReceiptEvidence(message.receipts ?? [], receipts) });
         });
       }
       return changed ? nextState : state;

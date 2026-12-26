@@ -49,6 +49,83 @@ describe('notification diagnosis lifecycle', () => {
     expect(panel.checked()).toBeTrue();
     expect(push.refreshStatus).toHaveBeenCalledTimes(1);
   });
+  it('clears stale success offline, ignores late HTTP results, then rechecks once without prompting', fakeAsync(() => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    push.registeredOnServer.set(true);
+    const fixture = TestBed.createComponent(NotificationCheckComponent);
+    fixture.detectChanges(); flushMicrotasks(); fixture.detectChanges();
+    const panel = fixture.componentInstance;
+    const root = fixture.nativeElement as HTMLElement;
+    expect(root.querySelector('time')?.dateTime).toBe(panel.checkedAt()!.iso);
+    expect(panel.registered()).toBeTrue();
+    let late!: (reachable: boolean) => void;
+    push.refreshStatus.and.returnValue(new Promise<boolean>(resolve => late = resolve));
+    void panel.check();
+    window.dispatchEvent(new Event('offline'));
+    late(true); flushMicrotasks(); fixture.detectChanges();
+    expect(panel.busy()).toBeFalse();
+    expect(panel.reachable()).toBeFalse();
+    expect(panel.registered()).toBeNull();
+    expect(root.querySelector('time')).toBeNull();
+    expect(root.textContent).not.toContain('Disponible');
+    push.refreshStatus.and.resolveTo(true);
+    window.dispatchEvent(new Event('online'));
+    window.dispatchEvent(new Event('focus'));
+    tick(300); flushMicrotasks(); fixture.detectChanges();
+    expect(push.refreshStatus).toHaveBeenCalledTimes(3);
+    expect(panel.registered()).toBeTrue();
+    expect(root.querySelector('time')).not.toBeNull();
+    expect(push.requestPermissionAndRegister).not.toHaveBeenCalled();
+    fixture.destroy();
+  }));
+
+  it('rechecks a reopened Account disclosure and avoids hidden checks after a session switch', async () => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    const fixture = TestBed.createComponent(NotificationCheckComponent);
+    const panel = fixture.componentInstance;
+    const disclosure = document.createElement('details');
+    disclosure.open = true;
+    document.body.appendChild(disclosure);
+    disclosure.appendChild(fixture.nativeElement);
+    try {
+      fixture.detectChanges(); await fixture.whenStable(); fixture.detectChanges();
+      expect(panel.reachable()).toBeTrue();
+        const toggled = () => new Promise<void>(resolve => disclosure.addEventListener('toggle', () => resolve(), { once: true }));
+        const closed = toggled();
+        disclosure.open = false;
+        await closed;
+      expect(panel.checked()).toBeFalse();
+      session.set({ user: { id: 'bob' }, device: { id: 'b' } });
+      fixture.detectChanges(); await fixture.whenStable();
+      expect(push.refreshStatus).toHaveBeenCalledTimes(1);
+      push.refreshStatus.and.resolveTo(false);
+        const reopened = toggled();
+        disclosure.open = true;
+        await reopened;
+      await new Promise(resolve => setTimeout(resolve, 400));
+      expect(push.refreshStatus).toHaveBeenCalledTimes(2);
+      expect(panel.checked()).toBeTrue();
+      expect(panel.reachable()).toBeFalse();
+      expect(push.requestPermissionAndRegister).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      disclosure.remove();
+    }
+  });
+
+  it('ignores an old settings error when a newer check has already completed', async () => {
+    spyOn(Capacitor, 'getPlatform').and.returnValue('android');
+    const panel = create(); TestBed.flushEffects(); await Promise.resolve();
+    const native = TestBed.inject(NativeDeviceService);
+    let fail!: (error: Error) => void;
+    (native.openNotificationSettings as jasmine.Spy).and.returnValue(new Promise<void>((_, reject) => fail = reject));
+    const attempt = panel.settings('calls');
+    await panel.check();
+    fail(new Error('delayed result'));
+    await attempt;
+    expect(panel.notice()).toBe('');
+    expect(panel.reachable()).toBeTrue();
+  });
   it('shows both disabled Android channels and opens the corresponding settings from each row', async () => {
     spyOn(Capacitor, 'getPlatform').and.returnValue('android');
     push.settingsBlocked.set('messages');

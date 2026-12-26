@@ -111,6 +111,21 @@ public static class AccountHistorySyncChecks
             using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
             Check(json.RootElement.GetProperty("recent").GetArrayLength() == 0, "priority lookups cannot restore a deleted message");
         }
+        // Two newly linked sessions catch up together. Keep the real history limiter
+        // enabled here even though the rest of this fixture exempts login traffic.
+        await Enroll("history-burst-phone");
+        await Enroll("history-burst-desktop");
+        async Task<bool> CatchUp(string device)
+        {
+            for (int page = 0; page < 24; ++page)
+            {
+                using var response = await Request(tokens[device], HttpMethod.Get, "/account/history-sync?after=0");
+                if (response.StatusCode != HttpStatusCode.OK) return false;
+            }
+            return true;
+        }
+        var caughtUp = await Task.WhenAll(CatchUp("history-burst-phone"), CatchUp("history-burst-desktop"));
+        Check(caughtUp.All(ok => ok), "two linked devices can each read 24 pages without exhausting the login budget");
         Console.WriteLine($"PASS {checks} PostgreSQL account history synchronization checks");
     }
 }

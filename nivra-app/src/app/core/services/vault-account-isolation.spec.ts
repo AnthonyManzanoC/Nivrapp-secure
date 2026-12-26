@@ -75,6 +75,38 @@ describe('vault account and activation isolation', () => {
     expect(realtime.joinVaultRoom).toHaveBeenCalledWith('room-A');
   });
 
+  it('does not revive a closed view when a delayed hub join completes', async () => {
+    prime();
+    let finish!: () => void;
+    realtime.joinVaultRoom.and.returnValue(new Promise<void>(resolve => finish = resolve));
+    const joining = vault.selectRoom('room-A');
+    await vault.closeRoomView('room-A');
+    finish(); await joining;
+    expect(vault.activeRoomId()).toBeNull();
+    expect(vault.joinedRoomId()).toBeNull();
+    expect(vault.messagesByRoom()['room-A'].length).toBe(1);
+  });
+
+  it('invalidates a pending join on disconnect and accepts the replacement hub', async () => {
+    prime();
+    let finish!: () => void;
+    realtime.joinVaultRoom.and.returnValues(new Promise<void>(resolve => finish = resolve), Promise.resolve());
+    const joining = vault.selectRoom('room-A');
+    realtime.events$.next({ type: 'disconnected' });
+    finish(); await joining;
+    expect(vault.joinedRoomId()).toBeNull();
+    realtime.events$.next({ type: 'reconnected' }); await settle();
+    expect(vault.joinedRoomId()).toBe('room-A');
+  });
+
+  it('never rejoins or sends to a room that expired during sleep', async () => {
+    prime(); vault.rooms.set([{ ...roomA, expiresAt: new Date(Date.now() - 6000).toISOString() }]);
+    realtime.events$.next({ type: 'reconnected' }); await settle();
+    await expectAsync(vault.sendRoomText('expired')).toBeRejected();
+    expect(realtime.joinVaultRoom).not.toHaveBeenCalled();
+    expect(realtime.sendVaultRoomMessage).not.toHaveBeenCalled();
+  });
+
   it('releases decrypted notes, room messages and verified invite PINs on a vault lock', () => {
     prime(); (vault as any).verifiedInvitePins.set('room-A', 'memory-only-pin');
     vault.lock();

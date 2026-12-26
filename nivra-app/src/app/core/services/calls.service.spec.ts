@@ -1146,6 +1146,79 @@ describe('call session isolation', () => {
     (service as any).peers.clear();
   });
 
+  it('keeps a finished video room closed when duplicate start events arrive after the end', async () => {
+    service.history.set([]);
+    (service as any).addHistory.and.callThrough();
+    spyOn<any>(service, 'saveHistory');
+    spyOn<any>(service, 'recordCallSystemOnce').and.resolveTo();
+    const events = TestBed.inject(SignalrService).events$ as Subject<any>;
+    const call: CallSession = { ...invitation, id: 'closed-room', conversationId: 'group', isGroupRoom: true, type: 'Video' };
+    service.resumableCall.set(call);
+    events.next({ type: 'call.ended', payload: { ...call, status: 'Ended', endedAt: new Date().toISOString() } });
+    events.next({ type: 'group.call.started', payload: { call } });
+    events.next({ type: 'call.started', payload: call });
+    await Promise.resolve();
+    expect(service.activeCall()).toBeNull();
+    expect(service.resumableCall()).toBeNull();
+    expect(service.activeGroupRoomForConversation('group')).toBeNull();
+    expect((service as any).startRingingTone).not.toHaveBeenCalled();
+    expect(service.history()[0].status).toBe('Ended');
+  });
+
+  it('suppresses only the invitation already answered on the phone before delivery to this tab', async () => {
+    service.history.set([]);
+    const clear = spyOn(TestBed.inject(NativeDeviceService), 'clearIncomingCall').and.callThrough();
+    (service as any).handleAnsweredElsewhere({ callId: invitation.id, answeredByUserId: 'me',
+      answeredByDeviceId: 'phone', answeredBySessionId: 'phone-session' });
+    await (service as any).receiveIncoming(invitation);
+    expect(clear).toHaveBeenCalledWith(invitation.id);
+    expect(service.activeCall()).toBeNull();
+    expect((service as any).startRingingTone).not.toHaveBeenCalled();
+    await (service as any).receiveIncoming({ ...invitation, id: 'fresh-call' });
+    expect(service.activeCall()?.id).toBe('fresh-call');
+    expect(service.phase()).toBe('ringing');
+  });
+
+  it('does not claim a stale native answer if a second device answers during the lookup', async () => {
+    service.history.set([]);
+    const lookup = new Subject<CallSession>();
+    api.get.and.returnValue(lookup);
+    const pending = service.rejoin(invitation.id, true);
+    (service as any).handleAnsweredElsewhere({ callId: invitation.id, answeredByUserId: 'me',
+      answeredByDeviceId: 'shared-device', answeredBySessionId: 'another-tab' });
+    lookup.next(invitation);
+    lookup.complete();
+    await pending;
+    expect(api.post).not.toHaveBeenCalled();
+    expect(service.activeCall()).toBeNull();
+  });
+
+  it('merges history by call state even with identical start times and keeps explicit rejoins live', async () => {
+    const active: CallSession = { ...invitation, status: 'Active' };
+    const finished: CallSession = { ...active, status: 'Ended', endedAt: new Date().toISOString() };
+    expect((service as any).uniqueHistory([finished, invitation, active])).toEqual([finished]);
+    expect((service as any).uniqueHistory([invitation, active, finished])).toEqual([finished]);
+    service.history.set([finished]);
+    (service as any).addHistory.and.callThrough();
+    spyOn<any>(service, 'saveHistory');
+    (service as any).addHistory(invitation);
+    await (service as any).receiveIncoming(invitation);
+    expect(service.history()).toEqual([finished]);
+    expect(service.activeCall()).toBeNull();
+    const live = ownedGroup();
+    service.activeCall.set(live);
+    expect((service as any).uniqueHistory([live, finished])).toEqual([live]);
+  });
+
+  it('does not rewind a connected call when its original ringing snapshot is delivered twice', async () => {
+    const live: CallSession = { ...invitation, status: 'Active', type: 'Video' };
+    service.activeCall.set(live);
+    service.phase.set('connected');
+    await (service as any).receiveIncoming(invitation);
+    expect(service.activeCall()).toBe(live);
+    expect(service.phase()).toBe('connected');
+  });
+
   it('does not open a second outgoing call from a broadcast to the same device', async () => {
     await (service as any).receiveIncoming({ ...invitation, initiatorUserId: 'me', initiatorDeviceId: 'shared-device' });
     expect(service.activeCall()).toBeNull();

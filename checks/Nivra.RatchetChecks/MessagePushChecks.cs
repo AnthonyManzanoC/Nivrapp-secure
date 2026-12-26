@@ -143,6 +143,67 @@ public static class MessagePushChecks
         var suppressed=await pushes.DispatchIncomingCallAsync(recipient,chatId,"call-push-removed",sender,"Synthetic",CallType.Voice,DateTimeOffset.UtcNow.AddSeconds(30),CancellationToken.None);
         Check(suppressed&&transport.Attempts.Count==0,"a removed group member receives no incoming call alert even if the job is still live");
 
+        transport.Attempts.Clear();transport.Succeeded.Clear();
+        const string renewingMessage="msg-push-renewing";
+        await Mutate(async db=>
+        {
+            var chat=await db.Conversations.SingleAsync(row=>row.Id==chatId);
+            chat.Participants.Single(row=>row.UserId==recipient).RemovedAt=null;
+            var message=Message(renewingMessage);db.Messages.Add(message);MessagePushOutbox.Enqueue(db,message);
+        });
+        async Task<bool> RenewPhone(string tokenHash,string subscription)
+        {
+            await using var scope=provider.CreateAsyncScope();
+            var store=new PgSqlNivraStore(scope.ServiceProvider.GetRequiredService<NivraDbContext>());
+            return await store.TryRenewNativePushTokenAsync(new PushTokenRecord {
+                Id="psh-fixture-"+tokenHash,UserId=recipient,DeviceId="dev-push-08",Provider="webpush",
+                TokenHash=tokenHash,TokenCiphertext=pushes.ProtectToken(subscription),CreatedAt=DateTimeOffset.UtcNow
+            },"refresh-push-08");
+        }
+        // The device refreshes its protected registration between dispatch and
+        // the negative provider response, reusing the same opaque membership ID.
+        transport.RejectAsync=async id=>
+        {
+            if(id!="push-token-08")return false;
+            return await RenewPhone(id,Subscription("refreshed-phone"));
+        };
+        await worker.RunOnceAsync(CancellationToken.None);
+        var pending=await ReadJob(renewingMessage);
+        Check(pending.CompletedAt is null && MessagePushOutbox.CompletedDestinations(pending).Count==8 &&
+              !MessagePushOutbox.CompletedDestinations(pending).Contains("push-token-08"),
+            "a delayed invalid response records only the eight destinations that accepted the message");
+        transport.RejectAsync=null;
+        await Mutate(async db=>
+        {
+            Check(await db.PushTokens.AnyAsync(token=>token.Id=="push-token-08"&&token.RevokedAt==null),
+                "a late rejection cannot disable a background renewal of the same phone");
+            (await db.MessagePushOutbox.SingleAsync(row=>row.MessageId==renewingMessage)).NextAttemptAt=DateTimeOffset.UtcNow.AddSeconds(-1);
+        });
+        await otherWorker.RunOnceAsync(CancellationToken.None);
+        Check((await ReadJob(renewingMessage)).CompletedAt is not null && transport.Succeeded.GetValueOrDefault("refreshed-phone")==1 &&
+            transport.Succeeded.Count==9 && transport.Succeeded.Values.All(count=>count==1),
+            "a replacement worker delivers to the renewed destination without replaying successful devices");
+
+        // Simulate an installation whose only remaining address just expired.
+        await Mutate(async db=>
+        {
+            foreach(var token in await db.PushTokens.Where(token=>token.UserId==recipient && token.DeviceId!="dev-push-08").ToListAsync())
+                token.RevokedAt=now;
+        });
+        transport.Attempts.Clear();transport.Succeeded.Clear();
+        transport.RejectAsync=id=>Task.FromResult(id=="refreshed-phone");
+        var callExpiry=DateTimeOffset.UtcNow.AddSeconds(60);
+        async Task<bool> RingPhone()=>await pushes.DispatchIncomingCallAsync(recipient,chatId,"call-push-renewed",sender,
+            "Synthetic",CallType.Voice,callExpiry,CancellationToken.None);
+        Check(!await RingPhone() && transport.Attempts.GetValueOrDefault("refreshed-phone")==1 && transport.Succeeded.IsEmpty,
+            "an invitation with only a retired destination stays retryable until its original deadline");
+        transport.RejectAsync=null;
+        Check(!await RenewPhone("push-token-08",Subscription("retired")) &&
+              await RenewPhone("rotated-phone",Subscription("rotated-phone")),
+            "background renewal cannot resurrect a retired address but can register its replacement");
+        Check(await RingPhone() && transport.Succeeded.GetValueOrDefault("rotated-phone")==1 && transport.Succeeded.Count==1,
+            "an invitation retry reaches the replacement address without reopening the app");
+
         await using(var renewalScope=provider.CreateAsyncScope())
         {
             var store=new PgSqlNivraStore(renewalScope.ServiceProvider.GetRequiredService<NivraDbContext>());
@@ -165,6 +226,7 @@ public static class MessagePushChecks
     private sealed class FixturePushTransport:HttpMessageHandler,IHttpClientFactory
     {
         public bool Stall=true;
+        public Func<string,Task<bool>>? RejectAsync;
         public ConcurrentDictionary<string,int> Attempts {get;}=new();
         public ConcurrentDictionary<string,int> Succeeded {get;}=new();
         public ConcurrentBag<int> Ttls {get;}=new();
@@ -175,6 +237,7 @@ public static class MessagePushChecks
             var id=request.RequestUri.AbsolutePath.Trim('/');Attempts.AddOrUpdate(id,1,(_,count)=>count+1);
             Ttls.Add(int.Parse(request.Headers.GetValues("TTL").Single(),System.Globalization.CultureInfo.InvariantCulture));
             if(Stall&&id!="push-token-08")await Task.Delay(Timeout.Infinite,ct);
+            if(RejectAsync is { } reject && await reject(id))return new(HttpStatusCode.Gone);
             Succeeded.AddOrUpdate(id,1,(_,count)=>count+1);
             return new(HttpStatusCode.Created);
         }

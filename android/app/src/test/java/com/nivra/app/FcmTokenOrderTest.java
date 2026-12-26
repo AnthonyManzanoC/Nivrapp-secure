@@ -4,6 +4,16 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class FcmTokenOrderTest {
+    @Test public void overlappingLookupCannotSilentlyConsumeAForcedDeliveryGapRepair() {
+        FcmTokenOrder order = new FcmTokenOrder();
+        long repair = order.begin();
+        long foreground = order.begin();
+        assertEquals(FcmTokenOrder.Decision.APPLY, order.decide(foreground, false));
+        assertEquals(FcmTokenOrder.Decision.RETRY, order.decide(repair, true));
+        assertEquals(FcmTokenOrder.Decision.IGNORE, order.decide(repair, false));
+        assertEquals(FcmTokenOrder.Decision.APPLY, order.decide(order.begin(), true));
+    }
+
     @Test public void delayedLookupCannotReplaceTheTokenFromANewerCallback() {
         FcmTokenOrder order = new FcmTokenOrder();
         long maintenanceLookup = order.begin();

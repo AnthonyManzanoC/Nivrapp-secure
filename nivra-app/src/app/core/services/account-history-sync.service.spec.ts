@@ -266,6 +266,51 @@ describe('automatic account history recovery boundaries',()=>{
     let next=0;api.get.and.callFake(()=>of({messages:[],next:String(++next),hasMore:true}));
     expect(await service.restore('root')).toBeFalse();expect(api.get).toHaveBeenCalledTimes(3);expect(history.commitRatchetState.calls.mostRecent().args[3].cursor).toBe('3');
   });
+  it('publishes recent texts and photos before opening older catalogues and bounds the next batch', async () => {
+    service.syncScope();
+    for (let i = 0; i < 25; i++) {
+      const row = { ...message, id: 'msg_' + i, payload: i % 2 ? message.payload : { type: 'file', fileId: 'photo_' + i } };
+      service.queued.set(row.id, row);
+    }
+    identity.sealHistory.and.callFake(async (row: any) => ({ messageId: row.id }));
+    api.post.and.callFake((_url: string, body: any) => of({ accepted: body.messages.map((m: any) => m.messageId) }));
+    await service.capture();
+    expect(history.conversations).not.toHaveBeenCalled();
+    expect(api.post).toHaveBeenCalledTimes(3);
+    expect([...service.queued.keys()]).toEqual(['msg_24']);
+    await service.capture();
+    expect(service.queued.size).toBe(0);
+    expect(service.uploaded.size).toBe(25);
+    expect(identity.sealHistory).toHaveBeenCalledTimes(25);
+  });
+
+  it('resumes outstanding uploads promptly without forcing another download or crossing session boundaries', fakeAsync(() => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    const scope = service.syncScope();
+    const deadline = service.nextRestoreAt = Date.now() + 60_000;
+    service.queued.set(message.id, message);
+    spyOn(service, 'pump').and.resolveTo();
+    service.scheduleCaptureContinuation(scope);
+    service.scheduleCaptureContinuation(scope);
+    tick(749); expect(service.pump).not.toHaveBeenCalled();
+    tick(1); expect(service.pump).toHaveBeenCalledTimes(1);
+    expect(service.nextRestoreAt).toBe(deadline);
+    service.scheduleCaptureContinuation(scope);
+    generation.set(2);
+    tick(750); expect(service.pump).toHaveBeenCalledTimes(1);
+  }));
+
+  it('does not override a rate limit while draining recent uploads', fakeAsync(() => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    const scope = service.syncScope();
+    service.queued.set(message.id, message);
+    service.retryAt = Date.now() + 60_000;
+    spyOn(service, 'pump').and.resolveTo();
+    service.scheduleCaptureContinuation(scope);
+    tick(59_999); expect(service.pump).not.toHaveBeenCalled();
+    tick(1); expect(service.pump).toHaveBeenCalledTimes(1);
+  }));
+
   it('retains the exact queued message across a failed archive upload',async()=>{
     service.queued.set(message.id,message);api.post.and.returnValue(throwError(()=>({status:503})));
     await expectAsync(service.capture()).toBeRejected();expect(service.queued.get(message.id)).toBe(message);expect(service.uploaded.size).toBe(0);
@@ -373,7 +418,8 @@ describe('root archive shares the guarded history importer',()=>{
     const response = (message: any) => ({ id: message.id, clientMessageId: message.clientMessageId,
       conversationId: message.conversationId, senderUserId: message.senderUserId, senderDeviceId: message.senderDeviceId,
       serverReceivedAt: message.at, deleteAfterRead: false, receipts: [] });
-    const api = { post: () => of({ messages: [response(candidate), response(photo)], deletedMessages: [{ messageId: denied.id }] }) };
+    const latestReceipt = { userId: 'bob', deviceId: 'phone', readAt: candidate.at };
+    const api = { post: () => of({ messages: [{ ...response(candidate), receipts: [latestReceipt] }, response(photo)], deletedMessages: [{ messageId: denied.id }] }) };
     const importedMessages$ = new Subject<ImportedChatHistory>();
     const notified = jasmine.createSpy('publish'); importedMessages$.subscribe(notified);
     const service: HistoryArchiveService = Object.assign(Object.create(HistoryArchiveService.prototype), {
@@ -383,6 +429,6 @@ describe('root archive shares the guarded history importer',()=>{
     await service.importMessages([candidate, photo, denied]);
     expect(mergeArchiveMessages).toHaveBeenCalledTimes(2);
     expect(notified).toHaveBeenCalledOnceWith({ userId: 'alice', deviceId: 'web',
-      messages: [previous, jasmine.objectContaining({ id: photo.id, payload: photo.payload })] });
+      messages: [{ ...previous, receipts: [jasmine.objectContaining(latestReceipt)] }, jasmine.objectContaining({ id: photo.id, payload: photo.payload })] });
   });
 });

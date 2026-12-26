@@ -122,6 +122,38 @@ describe('account read synchronization', () => {
     expect(service.messagesByConversation().chat[0].receipts[0].readAt).toBe(at);
     expect(service.pendingPublicReceipts.size).toBe(0);
   });
+  it('accepts newer receipt evidence from another device without restoring a stale body or losing Visto on a late send', () => {
+    const mine = { ...message, mine: true, senderUserId: 'alice', status: 'enviado' };
+    const { service } = harness([mine]);
+    const peer = { userId: 'peer', deviceId: 'phone', readAt: at };
+    service.upsertMessage({ ...mine, payload: { type: 'text', text: 'Copia antigua' }, receipts: [peer] }, { persist: false });
+    expect(service.messagesByConversation().chat[0].payload).toBe(mine.payload);
+    expect(service.messagesByConversation().chat[0].status).toBe('visto');
+    expect(service.persistLocalMessage).toHaveBeenCalledTimes(1);
+    service.upsertMessage({ ...mine, receipts: [{ userId: 'peer', deviceId: 'phone', deliveredAt: at }] });
+    expect(service.messagesByConversation().chat[0].status).toBe('visto');
+    expect(service.messagesByConversation().chat[0].receipts[0].readAt).toBe(at);
+  });
+
+  it('never restores a consumed one-view payload when a late network response brings new receipts', () => {
+    const opened = { ...message, status: 'abierto', mine: true, senderUserId: 'alice', payload: { type: 'view-once-opened' } };
+    const { service } = harness([opened]);
+    service.upsertMessage({ ...message, mine: true, senderUserId: 'alice', deleteAfterRead: true,
+      receipts: [{ userId: 'peer', deviceId: 'phone', deliveredAt: at }] });
+    expect(service.messagesByConversation().chat[0].payload).toBe(opened.payload);
+    expect(service.messagesByConversation().chat[0].status).toBe('abierto');
+  });
+
+  it('keeps an edit and ignores self-device read receipts as proof of delivery to a contact', () => {
+    const mine = { ...message, mine: true, senderUserId: 'alice', status: 'enviado' };
+    const { service } = harness();
+    service.upsertMessage({ ...mine, receipts: [{ userId: 'alice', deviceId: 'other', readAt: at }] });
+    expect(service.messagesByConversation().chat[0].status).toBe('enviado');
+    service.upsertMessage({ ...mine, status: 'editado', payload: { type: 'text', text: 'Editado' } });
+    service.upsertMessage(mine);
+    expect(service.messagesByConversation().chat[0].payload.text).toBe('Editado');
+  });
+
   it('applies read evidence arriving first so a delayed cached message does not revive the dot', () => {
     const { service } = harness();
     service.applyReadSync(event);

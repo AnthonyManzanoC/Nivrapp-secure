@@ -1,6 +1,6 @@
 import { DestroyRef, Injectable, computed, effect, inject, signal, untracked } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { auditTime, filter, firstValueFrom, fromEvent, map, merge } from 'rxjs';
+import { auditTime, filter, firstValueFrom, fromEvent, map, merge, timeout, TimeoutError } from 'rxjs';
 import { AuthService } from './auth.service';
 import { ChatService } from './chat.service';
 import { NivraApiService } from './nivra-api.service';
@@ -22,6 +22,8 @@ export class CommunityService {
   private readonly destroyRef=inject(DestroyRef);
   private readonly state=signal<{scope:string;items:Community[]}>({scope:'',items:[]});
   private directoryRead: DirectoryRead | null = null;
+  private retryTimer: number | null = null;
+  private retryAttempt = 0;
   private observedScope='';
   private readonly intents=new Map<string,{signature:string;requestId:string}>();
   readonly loading=signal(false);
@@ -30,8 +32,11 @@ export class CommunityService {
   readonly items=computed(()=>this.state().scope===this.scope()?this.state().items:[]);
   private scope():string {const s=this.auth.session();return JSON.stringify([s?.user.id,s?.device.id,this.auth.sessionGeneration?.()??0]);}
   constructor(){
+    this.destroyRef.onDestroy(() => this.cancelRetry());
     effect(()=>{this.auth.session();this.auth.sessionGeneration?.();untracked(()=>{
       const scope=this.scope();if(scope===this.observedScope)return;this.observedScope=scope;
+      this.cancelRetry();
+      this.retryAttempt = 0;
       this.directoryRead=null;this.state.set({scope,items:[]});this.busy.set('');this.error.set('');this.loading.set(false);this.intents.clear();
       if(this.auth.session())void this.load();
     });});
@@ -42,7 +47,10 @@ export class CommunityService {
       const id = conversation?.id ?? conversation?.conversationId;
       return !!id && this.items().some(item => item.id === id || item.groups.some(group => group.id === id));
     }));
-    merge(directoryEvents, fromEvent(window, 'online')).pipe(
+    const resumed = fromEvent(document, 'visibilitychange').pipe(
+      filter(() => document.visibilityState === 'visible' && this.retryAttempt > 0),
+    );
+    merge(directoryEvents, fromEvent(window, 'online'), resumed).pipe(
       map(() => this.scope()),
       auditTime(200),
       takeUntilDestroyed(this.destroyRef),
@@ -59,6 +67,7 @@ export class CommunityService {
       if (invalidate) pending.dirty = true;
       return pending.done;
     }
+    this.cancelRetry();
     const read: DirectoryRead = {scope, dirty: false, done: Promise.resolve()};
     this.directoryRead = read;
     this.loading.set(true);
@@ -72,13 +81,17 @@ export class CommunityService {
       do {
         read.dirty = false;
         try {
-          const items = await firstValueFrom(this.api.get<Community[]>('/communities'));
+          const items = await firstValueFrom(this.api.get<Community[]>('/communities').pipe(timeout(30_000)));
           if (current() && !read.dirty) {
+            this.retryAttempt = 0;
             this.state.set({scope: read.scope, items});
             this.error.set('');
           }
         } catch (error) {
-          if (current() && !read.dirty) this.error.set(this.message(error));
+          if (current() && !read.dirty) {
+            this.error.set(this.message(error));
+            this.retryDirectory(read.scope, error);
+          }
         }
       } while (current() && read.dirty);
     } finally {
@@ -88,6 +101,29 @@ export class CommunityService {
       }
     }
   }
+  private cancelRetry(): void {
+    if (this.retryTimer !== null) window.clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+  }
+
+  // Only the directory GET is safe to replay. Never replay a join, leave or invitation.
+  private retryDirectory(scope: string, error: unknown): void {
+    const response = error as {status?: number; headers?: {get?(name: string): string | null}} | null;
+    if (!(error instanceof TimeoutError) && ![0, 408, 500, 502, 503, 504].includes(response?.status ?? -1)) {
+      this.retryAttempt = 0;
+      return;
+    }
+    const delay = [3000, 10000, 30000][this.retryAttempt];
+    if (delay === undefined) return;
+    this.retryAttempt++;
+    if (document.visibilityState === 'hidden' || navigator.onLine === false || response?.headers?.get?.('Retry-After')) return;
+    this.retryTimer = window.setTimeout(() => {
+      this.retryTimer = null;
+      if (this.scope() === scope && !this.destroyRef.destroyed && document.visibilityState !== 'hidden'
+          && navigator.onLine !== false) void this.load();
+    }, delay);
+  }
+
   create(value:{name:string;description:string;photo:string|null;groupIds:string[]}):Promise<Community|null>{return this.createOnce('create',value,requestId=>firstValueFrom(this.api.post<Community>('/communities',{...value,requestId})));}
   update(id:string,value:{name:string;description:string;photo:string|null}):Promise<Community|null>{return this.mutate('edit:'+id,()=>firstValueFrom(this.api.patch<Community>(`/communities/${encodeURIComponent(id)}`,value)));}
   async leave(id:string):Promise<boolean>{const scope=this.scope();const done=!!await this.mutate('leave:'+id,async()=>{await firstValueFrom(this.api.post(`/communities/${encodeURIComponent(id)}/leave`,{}));return true;});

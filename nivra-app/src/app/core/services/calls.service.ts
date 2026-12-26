@@ -350,7 +350,9 @@ export class CallsService implements OnDestroy {
         this.handleAnsweredElsewhere(event.payload);
       }
       if (event.type === 'call.ended' || event.type === 'CallEnded') {
-        const call = event.payload as CallSession;
+        const snapshot = event.payload as CallSession;
+        if (!snapshot?.id) return;
+        const call = isTerminalCall(snapshot) ? snapshot : { ...snapshot, status: 'Ended', endedAt: new Date().toISOString() };
         this.forgetGroupRoom(call);
         if (call?.id === this.activeCall()?.id && ['calling','ringing'].includes(this.phase())) {
           const kind = call.status === 'Busy' ? 'busy' : call.status === 'Rejected' ? 'rejected' : 'missed';
@@ -382,13 +384,14 @@ export class CallsService implements OnDestroy {
         event.type === 'call.failed'
       ) {
         const call = event.payload as CallSession;
+        if (!call?.id) return;
+        const historyStatus = event.type.toLowerCase().includes('timeout')
+          ? 'Missed'
+          : event.type.toLowerCase().includes('failed') ? 'Failed' : 'Rejected';
         if (call?.id === this.activeCall()?.id) {
-          const historyStatus = event.type.toLowerCase().includes('timeout')
-            ? 'Missed'
-            : event.type.toLowerCase().includes('failed') ? 'Failed' : 'Rejected';
           this.cleanup({ historyStatus });
         }
-        this.addHistory(call);
+        this.addHistory(isTerminalCall(call) ? call : { ...call, status: historyStatus, endedAt: new Date().toISOString() });
       }
     });
 
@@ -574,7 +577,7 @@ export class CallsService implements OnDestroy {
     this.quickReplyBusy.set(Boolean(reply));
     try {
     if (this.isGroupCall(call) && this.phase() === 'ringing') {
-      this.dismissedCallIds.add(call.id);
+      this.rememberDismissal(call.id);
       this.cleanup({ historyStatus: 'Rejected' });
       return;
     }
@@ -694,6 +697,7 @@ export class CallsService implements OnDestroy {
     }
     if (activeBeforeEnd?.id !== callId) { return; }
     const scope = this.callAccountScope();
+    this.rememberDismissal(callId);
     this.cleanup({ remember: false });
     try {
       const call = await firstValueFrom(this.api.post<CallSession>(`/calls/${encodeURIComponent(callId)}/end`, { clientSessionId: this.callSignalSessionId }));
@@ -751,19 +755,25 @@ export class CallsService implements OnDestroy {
   }
 
   private async rejoinCore(callId: string, incomingOnly: boolean): Promise<void> {
-    if (!callId || this.activeCall()) {
+    if (!callId || this.activeCall() || (incomingOnly && this.invitationClosed(callId))) {
       return;
     }
     const session = this.auth.session();
     if (!session) return;
     const scope = this.callAccountScope();
     const generation = this.callGeneration;
-    const isCurrent = () => this.callAccountScope() === scope && this.callGeneration === generation;
+    const isCurrent = () => this.callAccountScope() === scope && this.callGeneration === generation
+      && (!incomingOnly || !this.invitationClosed(callId));
     const call = await firstValueFrom(this.api.get<CallSession>(`/calls/${encodeURIComponent(callId)}`));
-    if (!isCurrent() || this.activeCall()) return;
+    if (!isCurrent() || this.activeCall() || call.id !== callId) return;
     if (incomingOnly && (call.initiatorUserId === session.user.id || !call.participantUserIds?.includes(session.user.id))) return;
     if (isTerminalCall(call)) {
       this.addHistory(call);
+      return;
+    }
+    if (incomingOnly && this.ownedElsewhere(call)) {
+      this.dismissCallLocally(call);
+      this.resumableCall.set(call);
       return;
     }
     let normalized = this.withGroupRoomMetadata(call, call.conversationId ?? null, this.isGroupCall(call));
@@ -1892,7 +1902,14 @@ export class CallsService implements OnDestroy {
   private async applyActiveCallUpdate(nextCall: CallSession): Promise<void> {
     const current = this.activeCall();
     if (!current?.id || !nextCall?.id || current.id !== nextCall.id) {
-      this.rememberGroupRoom(nextCall);
+      if (!nextCall?.id) return;
+      if (isTerminalCall(nextCall)) {
+        this.forgetGroupRoom(nextCall);
+        this.addHistory(nextCall);
+      } else if (!this.invitationClosed(nextCall.id)) {
+        this.rememberGroupRoom(nextCall);
+        if (this.ownedElsewhere(nextCall)) this.dismissCallLocally(nextCall);
+      }
       return;
     }
     if (isTerminalCall(nextCall)) {
@@ -1906,9 +1923,10 @@ export class CallsService implements OnDestroy {
       return;
     }
     if (this.ownedElsewhere(nextCall)) {
-      this.dismissCallLocally(current);
+      this.dismissCallLocally(nextCall);
       return;
     }
+    if (current.status === 'Active' && nextCall.status === 'Ringing') return;
     if (!this.isGroupCall(current)) {
       for (const userId of this.otherParticipantIds(current)) {
         const previous = current.participantSessions?.[userId];
@@ -2134,7 +2152,7 @@ export class CallsService implements OnDestroy {
   }
 
   private async receiveIncoming(call: CallSession): Promise<void> {
-    if (!call?.id || isTerminalCall(call) || this.dismissedCallIds.has(call.id)) {
+    if (!call?.id || isTerminalCall(call) || this.invitationClosed(call.id)) {
       return;
     }
     const currentUserId = this.currentUserId();
@@ -2142,15 +2160,19 @@ export class CallsService implements OnDestroy {
       return;
     }
     const normalized = this.withGroupRoomMetadata(call, call.conversationId ?? call.groupId ?? null, this.isGroupCall(call));
+    if (this.activeCall()?.id === normalized.id) {
+      await this.applyActiveCallUpdate(normalized);
+      return;
+    }
     this.rememberGroupRoom(normalized);
     // Only the HTTP start response opens the caller UI. A broadcast must never
     // create another outgoing WebRTC connection, even when tabs share a device.
-    if (this.ownedElsewhere(normalized) || (normalized.initiatorUserId === currentUserId && this.activeCall()?.id !== normalized.id)) {
-      this.addHistory(normalized);
+    if (this.ownedElsewhere(normalized)) {
+      this.dismissCallLocally(normalized);
       return;
     }
-    if (this.activeCall()?.id === normalized.id) {
-      await this.applyActiveCallUpdate(normalized);
+    if (normalized.initiatorUserId === currentUserId) {
+      this.addHistory(normalized);
       return;
     }
     if (this.callActionInFlight && !this.activeCall()) { this.addHistory(normalized); return; }
@@ -2186,14 +2208,20 @@ export class CallsService implements OnDestroy {
   private handleAnsweredElsewhere(payload: unknown): void {
     const value = payload as { callId?: string; answeredByUserId?: string; answeredByDeviceId?: string | null; answeredBySessionId?: string | null };
     const call = this.activeCall();
-    if (!call?.id || call.id !== value.callId || value.answeredByUserId !== this.currentUserId()) {
+    if (!value?.callId || !value.answeredByUserId || value.answeredByUserId !== this.currentUserId()) {
       return;
     }
     if (value.answeredBySessionId === this.callSignalSessionId ||
         (!value.answeredBySessionId && (!value.answeredByDeviceId || value.answeredByDeviceId === this.currentDeviceId()))) {
       return;
     }
-    this.dismissCallLocally(call);
+    // The answer can beat the invitation on a sleeping tab. Do not touch an
+    // unrelated active call, and never claim this ID from a delayed native tap.
+    if (call?.id === value.callId) this.dismissCallLocally(call);
+    else {
+      this.rememberDismissal(value.callId);
+      void this.nativeDevice.clearIncomingCall(value.callId).catch(() => undefined);
+    }
   }
 
   private ownedElsewhere(call: CallSession): boolean {
@@ -2203,11 +2231,19 @@ export class CallsService implements OnDestroy {
       (owner.clientSessionId && owner.clientSessionId !== this.callSignalSessionId)));
   }
 
-  private dismissCallLocally(call: CallSession): void {
-    this.dismissedCallIds.add(call.id);
+  private invitationClosed(callId: string): boolean {
+    return this.dismissedCallIds.has(callId) || this.history().some(item => item.id === callId && isTerminalCall(item));
+  }
+
+  private rememberDismissal(callId: string): void {
+    this.dismissedCallIds.add(callId);
     if (this.dismissedCallIds.size > 200) {
       this.dismissedCallIds.delete(this.dismissedCallIds.values().next().value!);
     }
+  }
+
+  private dismissCallLocally(call: CallSession): void {
+    this.rememberDismissal(call.id);
     if (this.activeCall()?.id === call.id) { this.cleanup({ remember: false }); }
     this.addHistory({ ...call, status: 'Active' });
   }
@@ -2300,7 +2336,7 @@ export class CallsService implements OnDestroy {
     const generation = this.callGeneration;
     const isCurrent = () => this.callAccountScope() === scope && generation === this.callGeneration;
     await this.nativeDevice.clearIncomingCall(callId).catch(() => undefined);
-    if (!isCurrent()) return;
+    if (!isCurrent() || this.invitationClosed(callId)) return;
     if (action === 'open') {
       await this.openCallView();
       if (!isCurrent()) return;
@@ -2309,10 +2345,12 @@ export class CallsService implements OnDestroy {
         return;
       }
       const call = await firstValueFrom(this.api.get<CallSession>(`/calls/${encodeURIComponent(callId)}`)).catch(() => null);
-      if (!isCurrent() || this.activeCall() || !call || call.initiatorUserId === session.user.id
+      if (!isCurrent() || this.activeCall() || !call || call.id !== callId || this.invitationClosed(callId) || call.initiatorUserId === session.user.id
         || !call.participantUserIds?.includes(session.user.id) || isTerminalCall(call)) return;
-      if (this.ownedElsewhere(call)) this.resumableCall.set(call);
-      else await this.receiveIncoming(call);
+      if (this.ownedElsewhere(call)) {
+        this.dismissCallLocally(call);
+        this.resumableCall.set(call);
+      } else await this.receiveIncoming(call);
       if (this.activeCall()?.id === callId && this.phase() === 'ringing' && event.showQuickReplies) this.quickRepliesOpen.set(true);
       return;
     }
@@ -2432,7 +2470,7 @@ export class CallsService implements OnDestroy {
     try {
       const call = await firstValueFrom(this.api.get<CallSession>(`/calls/${encodeURIComponent(hint.callId)}`));
       if (this.callAccountScope() !== scope || this.activeCall() || this.resumableCall()) return;
-      if (isTerminalCall(call)) {
+      if (isTerminalCall(call) || this.history().some(entry => entry.id === call.id && isTerminalCall(entry))) {
         localStorage.removeItem(CALL_RECOVERY_HINT_KEY);
       } else {
         // User initiated: never take a live call away from another tab or device.
@@ -2451,7 +2489,8 @@ export class CallsService implements OnDestroy {
     if (!session) return;
     const call = await firstValueFrom(this.api.get<CallSession>(`/calls/${encodeURIComponent(callId)}`)).catch(() => null);
     if (this.callAccountScope() !== scope || this.activeCall()) return;
-    if (!call || call.initiatorUserId === session.user.id || !call.participantUserIds?.includes(session.user.id) || isTerminalCall(call) ||
+    if (!call || call.id !== callId || this.invitationClosed(callId) || this.ownedElsewhere(call) ||
+      call.initiatorUserId === session.user.id || !call.participantUserIds?.includes(session.user.id) || isTerminalCall(call) ||
       (!this.isGroupCall(call) && call.status !== 'Ringing')) {
       return;
     }
@@ -3898,6 +3937,7 @@ export class CallsService implements OnDestroy {
     const endedAt = new Date().toISOString();
     const scope = this.callAccountScope();
     const current = () => scope === this.callAccountScope() && this.activeCall()?.id !== call.id;
+    this.rememberDismissal(call.id);
     this.cleanup({ remember: false });
     try {
       await Promise.all(this.otherParticipantIds(call).map((userId) =>
@@ -4158,12 +4198,17 @@ export class CallsService implements OnDestroy {
       return;
     }
     if (isTerminalCall(call)) {
+      this.rememberDismissal(call.id);
+      if (this.resumableCall()?.id === call.id) this.resumableCall.set(null);
       try {
         const hint = JSON.parse(localStorage.getItem(CALL_RECOVERY_HINT_KEY) || 'null') as { callId?: string } | null;
         if (hint?.callId === call.id) localStorage.removeItem(CALL_RECOVERY_HINT_KEY);
       } catch { /* Storage may be disabled while a call is still usable. */ }
     }
     this.history.update((items) => {
+      const previous = items.find(item => item.id === call.id);
+      if (previous && !isTerminalCall(call) && this.activeCall()?.id !== call.id &&
+          (isTerminalCall(previous) || (previous.status === 'Active' && call.status === 'Ringing'))) return items;
       const next = [call, ...items.filter((item) => item.id !== call.id)].slice(0, 80);
       this.saveHistory(next);
       return next;
@@ -4182,7 +4227,7 @@ export class CallsService implements OnDestroy {
     if (!key) return [];
     try {
       const scoped = JSON.parse(localStorage.getItem(key) || 'null') as CallSession[] | null;
-      return Array.isArray(scoped) ? scoped.slice(0, 80) : [];
+      return Array.isArray(scoped) ? this.uniqueHistory(scoped) : [];
     } catch {
       return [];
     }
@@ -4215,12 +4260,16 @@ export class CallsService implements OnDestroy {
 
   private uniqueHistory(items: CallSession[]): CallSession[] {
     const map = new Map<string, CallSession>();
+    const rank = (call: CallSession) => isTerminalCall(call) ? 2 : call.status === 'Active' ? 1 : 0;
     for (const item of items) {
       if (!item?.id) {
         continue;
       }
       const previous = map.get(item.id);
-      if (!previous || Date.parse(item.startedAt || '') >= Date.parse(previous.startedAt || '')) {
+      // startedAt is the start of the call, not the revision of the snapshot.
+      // Memory comes first. A delayed disk read may advance its state, never
+      // downgrade it or override a room we explicitly rejoined on this device.
+      if (!previous || (this.activeCall()?.id !== item.id && rank(item) > rank(previous))) {
         map.set(item.id, item);
       }
     }
@@ -4414,7 +4463,6 @@ export class CallsService implements OnDestroy {
       participantUserIds: baseCall.participantUserIds || value.participantUserIds || [],
       isGroupRoom: true,
     }, conversationId, true);
-    this.rememberGroupRoom(call);
     await this.receiveIncoming(call);
   }
 

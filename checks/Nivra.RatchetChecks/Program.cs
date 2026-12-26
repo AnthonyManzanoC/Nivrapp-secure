@@ -42,7 +42,12 @@ builder.Services.AddSingleton<QrLoginService>(); builder.Services.AddSingleton<P
 builder.Services.AddSingleton<Microsoft.Extensions.Options.IOptions<NivraStorageOptions>>(
     Microsoft.Extensions.Options.Options.Create(new NivraStorageOptions { LocalPath = Path.Combine(Path.GetTempPath(), "nivra-ci-vault-" + Guid.NewGuid().ToString("N")) }));
 builder.Services.AddSingleton<EncryptedFileStorage>();
-builder.Services.AddRateLimiter(options => options.AddPolicy("auth", context => System.Threading.RateLimiting.RateLimitPartition.GetNoLimiter("fixture")));
+builder.Services.AddRateLimiter(options =>
+{
+    options.AddPolicy("auth", context => System.Threading.RateLimiting.RateLimitPartition.GetNoLimiter("fixture"));
+    HistorySyncRateLimit.AddTo(options);
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+});
 builder.Services.Configure<NivraSecurityOptions>(options => options.TokenSigningKey = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)));
 await using var app = builder.Build();
 app.UseExceptionHandler(handler => handler.Run(context =>

@@ -265,6 +265,40 @@ describe('durable text outbox', () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
+  it('preserves a long Retry-After across restart, manual retry, key hints and network changes', async () => {
+    let now = Date.now(); spyOn(Date, 'now').and.callFake(() => now);
+    let service = open();
+    const send = jasmine.createSpy().and.rejectWith({
+      status: 0, retryable: true, code: 'recipient_keys_unavailable', headers: { get: () => '600' },
+    });
+    service.configure(send, () => true); await settle();
+    const entry = await service.enqueue({ id: 'chat' } as any, 'Sin duplicar'); await settle();
+    send.and.resolveTo({});
+    TestBed.resetTestingModule(); service = open(); service.configure(send, () => true); await settle();
+    now += 310_000;
+    service.recipientReady(() => true);
+    window.dispatchEvent(new Event('online'));
+    await service.retry(entry.id); await settle();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(service.failureMessage(entry)).toContain('pidió esperar');
+    now += 290_001; service.wake(); await settle();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.calls.mostRecent().args[0].clientMessageId).toBe(entry.clientMessageId);
+  });
+
+  it('never treats an identity change as a retryable transport failure', async () => {
+    let service = open();
+    const send = jasmine.createSpy().and.rejectWith({ code: 'identity_changed', retryable: true, status: 0 });
+    service.configure(send, () => true); await settle();
+    const entry = await service.enqueue({ id: 'chat' } as any, 'Revisar'); await settle();
+    TestBed.resetTestingModule(); service = open(); service.configure(send, () => true); await settle();
+    service.recipientReady(() => true);
+    window.dispatchEvent(new Event('online')); await settle();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(service.entries()[0].blocked).toBeTrue();
+    expect(service.failureMessage(entry)).toContain('código de seguridad');
+  });
+
   it('limits simultaneous chats and continues queued conversations as bandwidth becomes available', async () => {
     const service = open();
     const network = TestBed.inject(NetworkPolicyService);
@@ -462,6 +496,41 @@ describe('durable text outbox', () => {
     finish(); const resume = await paused; await settle();
     expect(send).toHaveBeenCalledTimes(1); expect(service.entries()).toEqual([]); expect(disk.size).toBe(0); resume();
   });
+  it('applies early confirmations before waking a restored queue and preserves the next messages in order', async () => {
+    let service = open();
+    online.and.returnValue(false);
+    const send = jasmine.createSpy().and.resolveTo({});
+    service.configure(send, () => true); await settle();
+    const first = await service.enqueue({ id: 'chat' } as any, 'Ya enviado');
+    const second = await service.enqueue({ id: 'chat' } as any, 'Segundo');
+    const third = await service.enqueue({ id: 'chat' } as any, 'Tercero');
+    TestBed.resetTestingModule(); online.and.returnValue(true);
+    service = open(); service.configure(send, () => true);
+    service.reconcile([{ ...first, id: 'server', status: 'enviado' }]);
+    service.reconcile([
+      { ...second, id: 'other', status: 'enviado', senderDeviceId: 'tablet' },
+      { ...second, id: 'wrong-chat', status: 'enviado', conversationId: 'elsewhere' },
+      { ...third, id: 'unreadable', status: 'enviado', decryptError: true },
+    ]);
+    await settle(); await settle();
+    expect(send.calls.allArgs().map(args => args[0].clientMessageId)).toEqual([second.clientMessageId, third.clientMessageId]);
+    expect(disk.size).toBe(0);
+  });
+
+  it('discards early confirmation evidence when a different sign-in replaces a pending restore', async () => {
+    let service = open();
+    online.and.returnValue(false);
+    const send = jasmine.createSpy().and.resolveTo({});
+    service.configure(send, () => true); await settle();
+    const entry = await service.enqueue({ id: 'chat' } as any, 'Conservar');
+    TestBed.resetTestingModule(); service = open(); service.configure(send, () => true);
+    service.reconcile([{ ...entry, id: 'old-session', status: 'enviado' }]);
+    generation.update(value => value + 1); TestBed.flushEffects(); await settle();
+    expect(service.entries().map(row => row.id)).toEqual([entry.id]);
+    expect(disk.size).toBe(1);
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it('reconciles a realtime acknowledgement without retrying or deleting a different queued message', async () => {
     const service = open(); service.configure(() => new Promise(() => undefined), () => true); await settle();
     const first = await service.enqueue({ id: 'chat' } as any, 'Uno');
