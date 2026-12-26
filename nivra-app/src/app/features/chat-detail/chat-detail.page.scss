@@ -929,6 +929,26 @@ ion-popover.attachment-popover::part(content) {
   text-align: center;
 }
 
+.history-repair {
+  align-self: center;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(96%, 480px);
+  padding: 4px 12px;
+  min-height: 44px;
+  margin-block: 6px;
+  border-radius: 16px;
+  color: var(--nivra-muted);
+  background: var(--ion-background-color);
+  border: 1px solid currentColor;
+  border-color: color-mix(in srgb, currentColor 18%, transparent);
+  font-size: 13px;
+  line-height: 1.35;
+  ion-icon, ion-spinner { flex: 0 0 18px; height: 18px; width: 18px; }
+  button { background: transparent; min-height: 44px; color: var(--ion-color-primary); font-weight: 600; }
+}
+
 .call-log-message {
   align-self: center;
   max-width: min(82%, 360px);

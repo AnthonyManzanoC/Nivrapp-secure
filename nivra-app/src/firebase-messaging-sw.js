@@ -6,6 +6,17 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(self.clients.claim());
 });
 
+self.addEventListener('pushsubscriptionchange', event => {
+  // Registration belongs to an authenticated window. Never send push keys
+  // or credentials through a broadcast or open a window without a tap.
+  event.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(windows => {
+    for (const client of windows) {
+      try { client.postMessage({ type: 'nivra.push.subscriptionChanged' }); }
+      catch { /* A closing tab must not prevent the next tab from repairing. */ }
+    }
+  }));
+});
+
 self.addEventListener('message', (event) => {
   if (event.data?.type !== 'nivra.push.privacyChanged') return;
   // The current policy is read locally; prior routing metadata avoids canceling unchanged call alerts.

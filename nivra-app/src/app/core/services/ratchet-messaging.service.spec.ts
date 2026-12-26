@@ -111,6 +111,46 @@ describe('actual application Double Ratchet delivery', () => {
     expect(await bob.service.decrypt(response(alice,packets,id),packets[1])).toEqual(payload);
   },30000);
 
+  it('includes the waking PC in the very first encrypted message even if the phone answered first and went away', async () => {
+    const sender = await client('valle'), phone = await client('ana-mobile', 'ana'), pc = await client('ana-pc', 'ana');
+    await sender.service.pump();
+    await phone.service.pump();
+    const targets = [sender.target, phone.target, pc.target];
+    const id = 'first-message', payload = { type: 'text', text: 'Primer contacto' };
+    sender.service.signalr = { events$: new Subject<any>() };
+    sender.service.bindingGrace = new Map();
+    sender.service.bindingRequestAttempts = new Map();
+    await expectAsync(sender.service.encrypt('chat-test', id, payload, targets, null))
+      .toBeRejectedWith(jasmine.objectContaining({ code: 'ratchet_preparing' }));
+    await phone.service.pump();
+    await phone.service.runtime.close();
+    phone.service.runtime = null;
+    const sealing = sender.service.encrypt('chat-test', id, payload, targets, null);
+    for (let i = 0; i < 100 && !sender.service.bindingGrace.size; i++) await new Promise(done => setTimeout(done, 10));
+    expect(requests.get(pc.target.deviceId)?.has(sender.target.deviceId)).toBeTrue();
+    await pc.service.pump();
+    sender.service.signalr.events$.next({ type: 'ratchet.binding.ready', payload: { userId: pc.target.userId, deviceId: pc.target.deviceId } });
+    const packets = await sealing;
+    expect(packets.map((p:any) => p.deviceId)).toEqual(targets.map(t => t.deviceId));
+    const wire = ratchetTransport(packets);
+    const own = wire.recipients.filter(packet => packet.deviceId === pc.target.deviceId);
+    expect(await pc.service.decrypt({ ...response(sender, own, id), ...wire, recipients: own }, own[0])).toEqual(payload);
+    expect(await sender.service.encrypt('chat-test', id, payload, targets, null)).toEqual(packets);
+    expect(phone.service.runtime).toBeNull();
+  }, 30000);
+
+  it('never treats a ready event as proof and stops waiting for a retired device', async () => {
+    const sender = await client('ana'), retired = await client('old-pc','ana');
+    await sender.service.pump();
+    sender.service.bindingGrace = new Map();
+    sender.service.signalr = { events$: new Subject<any>() };
+    const send = sender.service.encrypt('notes','separate',{type:'text',text:'private'},[sender.target,retired.target],null);
+    for (let i = 0; i < 100 && !sender.service.bindingGrace.size; i++) await new Promise(done => setTimeout(done, 10));
+    sender.service.signalr.events$.next({type:'ratchet.binding.ready',payload:retired.target});
+    expect((await send).map((p:any) => p.deviceId)).toEqual([sender.target.deviceId]);
+    expect(sender.service.signalr.events$.observed).toBeFalse();
+  }, 30000);
+
   it('pauses pending encryption across a lock and never opens it under another account', async () => {
     const alice = await client('alice'), bob = await client('bob');
     const payload = { type: 'text', text: 'Conservar en la cuenta original' };

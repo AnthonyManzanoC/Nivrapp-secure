@@ -50,12 +50,15 @@ export class RatchetMessagingService implements OnDestroy {
   private primedScope = '';
   private publishedUntil = 0;
   private readonly bindingRequestAttempts = new Map<string, number>();
+  private readonly bindingGrace = new Map<string, { at: number; ready: Promise<void> }>();
+  private bindingWakePending = false;
   private readonly wake = () => {
     if (document.visibilityState !== 'hidden' && navigator.onLine !== false) void this.pump().catch(() => undefined);
   };
   private enabledCache: { scope: string; at: number; enabled: boolean } | null = null;
   private readonly events = this.signalr.events$.subscribe(event => {
-    if (['connected', 'reconnected', 'ratchet.binding.requested', 'device.listChanged'].includes(event.type)) this.wake();
+    if (event.type === 'ratchet.binding.requested') this.answerBindingRequest();
+    else if (['connected', 'reconnected', 'device.listChanged'].includes(event.type)) this.wake();
   });
   private readonly timer = window.setInterval(() => { if (document.visibilityState !== 'hidden') void this.pump().catch(() => undefined); }, 60000);
 
@@ -73,6 +76,7 @@ export class RatchetMessagingService implements OnDestroy {
         this.primedScope = scope;
         this.publishedUntil = 0;
         this.bindingRequestAttempts.clear();
+        this.bindingGrace.clear();
         if (scope) untracked(this.wake);
       }
     });
@@ -242,6 +246,17 @@ export class RatchetMessagingService implements OnDestroy {
       owner.assert();
     });
   }
+  // An unlocked PC can be receiving its first message in a background tab.
+  // Coalesce bursts, but don't wait for a click to publish its proof.
+  private answerBindingRequest(): void {
+    if (this.bindingWakePending || !this.auth.session() || this.appLock.isContentLocked() || navigator.onLine === false) return;
+    this.bindingWakePending = true;
+    queueMicrotask(() => {
+      this.bindingWakePending = false;
+      if (this.auth.session() && !this.appLock.isContentLocked()) void this.pump().catch(() => undefined);
+    });
+  }
+
   private async requestPeerBindings(deviceIds: string[]): Promise<void> {
     if (!deviceIds.length) return;
     const owner = this.owner();
@@ -320,10 +335,42 @@ export class RatchetMessagingService implements OnDestroy {
     await engine.pinIdentity({name:target.deviceId,device:1},ratchetBinary(entry.identityKey,64),state);owner.assert();return true;
   }
 
+  // Subscribe before requesting proofs. A fast LAN peer can finish before the
+  // request returns. The event only prompts a new authenticated directory read.
+  private waitForAdditionalDevices(targets: RatchetTarget[]): Promise<void> | undefined {
+    if (!targets.length || !this.signalr?.events$) return undefined;
+    const now = Date.now();
+    const waits = new Set<Promise<void>>();
+    const pending = new Map<string, string>();
+    for (const target of targets) {
+      const previous = this.bindingGrace.get(target.deviceId);
+      if (!previous || now - previous.at >= 60_000) pending.set(target.deviceId, target.userId);
+      else if (now - previous.at < 2500) waits.add(previous.ready);
+    }
+    if (pending.size) {
+      const ready = new Promise<void>(resolve => {
+        const finish = () => { window.clearTimeout(timer); subscription.unsubscribe(); resolve(); };
+        const timer = window.setTimeout(finish, 2500);
+        const subscription = this.signalr.events$.subscribe(event => {
+          if (event.type !== 'ratchet.binding.ready') return;
+          const hint = event.payload as { userId?: string; deviceId?: string } | null;
+          if (!hint?.deviceId || !hint.userId || pending.get(hint.deviceId) !== hint.userId) return;
+          pending.delete(hint.deviceId);
+          if (!pending.size) finish();
+        });
+      });
+      for (const id of pending.keys()) this.bindingGrace.set(id, { at: now, ready });
+      while (this.bindingGrace.size > 512) this.bindingGrace.delete(this.bindingGrace.keys().next().value!);
+      waits.add(ready);
+    }
+    return waits.size ? Promise.all(waits).then(() => undefined) : undefined;
+  }
+
   /** New messages always use the hybrid ratchet; unavailable peers remain queued. */
   async encrypt(conversationId: string, clientMessageId: string, payload: ChatPayload, targets: RatchetTarget[], fileObjectId: string | null, ephemeral = false): Promise<RecipientCipherRequest[] | null> {
     const owner = this.owner();
-    return this.run(async () => {
+    let waiting: Promise<void> | undefined;
+    const seal = (allowWait: boolean) => this.run(async () => {
       owner.assert();
       if (!await this.enabled()) {
         throw pendingRatchet('El servidor está preparando el cifrado actualizado. El mensaje queda pendiente y se enviará automáticamente cuando esté disponible.', 'ratchet_protocol_unavailable');
@@ -379,12 +426,15 @@ export class RatchetMessagingService implements OnDestroy {
         for(let index=0;index<users.length;index+=128)directories.push(...await firstValueFrom(this.api.post<PublicKeyDirectory[]>('/keys/batch',{userIds:users.slice(index,index+128),aliases:[]}).pipe(timeout(15000))));owner.assert();
         for(const target of candidates){const directory=directories.find(item=>item.userId===target.userId);if(directory?.accountIdentity)await this.pinAccountDevice(engine,target,entries.get(target.deviceId)!,state,directory);owner.assert();}
       }
-      const missing = candidates.filter(target=>!state.peers[target.deviceId]).map(target=>target.deviceId);
-      await this.requestPeerBindings(missing);
-      owner.assert();
       const preparedTargets = registeredTargets.filter(target => local(target) || state.peers[target.deviceId]
         || verifiedBindings.has(target.deviceId));
+      const preparedIds = new Set(preparedTargets.map(target => target.deviceId));
+      const missing = targets.filter(target => !preparedIds.has(target.deviceId));
+      if (allowWait && !ephemeral && coversParticipants(preparedTargets)) waiting = this.waitForAdditionalDevices(missing);
+      await this.requestPeerBindings(missing.map(target => target.deviceId));
+      owner.assert();
       if (!coversParticipants(preparedTargets)) throw pendingRatchet('El otro dispositivo está preparando el cifrado seguro. El mensaje permanece pendiente y se reintentará.');
+      if (allowWait && waiting) return null;
       const recipients: RecipientCipherRequest[] = [], messageId = await ratchetMessageId(clientMessageId), batched: Array<{ index: number; deviceId: string }> = [];
       for (const target of preparedTargets) {
         owner.assert();
@@ -425,6 +475,13 @@ export class RatchetMessagingService implements OnDestroy {
       }
       return this.hydrate(recipients, body);
     });
+    const packets = await seal(true);
+    if (packets) return packets;
+    // Release the serial ratchet queue while waiting. Both sides may be
+    // making first contact simultaneously and need to answer one another.
+    await waiting;
+    owner.assert();
+    return seal(false);
   }
   private async contentFrame(payload: ChatPayload): Promise<ContentFrame> {
     const raw = crypto.getRandomValues(new Uint8Array(32)), iv = crypto.getRandomValues(new Uint8Array(12));

@@ -183,6 +183,7 @@ export class CallsService implements OnDestroy {
   private connectionFailureTimer: number | null = null;
   private connectionWatchdogGeneration = 0;
   private networkRecoveryInFlight = false;
+  private directPathChangedDuringRetry = false;
   private callGeneration = 0;
   private connectionError = '';
   private readonly acceptedPeerInFlight = new Map<string, Promise<void>>();
@@ -1087,9 +1088,18 @@ export class CallsService implements OnDestroy {
     } catch (error) {
       if (!isCurrent() || this.reconcileHealthyConnection(call)) return;
       this.phase.set('failed');
-      this.setConnectionError(error instanceof Error ? error.message : 'No se pudo reintentar la conexion.');
+      this.setConnectionError(error instanceof Error ? error.message : 'No se pudo reintentar la conexión.');
     } finally {
-      if (isCurrent()) this.networkRecoveryInFlight = false;
+      if (isCurrent()) {
+        this.networkRecoveryInFlight = false;
+        const changed = this.directPathChangedDuringRetry;
+        this.directPathChangedDuringRetry = false;
+        // A recovered network can arrive while credentials for the old path
+        // are still failing. Coalesce that edge, never race two SDP offers.
+        if (changed && this.phase() === 'failed' && !this.isGroupCall(this.activeCall())) {
+          void this.recoverAfterNetworkChange(true);
+        }
+      }
     }
   }
 
@@ -1536,7 +1546,7 @@ export class CallsService implements OnDestroy {
     }
     // The SDK exhausts its own reconnection sequence before disconnecting
     // without a reason. Never classify a generic failure on initial join as a retry.
-    const interrupted = reason === undefined ? this.reconnecting() : !!code && [
+    const interrupted = reason === undefined || reason === code?.UNKNOWN_REASON ? this.reconnecting() : !!code && [
       code.SIGNAL_CLOSE, code.CONNECTION_TIMEOUT, code.MEDIA_FAILURE, code.SERVER_SHUTDOWN, code.MIGRATION,
     ].includes(reason);
     this.failLiveKitRoom('La sala perdió la conexión. Puedes intentar unirte de nuevo.');
@@ -1569,9 +1579,17 @@ export class CallsService implements OnDestroy {
     if (!call || !pending.current() || Date.now() >= pending.until || this.phase() !== 'failed' ||
         this.liveKitRoom || !this.ownsEncryptedRoom(call)) {
       this.cancelRoomRecovery();
+      if (pending.current() && this.phase() === 'failed') this.reconnectingState.set(false);
       return;
     }
-    if (navigator.onLine === false) return;
+    if (navigator.onLine === false || this.networkRecoveryInFlight) {
+      // Android WebView can miss the online event during a radio handover.
+      // Only recheck local state, never contact the room while offline.
+      window.clearTimeout(pending.timer);
+      pending.timer = window.setTimeout(() => { void this.recoverInterruptedRoom(); },
+        Math.min(2000, Math.max(1, pending.until - Date.now())));
+      return;
+    }
     this.cancelRoomRecovery();
     // Fetch a fresh grant bound to this exact room, user, device and tab.
     await this.retryConnection(false);
@@ -3742,6 +3760,10 @@ export class CallsService implements OnDestroy {
       return;
     }
     if (newPath) {
+      if (this.networkRecoveryInFlight) {
+        this.directPathChangedDuringRetry = true;
+        return;
+      }
       for (const peer of this.peers.values()) peer.iceRestartAttempts = 0;
     }
     await this.retryConnection(false);
@@ -3968,6 +3990,7 @@ export class CallsService implements OnDestroy {
       this.iceConfigInFlight = false;
     }
     this.networkRecoveryInFlight = false;
+    this.directPathChangedDuringRetry = false;
     this.rejoinInFlight = null;
     this.acceptedPeerInFlight.clear();
     this.connectionError = '';

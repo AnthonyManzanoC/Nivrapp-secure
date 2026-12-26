@@ -52,6 +52,14 @@ public class NativePushMaintenancePolicyTest {
         assertFalse(NivraNativePushRegistration.registrationFresh(null, "routing-a", NOW - 1000, NOW, true));
     }
 
+    @Test public void repairsAfterBootAndPackageUpgradeOnlyAfterUserStorageIsAvailable() {
+        assertTrue(NivraPushRestoreReceiver.shouldRestore("android.intent.action.BOOT_COMPLETED"));
+        assertTrue(NivraPushRestoreReceiver.shouldRestore("android.intent.action.MY_PACKAGE_REPLACED"));
+        assertFalse(NivraPushRestoreReceiver.shouldRestore("android.intent.action.LOCKED_BOOT_COMPLETED"));
+        assertFalse(NivraPushRestoreReceiver.shouldRestore("android.intent.action.PACKAGE_REPLACED"));
+        assertFalse(NivraPushRestoreReceiver.shouldRestore(null));
+    }
+
     @Test public void missingRenewalRouteCanUseAnotherVerifiedNodeButRevokedCredentialsCannot() {
         assertEquals(NivraPushRegistrationWorker.Renewal.ALTERNATE, NivraPushRegistrationWorker.rejected(404));
         assertEquals(NivraPushRegistrationWorker.Renewal.ALTERNATE, NivraPushRegistrationWorker.rejected(503));

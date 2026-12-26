@@ -1,4 +1,5 @@
 import { signal } from '@angular/core';
+import { fakeAsync, flushMicrotasks, tick } from '@angular/core/testing';
 import { Subject } from 'rxjs';
 import { ChatService } from './chat.service';
 
@@ -18,6 +19,19 @@ describe('history ingestion stays bound to the requesting session', () => {
   }
   const message = (id = 'old') => ({ id, conversationId: 'conversation', senderUserId: 'peer', senderDeviceId: 'peer-device', serverReceivedAt: '2026-01-01T00:00:00Z', recipients: [{ userId: 'alice', deviceId: 'previous-device', header: 'encrypted-header', ciphertext: 'opaque-ciphertext' }], receipts: [] });
 
+  it('keeps a new realtime conversation when an older bootstrap completes without reviving a removed group', () => {
+    const { service } = harness();
+    service.remoteIndexRevision = 5;
+    service.liveIndexChanges = new Map();
+    service.conversations = signal([{id:'first-contact'}, {id:'renamed',name:'Updated'}]);
+    service.recordLiveIndexChange('first-contact', false);
+    service.recordLiveIndexChange('renamed', false);
+    service.recordLiveIndexChange('removed', true);
+    const snapshot = [{id:'existing'}, {id:'renamed',name:'Old'}, {id:'removed'}];
+    expect(service.mergeLiveIndex(snapshot,5)).toEqual([{id:'existing'}, {id:'renamed',name:'Updated'}, {id:'first-contact'}]);
+    expect(service.mergeLiveIndex(snapshot,8)).toBe(snapshot);
+  });
+
   it('keeps an old encrypted envelope visible and requests authorized history instead of silently omitting it', async () => {
     const { service } = harness(); const old = message();
     expect(await service.ingestMessage(old, false)).toBeFalse();
@@ -26,6 +40,22 @@ describe('history ingestion stays bound to the requesting session', () => {
     const vm = service.upsertMessage.calls.first().args[0];
     expect(vm.decryptError).toBeTrue(); expect(vm.payload.title).toBe('Historial protegido');
   });
+
+  it('retries a temporary local failure once, never reading or transferring a one-view message', fakeAsync(() => {
+    const { service } = harness();
+    const row = { ...message('direct'), recipients:[{ ...message().recipients[0], deviceId:'new-browser' }], deleteAfterRead:true };
+    service.ratchet = {isEnvelope: () => true};
+    service.pendingDeviceRetries = new Set();
+    service.accountArchive = {requestMissingCopy:jasmine.createSpy()};
+    service.ingestMessageBatch = jasmine.createSpy().and.resolveTo(true);
+    void service.ingestMessage(row,false); flushMicrotasks();
+    void service.ingestMessage(row,false); flushMicrotasks();
+    tick(1800);
+    expect(service.ingestMessageBatch).toHaveBeenCalledOnceWith([row],false,jasmine.objectContaining({userId:'alice',deviceId:'new-browser'}));
+    expect(service.accountArchive.requestMissingCopy).not.toHaveBeenCalled();
+    tick(10000);
+    expect(service.ingestMessageBatch).toHaveBeenCalledTimes(1);
+  }));
 
   it('does not ingest another message from an old batch after account switches during decryption', async () => {
     const { service, auth } = harness();

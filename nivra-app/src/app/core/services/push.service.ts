@@ -453,6 +453,11 @@ export class PushService {
 
   private handleServiceWorkerMessage(raw: unknown, acknowledge?: () => void): void {
     const payload = raw as { type?: string; intent?: string; data?: Record<string, string> } | null;
+    if (payload?.type === 'nivra.push.subscriptionChanged') {
+      this.lastWebSuccessAt = 0;
+      if (this.canRepairWeb()) void this.initialize().catch(() => undefined);
+      return;
+    }
     if (payload?.type !== 'nivra.push' && payload?.type !== 'nivra.push.received') return;
     const data = this.normalizeWebData(payload.data ?? {});
     // Older workers already marked notificationclick in the data itself. Keep
@@ -762,7 +767,8 @@ export class PushService {
     const changed = boundKey
       ? boundKey.byteLength !== keyBytes.byteLength || new Uint8Array(boundKey).some((byte, index) => byte !== keyBytes[index])
       : !!storedKey && storedKey !== applicationServerKey;
-    if (existing && changed) {
+    const expired = (value: PushSubscription) => value.expirationTime != null && value.expirationTime <= Date.now();
+    if (existing && (changed || expired(existing))) {
       await existing.unsubscribe().catch(() => false);
       existing = null;
     }
@@ -770,6 +776,7 @@ export class PushService {
       userVisibleOnly: true,
       applicationServerKey: keyBuffer,
     });
+    if (subscription && expired(subscription)) throw new Error('El navegador debe renovar la suscripción de avisos.');
     if (subscription) {
       this.storeStandardWebPushPublicKey(applicationServerKey);
     }

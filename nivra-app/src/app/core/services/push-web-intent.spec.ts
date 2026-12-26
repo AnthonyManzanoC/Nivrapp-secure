@@ -42,6 +42,34 @@ describe('Web Push receipt and notification click', () => {
     expect(handled).toHaveBeenCalledOnceWith(normalizedMessage, 'web-fcm');
   });
 
+  it('repairs subscription changes only for an eligible session without routing a chat', async () => {
+    const repair = spyOn(service, 'initialize').and.resolveTo(true);
+    const eligible = spyOn(service, 'canRepairWeb').and.returnValue(false);
+    service.lastWebSuccessAt = Date.now();
+    service.handleServiceWorkerMessage({ type: 'nivra.push.subscriptionChanged' });
+    expect(service.lastWebSuccessAt).toBe(0);
+    expect(repair).not.toHaveBeenCalled();
+    eligible.and.returnValue(true);
+    service.handleServiceWorkerMessage({ type: 'nivra.push.subscriptionChanged' });
+    expect(repair).toHaveBeenCalledTimes(1);
+    expect(handled).not.toHaveBeenCalled();
+  });
+
+  it('replaces a subscription that expired during sleep while preserving a live one', async () => {
+    const existing = { expirationTime: Date.now() - 1000, unsubscribe: jasmine.createSpy().and.resolveTo(true) };
+    const renewed = { expirationTime: null };
+    const manager = { getSubscription: jasmine.createSpy().and.resolveTo(existing), subscribe: jasmine.createSpy().and.resolveTo(renewed) };
+    spyOn(service, 'storedStandardWebPushPublicKey').and.returnValue('');
+    spyOn(service, 'storeStandardWebPushPublicKey');
+    spyOn(service, 'serializePushSubscription').and.callFake((sub:unknown) => sub === renewed ? 'fresh' : 'existing');
+    const register = () => service.getStandardWebPushRegistration({active:{},pushManager:manager}, 'YWJj');
+    expect((await register()).token).toBe('fresh');
+    existing.expirationTime = Date.now() + 60000;
+    expect((await register()).token).toBe('existing');
+    expect(existing.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(manager.subscribe).toHaveBeenCalledTimes(1);
+  });
+
   it('ignores unrelated worker messages', () => {
     service.handleServiceWorkerMessage(null);
     service.handleServiceWorkerMessage({ type: 'other', intent: 'click', data: message });

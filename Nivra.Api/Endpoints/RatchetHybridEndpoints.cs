@@ -51,7 +51,7 @@ public static class RatchetHybridEndpoints
                 try
                 {
                     await hub.Clients.Groups(completed.Select(GroupsFor.Device).ToArray())
-                        .SendAsync("ratchet.binding.ready", new { userId = user.UserId }, ct);
+                        .SendAsync("ratchet.binding.ready", new { userId = user.UserId, deviceId = user.DeviceId }, ct);
                 }
                 catch (Exception error) when (error is not OperationCanceledException)
                 {

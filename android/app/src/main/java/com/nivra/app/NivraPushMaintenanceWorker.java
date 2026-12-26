@@ -18,7 +18,13 @@ public final class NivraPushMaintenanceWorker extends Worker {
     @NonNull @Override public Result doWork() {
         Context context = getApplicationContext();
         try {
-            if (isStopped() || NivraNativePushRegistration.readAll(context).isEmpty()) return Result.success();
+            synchronized (NivraNativePushRegistration.class) {
+                if (isStopped() || NivraNativePushRegistration.readAll(context).isEmpty()) return Result.success();
+                // Recreate lost periodic work only for a retained session. Logout
+                // uses the same monitor when cancelling maintenance.
+                if (getInputData().getBoolean(FORCE_RENEWAL, false))
+                    NivraNativePushRegistration.ensurePeriodicMaintenance(context);
+            }
             long observation = NivraNativePushRegistration.beginTokenLookup();
             String token = Tasks.await(FirebaseMessaging.getInstance().getToken(), 20, TimeUnit.SECONDS);
             synchronized (NivraNativePushRegistration.class) {

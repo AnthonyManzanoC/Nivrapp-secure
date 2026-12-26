@@ -18,6 +18,26 @@ describe('automatic account history recovery boundaries',()=>{
     service=Object.assign(Object.create(AccountHistorySyncService.prototype),{auth:{session,sessionGeneration:generation},lock:{isContentLocked:()=>false,lockCycle},identity,archive,history,api,network:{readTimeoutMs:()=>30_000},
       running:null,scope:'alice-web',scans:[],scanPrepared:true,scanAt:Date.now(),queued:new Map(),uploaded:new Set(),retryAt:0,nextRestoreAt:0,restoreComplete:false,remoteRestoreRequested:false,recentRemoteIds:new Set<string>(),remoteRestoreTimer:null,lastRestoreAt:0,state:signal('idle')});
   });
+  it('recovers a missing copy behind the saved cursor without another device online or replaying the whole archive', async () => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    service.lastMissingLookup = new Map();
+    service.syncScope();
+    service.scanPrepared = true;
+    service.scanAt = Date.now();
+    history.readRatchetState.and.resolveTo({ revision: 3, state: { v:1, root:'root', cursor:'801' } });
+    api.get.and.returnValue(of({messages:[], recent:[{messageId:message.id}], next:'801',hasMore:false}));
+    service.requestMissingCopy('other','web','private');
+    service.requestMissingCopy('alice','phone','elsewhere');
+    service.requestMissingCopy('alice','web',message.id);
+    service.requestMissingCopy('alice','web',message.id);
+    await service.pump();
+    expect(api.get).toHaveBeenCalledOnceWith('/account/history-sync?after=801&recent=msg_history');
+    expect(archive.importMessages).toHaveBeenCalledOnceWith([message]);
+    expect(history.commitRatchetState).not.toHaveBeenCalled();
+    service.requestMissingCopy('alice','web',message.id);
+    expect(service.recentRemoteIds.size).toBe(0);
+  });
+
   it('coalesces replacement hub events into one follow-up scan even when the prior snapshot is still running', fakeAsync(() => {
     spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
     const scope = service.syncScope();

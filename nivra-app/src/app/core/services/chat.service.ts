@@ -43,6 +43,7 @@ import { AppSettingsService } from './app-settings.service';
 import { NativeDeviceService } from './native-device.service';
 import { HistoryDeviceSyncService } from './history-device-sync.service';
 import { HistoryArchiveService, ImportedChatHistory } from './history-archive.service';
+import { AccountHistorySyncService } from './account-history-sync.service';
 import { NetworkPolicyService } from './network-policy.service';
 import { ForegroundSyncRecovery } from './foreground-sync-recovery';
 import { uniqueCallSummaries, validatedCallSummary } from './call-summary.helpers';
@@ -174,6 +175,9 @@ export class ChatService implements OnDestroy {
   private readonly nativeDevice = inject(NativeDeviceService);
   readonly deviceHistory = inject(HistoryDeviceSyncService);
   private readonly historyArchive = inject(HistoryArchiveService);
+  private readonly accountArchive = inject(AccountHistorySyncService);
+  private readonly pendingDeviceRetries = new Set<string>();
+  private deviceRetryTimer?: number;
   private readonly pendingHistoryEnvelopes = new Map<string, MessageResponse>();
   private readonly removedHistoryMessageIds = new Set<string>();
   private readonly conversationHistoryGenerations = new Map<string, number>();
@@ -260,6 +264,7 @@ export class ChatService implements OnDestroy {
   readonly syncError = signal('');
   readonly lastSyncedAt = signal<number | null>(null);
   private remoteIndexRevision = 0;
+  private readonly liveIndexChanges = new Map<string, { revision: number; removed: boolean }>();
   private pendingInboxStates = new Map<string, ConversationInboxState>();
   readonly uploading = signal(false);
   readonly uploadStatus = signal('');
@@ -326,7 +331,16 @@ export class ChatService implements OnDestroy {
     this.signalr.events$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe((event) => {
       if (event.type === 'message.received' && this.auth.session()) {
         const context = this.captureSendContext();
-        void this.ingestMessage(event.payload as MessageResponse, true).catch(() => {
+        const message = event.payload as MessageResponse;
+        void this.ingestMessage(message, true).then(() => {
+          // The first message can beat conversation.created, or the latter
+          // can have been lost while the socket was joining.
+          if (this.isSendContextCurrent(context) && message.recipients?.some(item =>
+              item.userId === context.userId && item.deviceId === context.deviceId)
+              && !this.conversations().some(item => item.id === message.conversationId)) {
+            this.networkRecovery.wake();
+          }
+        }).catch(() => {
           if (this.isSendContextCurrent(context)) this.networkRecovery.wake();
         });
       }
@@ -353,6 +367,7 @@ export class ChatService implements OnDestroy {
       if (event.type === 'conversation.created') {
         const conversation = this.applyLocalConversationState([event.payload as Conversation])[0];
         if (conversation?.id) {
+          this.recordLiveIndexChange(conversation.id, false);
           this.rememberConversationParticipants([conversation]);
           this.conversations.update((items) => [conversation, ...items.filter((item) => item.id !== conversation.id)].sort(this.compareConversations));
           void this.hydrateConversationProfiles([conversation]);
@@ -362,11 +377,13 @@ export class ChatService implements OnDestroy {
         const conversation = this.applyLocalConversationState([event.payload as Conversation])[0];
         if (conversation?.id) {
           if (!this.isCurrentUserActiveInConversation(conversation)) {
+            this.recordLiveIndexChange(conversation.id, true);
             void this.removeConversationLocally(conversation.id);
             return;
           }
+          this.recordLiveIndexChange(conversation.id, false);
           this.rememberConversationParticipants([conversation]);
-          this.conversations.update((items) => items.map((item) => item.id === conversation.id ? conversation : item).sort(this.compareConversations));
+          this.conversations.update(items => [conversation, ...items.filter(item => item.id !== conversation.id)].sort(this.compareConversations));
           void this.hydrateConversationProfiles([conversation]);
         }
       }
@@ -376,6 +393,7 @@ export class ChatService implements OnDestroy {
         const ownMember = conversation?.participants.find(member => member.userId === this.auth.session()?.user.id);
         if (conversationId && removedAt && Number.isFinite(Date.parse(removedAt))) {
           if (!ownMember?.joinedAt || Date.parse(ownMember.joinedAt) <= Date.parse(removedAt)) {
+            this.recordLiveIndexChange(conversationId, true);
             void this.removeConversationLocally(conversationId);
           }
         } else {
@@ -600,10 +618,30 @@ export class ChatService implements OnDestroy {
     }
   }
 
+  private recordLiveIndexChange(id: string, removed: boolean): void {
+    this.liveIndexChanges.delete(id);
+    this.liveIndexChanges.set(id, { revision: ++this.remoteIndexRevision, removed });
+    while (this.liveIndexChanges.size > 512) this.liveIndexChanges.delete(this.liveIndexChanges.keys().next().value!);
+  }
+
+  private mergeLiveIndex(snapshot: Conversation[], revision: number): Conversation[] {
+    if (revision === this.remoteIndexRevision || !this.liveIndexChanges?.size) return snapshot;
+    const byId = new Map(snapshot.map(row => [row.id, row]));
+    const current = new Map(this.conversations().map(row => [row.id, row]));
+    for (const [id, change] of this.liveIndexChanges) {
+      if (change.revision <= revision) continue;
+      const live = current.get(id);
+      if (change.removed || !live) byId.delete(id);
+      else byId.set(id, live);
+    }
+    return [...byId.values()];
+  }
+
   private async refreshRemoteConversationIndex(context: ChatSendContext, generation = this.messageLoadGeneration): Promise<void> {
+    const revision = this.remoteIndexRevision;
     const items = await firstValueFrom(this.api.get<Conversation[]>('/conversations').pipe(timeout(this.chatReadTimeoutMs())));
     if (generation !== this.messageLoadGeneration || !this.isSendContextCurrent(context)) return;
-    const conversations = this.applyLocalConversationState(items ?? []).sort(this.compareConversations);
+    const conversations = this.applyLocalConversationState(this.mergeLiveIndex(items ?? [], revision)).sort(this.compareConversations);
     this.remoteIndexRevision += 1;
     this.rememberConversationParticipants(conversations);
     this.conversations.set(conversations);
@@ -658,10 +696,11 @@ export class ChatService implements OnDestroy {
       if (!current()) return;
       const historyGenerations = new Map(this.conversationHistoryGenerations);
       const profileRevisions = new Map(this.profileUpdateRevisions);
+      const revision = this.remoteIndexRevision;
       const bootstrap = await firstValueFrom(this.api.get<SyncBootstrapResponse>(`/sync/bootstrap?messageTake=${CHAT_PAGE_SIZE}`).pipe(timeout(this.chatReadTimeoutMs())));
       if (!current()) return;
       const contacts = this.keepNewerProfileVisibility(bootstrap.contacts ?? [], profileRevisions);
-      const conversations = this.applyLocalConversationState(bootstrap.conversations ?? []);
+      const conversations = this.applyLocalConversationState(this.mergeLiveIndex(bootstrap.conversations ?? [], revision));
       this.remoteIndexRevision += 1;
       this.contacts.set(contacts);
       // ContactResponse is authoritative, including a null photo when its
@@ -2364,7 +2403,12 @@ export class ChatService implements OnDestroy {
     if (!this.isSendContextCurrent(ingestContext)) return false;
     if (this.discardHistoryEnvelope(message, historyGeneration)) return true;
     if (decryptError) {
+      const firstFailure = !this.pendingHistoryEnvelopes.has(message.id);
       this.pendingHistoryEnvelopes.set(message.id, message);
+      if (!message.deleteAfterRead) this.accountArchive?.requestMissingCopy(current.user.id, current.device.id, message.id);
+      if (firstFailure && recipients.some(item => item.deviceId === current.device.id && this.ratchet?.isEnvelope(item.header))) {
+        this.scheduleDeviceRetry(message.id, ingestContext);
+      }
       void Promise.resolve(this.deviceHistory.requestHistory({ userId: current.user.id, deviceId: current.device.id,
         message, reason: 'undecryptable-ciphertext' })).catch(() => undefined);
     } else {
@@ -2449,6 +2493,28 @@ export class ChatService implements OnDestroy {
       void this.sendReceipt(message.id, 'Delivered');
     }
     return !decryptError;
+  }
+
+  // A directory timeout, simultaneous tab commit or out-of-order first
+  // packet is not proof that another device must transfer its history.
+  private scheduleDeviceRetry(id: string, context: ChatSendContext): void {
+    this.pendingDeviceRetries.add(id);
+    while (this.pendingDeviceRetries.size > 32) this.pendingDeviceRetries.delete(this.pendingDeviceRetries.values().next().value!);
+    if (this.deviceRetryTimer !== undefined) return;
+    const generation = this.messageLoadGeneration;
+    this.deviceRetryTimer = window.setTimeout(() => {
+      this.deviceRetryTimer = undefined;
+      const ids = [...this.pendingDeviceRetries];
+      this.pendingDeviceRetries.clear();
+      if (generation !== this.messageLoadGeneration || !this.isSendContextCurrent(context)
+          || this.privateChats?.appLock?.isContentLocked?.()) return;
+      const batch = ids.flatMap(key => this.pendingHistoryEnvelopes.get(key) ?? [])
+        .filter(row => !this.discardHistoryEnvelope(row))
+        .sort((a,b) => Date.parse(a.serverReceivedAt) - Date.parse(b.serverReceivedAt));
+      if (batch.length) void this.ingestMessageBatch(batch, false, context).catch(() => {
+        if (generation === this.messageLoadGeneration && this.isSendContextCurrent(context)) this.networkRecovery.wake();
+      });
+    }, 1800);
   }
 
   private createHistoryRecoveryNetwork(): ForegroundSyncRecovery {
@@ -2661,6 +2727,10 @@ export class ChatService implements OnDestroy {
         try { return await this.ratchet.decrypt(message, recipient, () => !this.discardHistoryEnvelope(message, historyGeneration)); }
         catch { return null; } // Never reinterpret a ratchet envelope as legacy ciphertext.
       }
+      // A hybrid packet addressed exclusively to another session has no
+      // legacy representation. Avoid scanning every old local private key.
+      recipients = recipients.filter(item => !this.ratchet.isEnvelope(item.header));
+      if (!recipients.length) return null;
     }
     const own = await this.crypto.currentKeyMaterial(alias, deviceId);
     // The habitual device can read its current envelopes immediately. Do not
@@ -4959,6 +5029,10 @@ export class ChatService implements OnDestroy {
   }
 
   private resetRefreshState(): void {
+    this.liveIndexChanges?.clear();
+    if (this.deviceRetryTimer !== undefined) window.clearTimeout(this.deviceRetryTimer);
+    this.deviceRetryTimer = undefined;
+    this.pendingDeviceRetries?.clear();
     this.networkRecovery?.reset();
     this.historyRecoveryNetwork?.reset();
     this.localHistoryCheckState?.set('idle');

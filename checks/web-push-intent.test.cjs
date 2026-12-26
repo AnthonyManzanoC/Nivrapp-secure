@@ -57,6 +57,15 @@ function workerHarness({ visible = true, existing = true, acknowledge = true, ac
 const privateMessage = { type: 'message', nivraWebPush: '1', conversationId: 'private-chat', recipientUserId: 'alice', recipientDeviceId: 'browser-alice' };
 const receive = data => ({ data: { json: () => ({ data }) } });
 
+test('subscription rotation wakes a sleeping tab without passing keys or opening a window', async () => {
+  for (const existing of [true, false]) {
+    const worker = workerHarness({ visible: false, existing });
+    await worker.dispatch('pushsubscriptionchange', { newSubscription: { endpoint: 'private' } });
+    assert.deepEqual(worker.posted, existing ? [{ type: 'nivra.push.subscriptionChanged' }] : []);
+    assert.deepEqual(worker.opened, []);
+  }
+});
+
 test('cold worker accepts routed data messages without the SDK, never fallback wipe commands', async () => {
   const worker = workerHarness({ existing: false });
   const payload = type => ({ data: { json: () => ({ from: 'fixture', data: {

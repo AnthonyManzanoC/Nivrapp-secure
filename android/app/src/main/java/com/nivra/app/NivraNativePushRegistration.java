@@ -515,32 +515,36 @@ final class NivraNativePushRegistration {
         // an offline first login. Schedule a network-constrained lookup now.
         // Keep this separate so it cannot consume a forced delivery-gap repair.
         if (needsLookup) enqueueTokenLookup(context, TOKEN_BOOTSTRAP_WORK_NAME, false);
-        PeriodicWorkRequest maintenance = new PeriodicWorkRequest.Builder(NivraPushMaintenanceWorker.class, 12, TimeUnit.HOURS, 1, TimeUnit.HOURS)
-            .setConstraints(new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build();
-        WorkManager.getInstance(context).enqueueUniquePeriodicWork(MAINTENANCE_WORK_NAME, ExistingPeriodicWorkPolicy.KEEP, maintenance);
+        ensurePeriodicMaintenance(context);
         long observation = beginTokenLookup();
         FirebaseMessaging.getInstance().getToken()
             .addOnSuccessListener(token -> observeToken(context, token, observation))
             .addOnFailureListener(unavailable -> queueTokenRepair(context));
     }
+    static synchronized void ensurePeriodicMaintenance(Context context) {
+        PeriodicWorkRequest maintenance = new PeriodicWorkRequest.Builder(NivraPushMaintenanceWorker.class, 12, TimeUnit.HOURS, 1, TimeUnit.HOURS)
+            .setConstraints(new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build();
+        WorkManager.getInstance(context).enqueueUniquePeriodicWork(MAINTENANCE_WORK_NAME, ExistingPeriodicWorkPolicy.KEEP, maintenance);
+    }
+
     private static void enqueueRegistration(Context context, ExistingWorkPolicy policy) {
         OneTimeWorkRequest work = new OneTimeWorkRequest.Builder(NivraPushRegistrationWorker.class)
             .setConstraints(new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build();
         WorkManager.getInstance(context).enqueueUniqueWork(WORK_NAME, policy, work);
     }
-    static synchronized void queueTokenRepair(Context context) {
+    static synchronized androidx.work.Operation queueTokenRepair(Context context) {
         // The worker checks for a saved session before contacting Firebase. The
         // callback may run while Android Keystore is temporarily unavailable.
-        enqueueTokenLookup(context, TOKEN_REPAIR_WORK_NAME, true);
+        return enqueueTokenLookup(context, TOKEN_REPAIR_WORK_NAME, true);
     }
-    private static void enqueueTokenLookup(Context context, String workName, boolean forceRenewal) {
+    private static androidx.work.Operation enqueueTokenLookup(Context context, String workName, boolean forceRenewal) {
         OneTimeWorkRequest repair = new OneTimeWorkRequest.Builder(NivraPushMaintenanceWorker.class)
             .setInputData(new Data.Builder().putBoolean(NivraPushMaintenanceWorker.FORCE_RENEWAL, forceRenewal).build())
             .setConstraints(new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build();
-        WorkManager.getInstance(context).enqueueUniqueWork(workName, ExistingWorkPolicy.KEEP, repair);
+        return WorkManager.getInstance(context).enqueueUniqueWork(workName, ExistingWorkPolicy.KEEP, repair);
     }
     private static void cancelWork(Context context) {
         WorkManager work = WorkManager.getInstance(context);

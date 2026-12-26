@@ -160,6 +160,36 @@ describe('call session isolation', () => {
     expect(service.muted()).toBeTrue();
   }));
 
+  it('recovers an interrupted encrypted room if the radio returns without an online event', fakeAsync(() => {
+    const online = spyOnProperty(navigator, 'onLine', 'get').and.returnValue(false);
+    (service as any).livekit = { DisconnectReason: { UNKNOWN_REASON: 0 } };
+    service.activeCall.set(ownedGroup());
+    service.phase.set('connected');
+    (service as any).reconnectingState.set(true);
+    const retry = spyOn(service, 'retryConnection').and.resolveTo();
+    (service as any).handleRoomDisconnect(0);
+    tick(3500);
+    expect(retry).not.toHaveBeenCalled();
+    online.and.returnValue(true);
+    tick(2000);
+    expect(retry).toHaveBeenCalledOnceWith(false);
+    expect((service as any).pendingRoomRecovery).toBeNull();
+  }));
+
+  it('stops checking an offline room at its deadline and never rejoins it late', fakeAsync(() => {
+    const online = spyOnProperty(navigator, 'onLine', 'get').and.returnValue(false);
+    (service as any).livekit = { DisconnectReason: { SIGNAL_CLOSE: 9 } };
+    service.activeCall.set(ownedGroup());
+    service.phase.set('connected');
+    const retry = spyOn(service, 'retryConnection').and.resolveTo();
+    (service as any).handleRoomDisconnect(9);
+    tick(30000);
+    expect(service.reconnecting()).toBeFalse();
+    online.and.returnValue(true);
+    void (service as any).recoverAfterNetworkChange(true);
+    expect(retry).not.toHaveBeenCalled();
+  }));
+
   it('never automatically reopens a removed or unencrypted room on network or visibility changes', fakeAsync(() => {
     (service as any).livekit = { DisconnectReason: { PARTICIPANT_REMOVED: 4, SIGNAL_CLOSE: 9 } };
     const retryRoom = spyOn(service, 'retryConnection').and.resolveTo();
@@ -662,6 +692,21 @@ describe('call session isolation', () => {
     await (service as any).restartIceForPeer('peer');
     expect(ice).not.toHaveBeenCalled(); expect(connected.connection.close).not.toHaveBeenCalled();
     expect(service.phase()).toBe('connected'); expect(service.error()).toBe('');
+  });
+
+  it('coalesces Wi-Fi to mobile handover while the previous direct recovery fails', async () => {
+    service.activeCall.set(invitation); service.phase.set('connecting');
+    let fail!: (error: Error) => void;
+    const ice = spyOn<any>(service,'loadIceConfiguration').and.callFake(() => new Promise<void>((_, reject) => { fail = reject; }));
+    const retry = service.retryConnection(false);
+    await (service as any).recoverAfterNetworkChange(true);
+    await (service as any).recoverAfterNetworkChange(true);
+    expect(ice).toHaveBeenCalledTimes(1);
+    ice.and.callFake(async () => { (service as any).peers.set('peer', peer('connected')); });
+    fail(new Error('Red anterior sin conexión'));
+    await retry;
+    expect(ice).toHaveBeenCalledTimes(2);
+    expect(service.phase()).toBe('connected');
   });
 
   it('keeps a peer that recovers while a manual retry is awaiting ICE credentials', async () => {

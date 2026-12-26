@@ -52,6 +52,7 @@ export class AccountHistorySyncService implements OnDestroy {
   private lookAhead?: { root: string; blockedAfter: string; after: string };
   private remoteRestoreRequested = false;
   private readonly recentRemoteIds = new Set<string>();
+  private readonly lastMissingLookup = new Map<string, number>();
   private remoteRestoreTimer: number | null = null;
   private captureTimer: number | null = null;
   private waitingForIdentity = false;
@@ -153,6 +154,7 @@ export class AccountHistorySyncService implements OnDestroy {
       this.lookAhead = undefined;
       this.remoteRestoreRequested = false;
       this.recentRemoteIds.clear();
+      this.lastMissingLookup?.clear();
       this.lastRestoreAt = 0;
       this.restoreLatestOnWake = true;
       this.waitingForIdentity = false;
@@ -162,6 +164,24 @@ export class AccountHistorySyncService implements OnDestroy {
     }
     return scope;
   }
+  // The archive cursor can be ahead of a missing local row (a cleared cache,
+  // a new tab or a missed notification). Look up only the affected IDs.
+  requestMissingCopy(userId: string, deviceId: string, messageId: string): void {
+    const session = this.auth.session();
+    if (this.destroyed || !session || session.user.id !== userId || session.device.id !== deviceId
+        || this.lock.isContentLocked() || !messageIdPattern.test(messageId)) return;
+    this.syncScope();
+    const now = Date.now();
+    if (this.recentRemoteIds.has(messageId) || this.queued.has(messageId)
+        || now - (this.lastMissingLookup.get(messageId) ?? 0) < MINUTE) return;
+    this.lastMissingLookup.set(messageId, now);
+    while (this.lastMissingLookup.size > 512) this.lastMissingLookup.delete(this.lastMissingLookup.keys().next().value!);
+    this.recentRemoteIds.add(messageId);
+    while (this.recentRemoteIds.size > MAX_PENDING_RECENT) this.recentRemoteIds.delete(this.recentRemoteIds.values().next().value!);
+    this.remoteRestoreRequested = true;
+    this.scheduleRemoteRestore();
+  }
+
   private requestRemoteRestore(payload: unknown): void {
     const session = this.auth.session();
     const event = payload as { userId?: string; sourceDeviceId?: string; messageIds?: unknown } | null;

@@ -67,7 +67,7 @@
       @if (selectionError) { <small [appTransientNotice]="selectionError" [appNoticeDuration]="15000" class="selection-error" role="alert">{{ selectionError }}</small> } @else if (selectedMessages().length && !canForwardSelection()) { <small>{{ 'CHAT.SELECTION_FORWARD_RESTRICTED' | translate:'Algunos mensajes no permiten reenvío.' }}</small> }
     </section>
   }
-  @if (!threadHistory().deferred && !auth.deviceIdentityError() && !auth.deviceIdentityNeedsRelink()) {
+  @if (hasPendingMessages() && !threadHistory().deferred && !auth.deviceIdentityError() && !auth.deviceIdentityNeedsRelink()) {
     <app-history-local-check [state]="chat.localHistoryCheckState()" [compact]="true" (retry)="chat.checkLocalHistory()" />
   }
   <app-history-sync-notice [showApprovals]="false" [compact]="true" [deferredTimeline]="threadHistory().deferred" [showWaiting]="threadHistory().deferred || chat.localHistoryCheckState() === 'idle' || !!auth.deviceIdentityError() || auth.deviceIdentityNeedsRelink()" [identityError]="!!auth.deviceIdentityError()" [needsRelink]="auth.deviceIdentityNeedsRelink()" (relinkRequested)="auth.relinkDevice()" (linkRequested)="openHistoryLink()" />
@@ -124,7 +124,7 @@
       <ion-infinite-scroll-content loadingSpinner="crescent"></ion-infinite-scroll-content>
     </ion-infinite-scroll>
     <div #threadTimeline class="messages" [attr.aria-busy]="threadLoading()">
-      @if (threadLoading() && !hasReadableMessages()) { <app-chat-loading mode="messages" /> }
+      @if (threadLoading() && !messages().length) { <app-chat-loading mode="messages" /> }
       @if (canLoadOlderHistory() || loadingOlderHistory || olderHistoryError) {
         <div class="thread-history-control">
           @if (olderHistoryError) {
@@ -142,7 +142,6 @@
         </div>
       }
       @for (message of messages(); track message.id; let messageIndex = $index) {
-        @if (!message.decryptError || !threadLoading()) {
         @if (showMessageDay(messageIndex)) {
           <div class="message-day" role="separator" [attr.aria-label]="message.at | localizedDate:'mediumDate'">
             <time [attr.datetime]="message.at" [title]="message.at | localizedDate:'mediumDate'">{{ message.at | localizedDate:'chatDay' }}</time>
@@ -172,8 +171,15 @@
           </div>
         } @else if (message.decryptError) {
           @if (!messages()[messageIndex - 1]?.decryptError || showMessageDay(messageIndex)) {
-            <div class="system-message" role="status" [attr.id]="messageElementId(message.id)">
-              {{ chat.localHistoryCheckState() === 'checking' ? 'Recuperando mensajes cifrados…' : 'Hay mensajes cifrados pendientes de recuperar.' }}
+            <div class="history-repair" role="status" [attr.id]="messageElementId(message.id)">
+              @if (threadLoading() || chat.localHistoryCheckState() === 'checking') {
+                <ion-spinner name="crescent" aria-hidden="true" />
+                <span>Buscando la copia cifrada…</span>
+              } @else {
+                <ion-icon name="lock-closed-outline" aria-hidden="true" />
+                <span>Falta una copia cifrada en este dispositivo.</span>
+                <button type="button" (click)="chat.checkLocalHistory()">{{ 'COMMON.RETRY' | translate:'Reintentar' }}</button>
+              }
             </div>
           }
         } @else if (message.payload.type === 'system') {
@@ -447,7 +453,6 @@
               }
             </footer>
           </article>
-        }
         }
       } @empty {
         @if (!threadLoading()) {

@@ -479,6 +479,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   readonly threadLoading = computed(() => !this.threadHistory().deferred && this.chat.selectedMessagesLoading());
   readonly messages = computed(() => this.displayedMessages());
   readonly hasReadableMessages = computed(() => this.messages().some(message => !message.decryptError));
+  readonly hasPendingMessages = computed(() => this.messages().some(message => message.decryptError));
   private voiceRecorder: MediaRecorder | null = null;
   private voiceStream: MediaStream | null = null;
   private voiceChunks: Blob[] = [];
@@ -2668,11 +2669,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
     const messages = this.messages();
     const day = localMessageDay(messages[index]?.at || '');
     if (!day) return false;
-    let previous = index - 1;
-    if (this.threadLoading()) {
-      while (previous >= 0 && messages[previous].decryptError) previous--;
-    }
-    return day !== localMessageDay(messages[previous]?.at || '');
+    return day !== localMessageDay(messages[index - 1]?.at || '');
   }
 
   deliveryState(message: ChatMessageVm): 'pending' | 'sent' | 'delivered' | 'read' {
