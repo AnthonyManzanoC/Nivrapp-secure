@@ -34,13 +34,26 @@ function createWindowsDownloadHandler(fetchImpl = fetch) {
     if (typeof targetVersion !== 'string') { response.writeHead(400); response.end(); return; }
     const publicPath = incoming.pathname.match(/^\/downloads\/Nivra-([^/]+)-Setup\.exe$/);
     if (publicPath && publicPath[1] !== targetVersion) { response.writeHead(400); response.end(); return; }
+    const installer = `https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/download/v${targetVersion}/Nivra-${targetVersion}-Setup.exe`;
+    // A user following the site's download link can use the release CDN directly.
+    // Older native updaters require a streaming 200 on the original origin.
+    // Never use a caller-supplied redirect or forward the query or referrer.
+    if (request.method === 'GET' && request.headers?.['sec-fetch-site'] === 'same-origin'
+        && request.headers['sec-fetch-mode'] === 'navigate'
+        && ['empty', 'document'].includes(request.headers['sec-fetch-dest'])) {
+      response.setHeader('Referrer-Policy', 'no-referrer');
+      response.setHeader('Location', installer);
+      response.writeHead(302);
+      response.end();
+      return;
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 285000);
     const disconnect = () => { if (!response.writableFinished) controller.abort(); };
     response.on('close', disconnect);
     let upstream;
     try {
-      let url = `https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/download/v${targetVersion}/Nivra-${targetVersion}-Setup.exe`;
+      let url = installer;
       for (let hop = 0; hop < 5; hop++) {
         if (!trustedInstallerUrl(url, targetVersion)) throw new Error('UNTRUSTED_REDIRECT');
         upstream = await fetchImpl(url, { method: request.method, redirect: 'manual', credentials: 'omit', cache: 'no-store',
