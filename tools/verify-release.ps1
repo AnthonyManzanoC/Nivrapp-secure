@@ -188,6 +188,21 @@ $desktopExePath = Resolve-RequiredFile -Path (Join-Path $desktopPath 'Nivra.exe'
 $releasePath = Resolve-RequiredFile -Path (Join-Path $webPath 'assets\release.json')
 $webRelease = Get-Content -LiteralPath $releasePath -Raw | ConvertFrom-Json
 if ($webRelease.version -ne $Version) { throw "Built web release.json does not identify version $Version." }
+# An installed Electron tree can mask an invalid transitive dependency after
+# a version bump. Check the manifests alone, without running lifecycle scripts.
+$lockProbe = Join-Path ([IO.Path]::GetTempPath()) ("nivra-lock-" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $lockProbe | Out-Null
+try {
+  foreach ($name in @('package.json', 'package-lock.json')) {
+    Copy-Item -LiteralPath (Join-Path $workspacePath "Nivra.Desktop\$name") -Destination $lockProbe
+  }
+  & npm.cmd ci --prefix $lockProbe --dry-run --offline --include=dev --ignore-scripts --no-audit --no-fund | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'Invalid desktop dependency lock. Verify npm ci before publishing.' }
+} finally {
+  [IO.File]::Delete((Join-Path $lockProbe 'package.json'))
+  [IO.File]::Delete((Join-Path $lockProbe 'package-lock.json'))
+  [IO.Directory]::Delete($lockProbe)
+}
 & node (Join-Path $workspacePath 'crypto\ratchet-olm\distribution.mjs') verify
 if ($LASTEXITCODE -ne 0) { throw 'Hybrid cryptographic distribution verification failed.' }
 $ratchetManifest = Get-Content -LiteralPath (Join-Path $workspacePath 'crypto\ratchet-olm\production\manifest.json') -Raw | ConvertFrom-Json
