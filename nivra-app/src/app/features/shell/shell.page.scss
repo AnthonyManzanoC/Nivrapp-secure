@@ -452,7 +452,8 @@
   padding: 34px 24px 26px;
   display: grid;
   justify-items: center;
-  align-content: center;
+  align-content: safe center;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   color: var(--nivra-text);
   text-align: center;
@@ -485,9 +486,9 @@
   place-items: center;
   background:
     linear-gradient(rgba(8, 13, 15, .95), rgba(8, 13, 15, .95)) padding-box,
-    linear-gradient(135deg, var(--nivra-brand), #ff6f91, var(--nivra-brand-2)) border-box;
+    linear-gradient(135deg, #bbffeb, #34d6aa 65%, #0a7468) border-box;
   box-shadow: 0 24px 80px rgba(0, 0, 0, .42), 0 0 0 16px rgba(24, 214, 162, .04);
-  animation: incomingPulse 1.45s ease-in-out infinite;
+  animation: incomingPulse 2.65s ease-in-out infinite;
 }
 
 .incoming-avatar img,
@@ -548,13 +549,49 @@
 }
 
 .incoming-action.accept {
-  background: linear-gradient(135deg, var(--nivra-brand), var(--nivra-brand-2));
+  background: linear-gradient(140deg, #88f7ce, #35daa2);
+  box-shadow: 0 6px 24px #3ed4ae24;
 }
 
 .incoming-action.reject {
-  color: #fff3f3;
-  background: #cf3342;
+  color: #fff;
+  background: #c83148;
 }
+
+.incoming-heading, .incoming-detail, .quiet-ring, .reply-call-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+.incoming-heading { width: 100%; justify-content: space-between; margin-bottom: 8px; }
+.incoming-detail { font-size: 14px; }
+.quiet-ring {
+  border: 1px solid #c3fff333;
+  color: #edfff8;
+  background: #ffffff0a;
+  padding: 8px 14px;
+  border-radius: 24px;
+  min-height: 44px;
+  font-size: 13px;
+  font-weight: 550;
+}
+.quiet-ring:disabled { opacity: 1; border-color: transparent; color: #b8d4cc; background: transparent; }
+.quiet-ring ion-icon, .reply-call-toggle ion-icon { font-size: 19px; flex: none; }
+.incoming-call-card.quiet .incoming-avatar { animation: none; }
+.incoming-call-card .incoming-avatar strong { color:#edfff9; }
+.incoming-call-card .call-quick-replies {
+  background: #02181366;
+  border-color: #cefff12e;
+  small { color: #c8ded7; }
+  button { background: #ebfff50d; color:#f4fffa; border-color:#d8fff321; cursor:pointer; }
+  button:hover { background: #98f4d11f; }
+}
+.incoming-action.reject ion-icon { transform: rotate(135deg); }
+.incoming-action, .quiet-ring { cursor: pointer; }
+.incoming-action:disabled { opacity: .66; cursor: default; }
+.incoming-call-card button:focus-visible { outline: 3px solid #eafff9; outline-offset: 4px; }
+.incoming-call-card button:active:not(:disabled) { filter: brightness(.88); }
 
 .call-pill-main,
 .pill-action {
@@ -734,12 +771,12 @@
 .incoming-call-card.video-incoming { background:linear-gradient(150deg,#0f2035,#173a42 55%,#081a27); color:#f4fcfa; border-color:#466c7b; }
 .incoming-call-card.video-incoming h2 { color:#f4fcfa; }
 .incoming-call-card.video-incoming p { color:#bad0d8; }
-.reply-call-toggle { min-height:44px; border:1px solid var(--nivra-line-strong); border-radius:16px; padding:10px 18px; color:inherit; background:var(--nivra-panel-2); font:inherit; font-size:13px; }
+.reply-call-toggle { min-height:44px; border:1px solid #ffffff24; border-radius:24px; padding:10px 18px; color:#edfff8; background:#ffffff0d; font:inherit; font-size:13px; }
 .call-quick-replies { display:grid; gap:8px; width:100%; padding:14px; border-radius:20px; background:var(--nivra-panel-solid); border:1px solid var(--nivra-line-strong); color:var(--nivra-text); text-align:start; }
 .call-quick-replies small { color:var(--nivra-muted); font-size:11px; line-height:1.5; }
 .call-quick-replies button { min-height:44px; padding:10px 12px; border:1px solid var(--nivra-line); border-radius:12px; background:var(--nivra-panel-2); color:var(--nivra-text); font:inherit; font-size:13px; text-align:start; }
 .call-quick-replies button:focus-visible,.reply-call-toggle:focus-visible { outline:2px solid var(--nivra-brand); outline-offset:2px; }
-.incoming-call-card.reply-open { grid-template-rows:none; align-content:center; gap:10px; }
+.incoming-call-card.reply-open { grid-template-rows:none; align-content:safe center; gap:10px; }
 .incoming-call-card.reply-open .incoming-avatar { width:88px; height:88px; min-height:88px; margin:0; }
 .incoming-call-card.reply-open h2 { font-size:22px; }
 .incoming-call-card.reply-open .incoming-actions { margin-top:8px; }
@@ -753,6 +790,19 @@
  .incoming-actions { align-self:end; margin-top:40px; gap:24px; }
  .incoming-action { min-height:68px; flex-direction:column; gap:6px; padding:12px; border-radius:28px; font-size:14px; }
  .incoming-action ion-icon { font-size:28px; }
+}
+
+@media(max-height:650px) {
+  .incoming-call-card, .incoming-call-card.reply-open { padding-block: calc(8px + env(safe-area-inset-top)) calc(8px + env(safe-area-inset-bottom)); gap:7px; }
+  .incoming-avatar { width:88px; height:88px; margin:0; }
+  .incoming-call-card h2 { font-size:22px; }
+  .incoming-heading, .incoming-actions { margin:0; }
+  .incoming-action { min-height:50px; padding:8px; }
+}
+@media(max-height:440px) {
+  .incoming-call-card { grid-template-rows:auto; align-content:safe center; }
+  .incoming-call-card .incoming-avatar { display:none; }
+  .incoming-action { flex-direction:row; }
 }
 
 /* The active call owns a row; it never covers Contacts or the message composer. */

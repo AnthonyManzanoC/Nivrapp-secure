@@ -1,31 +1,48 @@
 @if (launcher.platform() !== 'unsupported') {
-  <section class="launcher-appearance" aria-labelledby="launcher-appearance-title" [attr.aria-busy]="launcher.busy() || !!pendingIcon()">
+  @let busy = launcher.busy() || !!pendingIcon();
+  <section class="launcher-appearance" aria-labelledby="launcher-appearance-title">
     <div class="launcher-heading">
-      <div><h3 id="launcher-appearance-title">{{ 'LAUNCHER_ACCOUNT.TITLE' | translate:'Icono de la app' }}</h3><p>{{ 'LAUNCHER_ACCOUNT.COPY' | translate:'Elige el icono de Nivra para tu cuenta. Tu preferencia se sincroniza entre Android, Windows y la web.' }}</p></div>
-      <span class="device-chip"><ion-icon name="person-circle-outline" aria-hidden="true"></ion-icon>{{ 'LAUNCHER_ACCOUNT.SCOPE' | translate:'Tu cuenta' }}</span>
+      <h3 id="launcher-appearance-title">{{ 'LAUNCHER.TITLE' | translate:'Icono de la app' }}</h3>
+      <span class="device-chip">
+        <ion-icon name="person-circle-outline" aria-hidden="true"></ion-icon>
+        {{ 'LAUNCHER_ACCOUNT.SCOPE' | translate:'Tu cuenta' }}
+      </span>
+      <p>{{ 'LAUNCHER_ACCOUNT.COPY' | translate:'Elige el color del icono de Nivra. Tu elección se sincroniza entre Android, Windows y la web.' }}</p>
     </div>
 
     @if (launcher.supported()) {
-      <div class="launcher-options" role="group" [attr.aria-label]="'LAUNCHER_ACCOUNT.TITLE' | translate:'Icono de la app'">
+      <div class="launcher-options" role="group" aria-labelledby="launcher-appearance-title" [attr.aria-busy]="busy">
         @for (option of options; track option.id) {
-          <button type="button" class="launcher-option" [class.selected]="launcher.current() === option.id" [attr.aria-pressed]="launcher.current() === option.id" [disabled]="!launcher.accountId() || launcher.busy() || !!pendingIcon()" (click)="selectIcon(option.id)">
-            <span class="icon-preview"><img [src]="'assets/brand/launcher-' + option.id + '.svg'" width="64" height="64" alt="" loading="lazy"><span class="selected-mark" aria-hidden="true">@if (pendingIcon() === option.id) { <ion-spinner name="crescent"></ion-spinner> } @else if (launcher.current() === option.id) { <ion-icon name="checkmark-outline"></ion-icon> }</span></span>
+          @let current = launcher.current() === option.id;
+          @let pending = pendingIcon() === option.id;
+          <button type="button" class="launcher-option" [class.selected]="current" [class.pending]="pending"
+            [attr.aria-pressed]="current" [attr.aria-describedby]="'launcher-description-' + option.id"
+            [disabled]="!launcher.accountId() || busy" (click)="selectIcon(option.id)">
+            <span class="icon-preview" aria-hidden="true">
+              <img [src]="'assets/brand/launcher-' + option.id + '.svg'" width="80" height="80" alt="">
+              @if (pending || current) {
+                <span class="selected-mark">
+                  @if (pending) { <ion-spinner name="crescent"></ion-spinner> }
+                  @else { <ion-icon name="checkmark-outline"></ion-icon> }
+                </span>
+              }
+            </span>
             <strong>{{ option.key | translate:option.fallback }}</strong>
-            <small>{{ launcher.current() === option.id ? ('LAUNCHER_ACCOUNT.CURRENT' | translate:'Actual') : ' ' }}</small>
+            <span hidden [id]="'launcher-description-' + option.id">{{ (option.key + '_DESCRIPTION') | translate:option.description }}</span>
           </button>
         }
       </div>
       <p class="launcher-hint">
         @switch (launcher.platform()) {
-          @case ('windows') { {{ 'LAUNCHER_ACCOUNT.WINDOWS_HINT' | translate:'En Windows cambia el icono del acceso directo y de la ventana.' }} }
+          @case ('windows') { {{ 'LAUNCHER.WINDOWS_HINT' | translate:'En Windows cambia el icono del acceso directo y de la ventana.' }} }
           @case ('web') { {{ 'LAUNCHER.WEB_HINT' | translate:'La pestaña cambia al instante y el PWA actualiza el manifiesto de tu cuenta. El icono instalado puede tardar en renovarse según el navegador; si sigue igual, vuelve a abrir Nivra o quita y añade de nuevo el acceso directo.' }} }
-          @default { {{ 'LAUNCHER_ACCOUNT.ANDROID_HINT' | translate:'En Android, el icono puede tardar unos instantes en aparecer en la pantalla de inicio.' }} }
+          @default { {{ 'LAUNCHER.ANDROID_HINT' | translate:'En Android, el icono puede tardar unos instantes en aparecer en la pantalla de inicio.' }} }
         }
       </p>
     }
 
     <div class="launcher-feedback" aria-live="polite" aria-atomic="true">
-      @if (launcher.busy() || pendingIcon()) {
+      @if (busy) {
         <p class="launcher-status"><ion-spinner name="crescent" aria-hidden="true"></ion-spinner>{{ 'LAUNCHER_ACCOUNT.APPLYING' | translate:'Sincronizando y aplicando el icono…' }}</p>
       } @else if (launcher.error() === 'not-signed-in' || !launcher.accountId()) {
         <p class="launcher-error">{{ 'LAUNCHER_ACCOUNT.NOT_SIGNED_IN' | translate:'Inicia sesión para sincronizar el icono con tu cuenta.' }}</p>

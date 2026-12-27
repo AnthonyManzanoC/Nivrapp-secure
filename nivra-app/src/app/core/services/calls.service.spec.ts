@@ -33,6 +33,7 @@ describe('call session isolation', () => {
   }
 
   beforeEach(() => {
+    invitation.startedAt = new Date().toISOString();
     api = {
       post: jasmine.createSpy().and.returnValue(of(invitation)),
       get: jasmine.createSpy().and.callFake((path: string) => of(path === '/calls/ice-config' ? { iceServers: [], relayOnly: false } : invitation)),
@@ -64,6 +65,34 @@ describe('call session isolation', () => {
   });
 
   afterEach(() => service.ngOnDestroy());
+
+  it('silences only the displayed invitation and leaves answer, session and speaker intact', () => {
+    const native = TestBed.inject(NativeDeviceService);
+    const silence = native.silenceIncomingCall = jasmine.createSpy().and.resolveTo();
+    service.activeCall.set(invitation);
+    service.phase.set('ringing');
+    const stop = spyOn<any>(service, 'stopRingingTone');
+    service.silenceRinging();
+    service.silenceRinging();
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(silence).toHaveBeenCalledOnceWith('incoming', {userId:'me', deviceId:'shared-device'});
+    expect(service.ringSilenced()).toBeTrue();
+    expect(service.phase()).toBe('ringing');
+    expect(service.speaker()).toBeTrue();
+    expect(api.post).not.toHaveBeenCalled();
+    service.activeCall.set({ ...invitation, id: 'different' });
+    expect(service.ringSilenced()).toBeFalse();
+  });
+
+  it('sends the native alert the recipient scope and original deadline on late delivery', async () => {
+    const show = spyOn(TestBed.inject(NativeDeviceService), 'showIncomingCall').and.resolveTo();
+    const start = Date.now() - 20_000;
+    await (service as any).receiveIncoming({ ...invitation, type: 'Video', startedAt: new Date(start).toISOString() });
+    expect(show).toHaveBeenCalledWith(jasmine.objectContaining({
+      callId: invitation.id, callType: 'Video', isGroup: false, recipientUserId: 'me',
+      recipientDeviceId: 'shared-device', expiresAt: String(start + 45_000),
+    }));
+  });
 
   function ownedGroup(): CallSession {
     return {
@@ -905,6 +934,50 @@ describe('call session isolation', () => {
     expect(service.activeCall()?.participantSessions?.['me']).toEqual(owner);
   });
 
+  for (const action of ['answer', 'reject'] as const) {
+    it(`completes a native ${action} when the same invitation arrives during the lookup`, fakeAsync(() => {
+      const lookup = new Subject<CallSession>();
+      api.get.and.returnValue(lookup);
+      const accept = spyOn(service, 'accept').and.resolveTo();
+      const decline = spyOn(service, 'decline').and.resolveTo();
+      const call = { ...invitation, startedAt: new Date().toISOString() };
+      void service.handleNotificationCallAction({ action, callId: call.id });
+      flushMicrotasks();
+      expect(api.get).toHaveBeenCalledWith('/calls/incoming');
+      void (service as any).receiveIncoming(call);
+      expect(service.phase()).toBe('ringing');
+      lookup.next(call);
+      flushMicrotasks();
+      expect(accept).toHaveBeenCalledTimes(action === 'answer' ? 1 : 0);
+      expect(decline).toHaveBeenCalledTimes(action === 'reject' ? 1 : 0);
+      expect(api.post).not.toHaveBeenCalled();
+    }));
+  }
+
+  it('cancels a cold video answer while the camera prompt is open and releases the late track', fakeAsync(() => {
+    const call: CallSession = { ...invitation, type: 'Video', startedAt: new Date().toISOString() };
+    api.get.and.returnValue(of(call));
+    api.post.and.returnValue(of({ ...call, status: 'Active' }));
+    spyOn<any>(service, 'loadIceConfiguration').and.resolveTo();
+    const signal = spyOn<any>(service, 'sendCallSignal').and.resolveTo();
+    let grant!: (stream: MediaStream) => void;
+    spyOn(navigator.mediaDevices, 'getUserMedia').and.returnValue(new Promise(resolve => grant = resolve));
+    void service.rejoin(call.id, true);
+    flushMicrotasks();
+    expect(service.activeCall()?.id).toBe(call.id);
+    expect(service.phase()).toBe('connecting');
+    const events = TestBed.inject(SignalrService).events$ as Subject<any>;
+    events.next({ type: 'call.ended', payload: { ...call, status: 'Ended' } });
+    const camera = document.createElement('canvas').captureStream().getVideoTracks()[0];
+    grant(new MediaStream([camera]));
+    flushMicrotasks();
+    expect(camera.readyState).toBe('ended');
+    expect(service.localStream()).toBeNull();
+    expect(service.activeCall()).toBeNull();
+    expect(service.phase()).toBe('idle');
+    expect(signal).not.toHaveBeenCalled();
+  }));
+
   it('ignores a queued connection callback from a peer replaced in the same call', () => {
     service.activeCall.set(invitation); service.phase.set('connecting');
     const old = (service as any).ensurePeerConnection('peer') as RTCPeerConnection;
@@ -1299,6 +1372,39 @@ describe('call session isolation', () => {
     expect(service.activeCall()).toBeNull();
   });
 
+  it('rings only for the remaining invitation lifetime even after duplicate delivery', fakeAsync(() => {
+    (service as any).scheduleRingTimeout.and.callThrough();
+    const call = { ...invitation, startedAt: new Date(Date.now() - 42_000).toISOString() };
+    void (service as any).receiveIncoming(call);
+    tick(2_000);
+    void (service as any).receiveIncoming(call);
+    tick(999);
+    expect(service.phase()).toBe('ringing');
+    tick(1);
+    expect(service.activeCall()).toBeNull();
+    expect(service.lastResult()?.kind).toBe('missed');
+    expect(api.post).not.toHaveBeenCalled();
+    service.dismissCallResult(false);
+  }));
+
+  it('keeps an expired group invitation silent and the live room available for an explicit join', async () => {
+    const call = { ...invitation, conversationId: 'group', isGroupRoom: true, startedAt: new Date(Date.now() - 60_000).toISOString() };
+    const incoming = spyOn(TestBed.inject(NativeDeviceService), 'showIncomingCall');
+    await (service as any).receiveIncoming(call);
+    expect(service.activeGroupRoomForConversation('group')?.call.id).toBe(call.id);
+    expect(service.activeCall()).toBeNull();
+    expect((service as any).startRingingTone).not.toHaveBeenCalled();
+    expect(incoming).not.toHaveBeenCalled();
+    expect((service as any).addHistory).toHaveBeenCalledWith(jasmine.objectContaining({ id: call.id, status: 'Missed' }));
+  });
+
+  it('does not claim a late answer for an already expired notification', async () => {
+    api.get.and.returnValue(of({ ...invitation, startedAt: new Date(Date.now() - 46_000).toISOString() }));
+    await service.rejoin(invitation.id, true);
+    expect(api.post).not.toHaveBeenCalled();
+    expect(service.activeCall()).toBeNull();
+  });
+
   it('defers incoming SDP until accepting without marking it consumed', async () => {
     service.activeCall.set(invitation);
     service.phase.set('ringing');
@@ -1419,6 +1525,43 @@ describe('call session isolation', () => {
     expect(service.phase()).toBe('connecting');
     expect(api.post.calls.first().args[1].reason).toBe('timeout');
   });
+
+  it('keeps accepting signals when the peer answers before a timeout request fails', async () => {
+    const outgoing = { ...invitation, initiatorUserId: 'me' };
+    const response = new Subject<CallSession>();
+    api.post.and.returnValue(response);
+    const record = spyOn<any>(service, 'recordCallSystemOnce').and.resolveTo();
+    service.activeCall.set(outgoing);
+    service.phase.set('calling');
+    const timeout = (service as any).handleRingTimeout(outgoing.id);
+    service.phase.set('connecting');
+    response.error(new Error('offline'));
+    await timeout;
+    expect(service.activeCall()).toBe(outgoing);
+    expect((service as any).timedOutCallIds.has(outgoing.id)).toBeFalse();
+    expect((service as any).addHistory).not.toHaveBeenCalled();
+    expect(record).not.toHaveBeenCalled();
+  });
+
+  it('does not reopen a direct invitation rejected before its start response arrives', fakeAsync(() => {
+    const response = new Subject<CallSession>();
+    const outgoing = { ...invitation, initiatorUserId: 'me' };
+    api.post.and.returnValue(response);
+    spyOn<any>(service, 'loadIceConfiguration').and.resolveTo();
+    (service as any).addHistory.and.callThrough();
+    spyOn<any>(service, 'saveHistory');
+    const failed = jasmine.createSpy('failed');
+    void service.start('Voice', null, ['peer']).catch(failed);
+    flushMicrotasks();
+    const events = TestBed.inject(SignalrService).events$ as Subject<any>;
+    events.next({ type: 'call.rejected', payload: { ...outgoing, status: 'Rejected' } });
+    response.next(outgoing);
+    flushMicrotasks();
+    expect(failed).toHaveBeenCalledTimes(1);
+    expect(service.activeCall()).toBeNull();
+    expect(service.history()[0].status).toBe('Rejected');
+    expect((service as any).startRingingTone).not.toHaveBeenCalled();
+  }));
 
   it('discards microphone permission results that arrive after hanging up', async () => {
     let grant!: (stream: MediaStream) => void;
@@ -2023,6 +2166,66 @@ describe('call session isolation', () => {
     expect(api.post).not.toHaveBeenCalled();
     expect(service.activeCall()).toBeNull();
   });
+
+  it('uses the membership returned by the group claim even without a realtime update', async () => {
+    spyOn<any>(service, 'isGroupConversationId').and.returnValue(true);
+    const call = { ...invitation, conversationId: 'group', isGroupRoom: true };
+    const claimed = { ...ownedGroup(), conversationId: 'group' };
+    api.get.and.returnValue(of(call));
+    api.post.and.returnValue(of(claimed));
+    const connect = spyOn<any>(service, 'connectLiveKitRoom').and.resolveTo();
+    await service.joinGroupRoom({ roomId: call.id, groupId: 'group', conversationId: 'group', call,
+      participantUserIds: call.participantUserIds, startedAt: call.startedAt });
+    expect(connect).toHaveBeenCalledOnceWith(jasmine.objectContaining({ participantSessions: claimed.participantSessions }));
+    expect((service as any).ownsEncryptedRoom(service.activeCall())).toBeTrue();
+    expect(service.activeGroupRoomForConversation('group')?.joinedParticipantIds).toContain('me');
+  });
+
+  it('never joins a replacement room from an older group banner', async () => {
+    spyOn<any>(service, 'isGroupConversationId').and.returnValue(true);
+    const call = { ...invitation, conversationId: 'group', isGroupRoom: true };
+    api.get.and.returnValue(of({ ...call, id: 'replacement' }));
+    await service.joinGroupRoom({ roomId: call.id, groupId: 'group', conversationId: 'group', call,
+      participantUserIds: call.participantUserIds, startedAt: call.startedAt });
+    expect(api.post).not.toHaveBeenCalled();
+    expect(service.activeCall()).toBeNull();
+    expect(service.activeGroupRoomForConversation('group')?.call.id).toBe('replacement');
+  });
+
+  it('does not revive a group closed during its in-flight claim', fakeAsync(() => {
+    spyOn<any>(service, 'isGroupConversationId').and.returnValue(true);
+    const call = { ...invitation, conversationId: 'group', isGroupRoom: true };
+    const claim = new Subject<CallSession>();
+    api.get.and.returnValue(of(call));
+    api.post.and.returnValue(claim);
+    const connect = spyOn<any>(service, 'connectLiveKitRoom').and.resolveTo();
+    void service.joinGroupRoom({ roomId: call.id, groupId: 'group', conversationId: 'group', call,
+      participantUserIds: call.participantUserIds, startedAt: call.startedAt });
+    flushMicrotasks();
+    expect(api.post).toHaveBeenCalledTimes(1);
+    void (service as any).applyActiveCallUpdate({ ...call, status: 'Ended' });
+    claim.next({ ...call, status: 'Active' });
+    flushMicrotasks();
+    expect(connect).not.toHaveBeenCalled();
+    expect(service.activeCall()).toBeNull();
+    expect(service.activeGroupRoomForConversation('group')).toBeNull();
+  }));
+
+  it('does not let an abandoned group lookup claim or release the next call action', fakeAsync(() => {
+    spyOn<any>(service, 'isGroupConversationId').and.returnValue(true);
+    const call = { ...invitation, conversationId: 'group', isGroupRoom: true };
+    const lookup = new Subject<CallSession>();
+    api.get.and.returnValue(lookup);
+    void service.joinGroupRoom({ roomId: call.id, groupId: 'group', conversationId: 'group', call,
+      participantUserIds: call.participantUserIds, startedAt: call.startedAt });
+    service.releaseLocalResources();
+    (service as any).callActionInFlight = true;
+    lookup.next(call);
+    flushMicrotasks();
+    expect(api.post).not.toHaveBeenCalled();
+    expect(service.activeCall()).toBeNull();
+    expect((service as any).callActionInFlight).toBeTrue();
+  }));
 
   it('ignores group camera publication results belonging to a call that already closed', async () => {
     const call = { ...invitation, type: 'Video', isGroupRoom: true, status: 'Active' };

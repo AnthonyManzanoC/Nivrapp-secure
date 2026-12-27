@@ -9,7 +9,7 @@ public enum CallPushDelivery { Sent, Retry, Discard }
 
 public static class CallPushOutbox
 {
-    public static readonly TimeSpan InvitationLifetime = TimeSpan.FromSeconds(75);
+    public static readonly TimeSpan InvitationLifetime = TimeSpan.FromSeconds(45);
     public static readonly TimeSpan LeaseLifetime = TimeSpan.FromSeconds(20);
     public static readonly TimeSpan SendBudget = TimeSpan.FromSeconds(10);
 

@@ -21,13 +21,26 @@
             </a>
             <div class="active-call-heading">
               <h2>{{ activeCallTitle(currentCall) }}</h2>
-              <small>{{ currentCall.type === 'Video' ? ('CALLS.VIDEO_CALL' | translate:'Videollamada') : ('CALLS.CALL' | translate:'Llamada') }}</small>
+              <small>
+                @if (calls.isGroupCall(currentCall) && (calls.phase() === 'connected' || isReconnecting())) {
+                  <ion-icon name="people-outline" aria-hidden="true" />
+                  {{ connectedCount() }} {{ 'CHAT.ROOM_PARTICIPANTS' | translate:'en la sala' }}
+                } @else {
+                  <ion-icon [name]="currentCall.type === 'Video' ? 'videocam-outline' : 'call-outline'" aria-hidden="true" />
+                  {{ currentCall.type === 'Video' ? ('CALLS.VIDEO_CALL' | translate:'Videollamada') : ('CALLS.CALL' | translate:'Llamada') }}
+                }
+              </small>
             </div>
           } @else {
             <h2>{{ 'CALLS.AGENDA' | translate:'Agenda' }}</h2>
           }
           <span class="connection-state" [class.connected]="calls.phase() === 'connected'" [class.reconnecting]="isReconnecting()"
-            [class.failed]="calls.phase() === 'failed'" role="status" aria-atomic="true">{{ uiPhase() }}</span>
+            [class.failed]="calls.phase() === 'failed'">
+            <b role="status" aria-atomic="true">{{ uiPhase() }}</b>
+            @if (pageActive && calls.phase() === 'connected' && calls.activeCall(); as connectedCall) {
+              <app-call-elapsed [startedAt]="connectedCall.startedAt" />
+            }
+          </span>
         </div>
 
         @if (calls.activeCall(); as call) {
@@ -57,7 +70,10 @@
                             <small>{{ videoFallbackStatus(mainVideoParticipantId()) }}</small>
                           </div>
                         }
-                        <span>{{ videoParticipantLabel(mainVideoParticipantId()) }}</span>
+                        <span>
+                          @if (microphoneMuted(mainVideoParticipantId())) { <ion-icon class="mic-state" name="mic-off-outline" [attr.aria-label]="'CHATS.MUTED_TAG' | translate:'Silenciado'" /> }
+                          {{ videoParticipantLabel(mainVideoParticipantId()) }}
+                        </span>
                       </div>
                       <button type="button" class="local-preview" (click)="toggleVideoSwap()"
                         [disabled]="!primaryRemoteEntry() || !calls.localStream()"
@@ -73,7 +89,13 @@
                             }
                           </div>
                         }
-                        <span>{{ videoParticipantLabel(pipVideoParticipantId()) }}</span>
+                        @if (primaryRemoteEntry() && calls.localStream()) {
+                          <ion-icon class="swap-indicator" name="swap-horizontal-outline" aria-hidden="true" />
+                        }
+                        <span>
+                          @if (microphoneMuted(pipVideoParticipantId())) { <ion-icon class="mic-state" name="mic-off-outline" [attr.aria-label]="'CHATS.MUTED_TAG' | translate:'Silenciado'" /> }
+                          {{ videoParticipantLabel(pipVideoParticipantId()) }}
+                        </span>
                       </button>
                     </div>
                   } @else if (pinnedVideoTile(); as pinnedTile) {
@@ -91,7 +113,10 @@
                             <small>{{ videoFallbackStatus(pinnedTile.id) }}</small>
                           </div>
                         }
-                        <span>{{ videoTileLabel(pinnedTile) }}</span>
+                        <span>
+                          @if (microphoneMuted(pinnedTile.id)) { <ion-icon class="mic-state" name="mic-off-outline" [attr.aria-label]="'CHATS.MUTED_TAG' | translate:'Silenciado'" /> }
+                          {{ videoTileLabel(pinnedTile) }}
+                        </span>
                       </button>
 
                       @if (galleryVideoTiles().length) {
@@ -105,7 +130,10 @@
                               } @else {
                                 <span>{{ videoParticipantInitials(tile.id) }}</span>
                               }
-                              <small>{{ videoTileLabel(tile) }}</small>
+                              <small>
+                                @if (microphoneMuted(tile.id)) { <ion-icon class="mic-state" name="mic-off-outline" [attr.aria-label]="'CHATS.MUTED_TAG' | translate:'Silenciado'" /> }
+                                {{ videoTileLabel(tile) }}
+                              </small>
                             </button>
                           }
                         </div>
@@ -128,7 +156,10 @@
                               <small>{{ videoFallbackStatus(tile.id) }}</small>
                             </div>
                           }
-                          <span>{{ videoTileLabel(tile) }}</span>
+                          <span>
+                            @if (microphoneMuted(tile.id)) { <ion-icon class="mic-state" name="mic-off-outline" [attr.aria-label]="'CHATS.MUTED_TAG' | translate:'Silenciado'" /> }
+                            {{ videoTileLabel(tile) }}
+                          </span>
                         </button>
                       }
                     </div>
@@ -148,9 +179,12 @@
                             <strong>{{ videoParticipantInitials(entry[0]) }}</strong>
                           }
                         </div>
-                        <strong>{{ videoParticipantLabel(entry[0]) }}</strong>
+                        <strong>
+                          @if (microphoneMuted(entry[0])) { <ion-icon class="mic-state" name="mic-off-outline" [attr.aria-label]="'CHATS.MUTED_TAG' | translate:'Silenciado'" /> }
+                          {{ videoParticipantLabel(entry[0]) }}
+                        </strong>
                         @if (!calls.isGroupCall(call)) {
-                          <span>{{ 'CALLS.ENCRYPTED_CALL' | translate:'Llamada cifrada' }}</span>
+                          <span class="privacy-label"><ion-icon name="lock-closed-outline" aria-hidden="true" />{{ 'CALLS.ENCRYPTED_CALL' | translate:'Llamada cifrada' }}</span>
                         }
                       </article>
                     }
@@ -167,8 +201,10 @@
                     }
                   </div>
                   <strong>{{ activeCallTitle(call) }}</strong>
-                  <span>{{ uiPhase() }}</span>
-                  <small>{{ call.type === 'Video' ? ('CALLS.ENCRYPTED_VIDEO_CALL' | translate:'Videollamada cifrada') : ('CALLS.ENCRYPTED_CALL' | translate:'Llamada cifrada') }}</small>
+                  <span>{{ calls.phase() === 'ringing'
+                    ? (call.type === 'Video' ? ('CALLS.INCOMING_VIDEO' | translate:'Videollamada entrante') : ('CALLS.INCOMING_AUDIO' | translate:'Llamada entrante'))
+                    : uiPhase() }}</span>
+                  <small class="privacy-label"><ion-icon name="lock-closed-outline" aria-hidden="true" />{{ call.type === 'Video' ? ('CALLS.ENCRYPTED_VIDEO_CALL' | translate:'Videollamada cifrada') : ('CALLS.ENCRYPTED_CALL' | translate:'Llamada cifrada') }}</small>
                   @if (calls.isGroupCall(call)) {
                     <div class="group-call-faces" [attr.aria-label]="'CALLS.PARTICIPANTS' | translate:'Participantes'">
                       @for (person of calls.callParticipantAvatars(call); track person.id) {
@@ -266,7 +302,7 @@
               (focusin)="onControlsFocus(true)" (focusout)="onControlsFocus(false)">
               @if (calls.phase() === 'ringing') {
                 <button type="button" class="call-action call-end" (click)="decline()">
-                  <ion-icon name="close-outline" aria-hidden="true" />
+                  <ion-icon name="call-outline" aria-hidden="true" />
                   <span>{{ 'COMMON.REJECT' | translate:'Rechazar' }}</span>
                 </button>
                 <button type="button" class="call-action call-accept" (click)="accept()">
@@ -276,7 +312,7 @@
               } @else {
                 <button type="button" class="call-action call-mic" [class.control-off]="calls.muted()"
                   [attr.aria-label]="'CALLS.MUTE_MIC' | translate:'Silenciar micrófono'"
-                  [disabled]="!canControlLocalMedia()" (click)="calls.toggleMute()" [attr.aria-pressed]="calls.muted()">
+                  [disabled]="micBusy || !canControlLocalMedia()" (click)="toggleMicrophone()" [attr.aria-pressed]="calls.muted()" [attr.aria-busy]="micBusy">
                   <ion-icon [name]="calls.muted() ? 'mic-off-outline' : 'mic-outline'" aria-hidden="true" />
                   <span>{{ 'CALLS.MIC_SHORT' | translate:'Micrófono' }}</span>
                 </button>
@@ -295,20 +331,21 @@
                     <span>{{ 'CALLS.VIDEO_FILTER' | translate:'Vídeo' }}</span>
                   </button>
                 }
-                <button type="button" class="call-action call-output" (click)="openAudioRoutes()"
+                <button type="button" class="call-action call-output" [class.control-off]="!calls.speaker()" (click)="openAudioRoutes()"
                   [attr.aria-expanded]="audioRoutesOpen"
                   [attr.aria-label]="('CALLS.AUDIO_OUTPUT' | translate:'Salida de audio') + ' · ' + calls.audioOutput.selectedRouteLabel()">
                   <ion-icon [name]="calls.speaker() ? audioRouteIcon() : 'volume-mute-outline'" aria-hidden="true" />
                   <span>{{ 'CALLS.AUDIO_SHORT' | translate:'Audio' }}</span>
                 </button>
-                <button type="button" class="call-action call-more" (click)="openCallActions()"
+                <button type="button" class="call-action call-more" [class.control-active]="calls.screenSharing() || calls.games.panelOpen() || translationPanel.translation.active()" (click)="openCallActions()"
                   [attr.aria-expanded]="callActionsOpen" [attr.aria-label]="'CALLS.MORE_ACTIONS' | translate:'Más opciones de llamada'">
                   <ion-icon name="ellipsis-horizontal-outline" aria-hidden="true" />
                   <span>{{ 'CALLS.MORE_SHORT' | translate:'Más' }}</span>
                 </button>
-                <button type="button" class="call-action call-end" [disabled]="callExitBusy" (click)="endActive()">
+                <button type="button" class="call-action call-end" [disabled]="callExitBusy"
+                  [attr.aria-label]="calls.isGroupCall(call) ? ('CALLS.LEAVE_ROOM' | translate:'Salir de la sala') : ('CALLS.HANG_UP' | translate:'Colgar')" (click)="endActive()">
                   <ion-icon name="call-outline" aria-hidden="true" />
-                  <span>{{ (calls.isGroupCall(call) ? 'CALLS.LEAVE_ROOM' : 'CALLS.HANG_UP') | translate:(calls.isGroupCall(call) ? 'Salir de la sala' : 'Colgar') }}</span>
+                  <span>{{ 'CALLS.HANG_UP' | translate:'Colgar' }}</span>
                 </button>
               }
             </div>
@@ -493,7 +530,7 @@
         @if (calls.audioOutput.routingSupported()) {
           <div class="call-audio-routes" role="group" aria-label="Dispositivos de salida">
             @for (route of calls.audioOutput.availableRoutes(); track route.id) {
-              <button type="button" class="call-audio-route" [class.selected]="route.id === calls.audioOutput.selectedRouteId()" [attr.aria-pressed]="route.id === calls.audioOutput.selectedRouteId()" (click)="selectAudioRoute(route.id)">
+              <button type="button" class="call-audio-route" [class.selected]="route.id === calls.audioOutput.selectedRouteId()" [disabled]="calls.audioOutput.routeBusy()" [attr.aria-pressed]="route.id === calls.audioOutput.selectedRouteId()" (click)="selectAudioRoute(route.id)">
                 <ion-icon [name]="audioRouteIcon(route.kind)" aria-hidden="true"></ion-icon>
                 <span>{{ route.label }}</span>
                 @if (route.id === calls.audioOutput.selectedRouteId()) { <small>En uso</small> }

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    # The Android launcher is intentionally independent of web/Desktop/splash branding.
+    # Also refresh the Windows application icon and Android startup artwork.
     [switch]$IncludeDesktopAndSplash
 )
 
@@ -156,11 +156,11 @@ function New-Launcher([int]$Size, [ValidateSet('Round', 'Square', 'Foreground', 
             if ($Mode -eq 'Themed') {
                 $graphics.Clear([System.Drawing.ColorTranslator]::FromHtml('#D7E6D3'))
                 $foreground = New-VectorPath $Artwork.SelectSingleNode("//svg:g[@id='foreground']/svg:path[1]", $SvgNs).GetAttribute('d')
-                $bolt = New-VectorPath $Artwork.SelectSingleNode("//svg:g[@id='foreground']/svg:path[4]", $SvgNs).GetAttribute('d')
-                $pen = New-Object System.Drawing.Pen([System.Drawing.ColorTranslator]::FromHtml('#213E30'), 2.4)
+                $tip = New-VectorPath $Artwork.SelectSingleNode("//svg:g[@id='foreground']/svg:path[4]", $SvgNs).GetAttribute('d')
+
                 $brush = New-Object System.Drawing.SolidBrush([System.Drawing.ColorTranslator]::FromHtml('#213E30'))
-                try { $graphics.DrawPath($pen, $foreground); $graphics.FillPath($brush, $bolt) }
-                finally { $foreground.Dispose(); $bolt.Dispose(); $pen.Dispose(); $brush.Dispose() }
+                try { $graphics.FillPath($brush, $foreground); $graphics.FillPath($brush, $tip) }
+                finally { $foreground.Dispose(); $tip.Dispose(); $brush.Dispose() }
             } else { Draw-SvgLayer $graphics 'background'; Draw-SvgLayer $graphics 'foreground' }
         } else {
             $graphics.ScaleTransform([single]($working.Width / 108), [single]($working.Height / 108))
@@ -224,8 +224,8 @@ function Set-LauncherVariant([string]$Id) {
     $source = [System.IO.File]::ReadAllText($ArtworkPath)
     $palette = switch ($Id) {
         'original' { @{} }
-        'emerald' { @{ '#163D31'='#176048'; '#09271F'='#0B4333'; '#041710'='#05281E'; '#153E31'='#165139'; '#08251C'='#0A3325'; '#D8FAE9'='#E4FFF1'; '#99E4BF'='#94F0C1'; '#42B88B'='#39CC91' } }
-        'ivory' { @{ '#163D31'='#FBFAF0'; '#09271F'='#EFF1E4'; '#041710'='#DFE6D6'; '#153E31'='#EDF2E2'; '#08251C'='#DDE8D4'; '#D8FAE9'='#173F2B'; '#99E4BF'='#275A3D'; '#42B88B'='#3D7651'; '#C4EFDA'='#365848'; '#EEFFF4'='#123E2B'; '#BEF3D6'='#245A3D'; '#67D4A5'='#477C50'; '#DFF9EA'='#244832' } }
+        'emerald' { @{ '#12483F'='#0EAA7D'; '#062725'='#007B63'; '#031619'='#004D46'; '#EBFFF9'='#FFFFFF'; '#89FADA'='#E0FFF5'; '#20E7A7'='#A6FFDB'; '#048D78'='#48C9A6'; '#55F3CE'='#EEFFFA'; '#9DFFDE'='#FFFFFF'; '#0BA586'='#65DAB1' } }
+        'ivory' { @{ '#12483F'='#FFFEF8'; '#062725'='#F3F5EB'; '#031619'='#D0E9DD'; '#EBFFF9'='#09443B'; '#89FADA'='#00735C'; '#20E7A7'='#009D77'; '#048D78'='#003A35'; '#55F3CE'='#00835F'; '#9DFFDE'='#009971'; '#0BA586'='#073E38' } }
         default { throw 'Unknown launcher variant.' }
     }
     foreach ($color in $palette.Keys) { $source = $source.Replace($color, $palette[$color]) }
@@ -262,19 +262,19 @@ function Save-LauncherIco([string]$Path) {
 
 Save-Text (Join-Path $AndroidRes 'drawable\ic_launcher_background.xml') (New-AndroidVector 'background')
 Save-Text (Join-Path $AndroidRes 'drawable-v24\ic_launcher_foreground.xml') (New-AndroidVector 'foreground')
-$shieldData = $Artwork.SelectSingleNode("//svg:g[@id='foreground']/svg:path[1]", $SvgNs).GetAttribute('d')
-$boltData = $Artwork.SelectSingleNode("//svg:g[@id='foreground']/svg:path[4]", $SvgNs).GetAttribute('d')
+$ribbonData = $Artwork.SelectSingleNode("//svg:g[@id='foreground']/svg:path[1]", $SvgNs).GetAttribute('d')
+$tipData = $Artwork.SelectSingleNode("//svg:g[@id='foreground']/svg:path[4]", $SvgNs).GetAttribute('d')
 $monochrome = @"
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Alpha-only shield and bolt for Android 13+ themed launcher icons. -->
+<!-- Alpha-only folded N for Android 13+ themed launcher icons. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-    <path android:pathData="$shieldData" android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="2.4" android:strokeLineJoin="round" />
-    <path android:pathData="$boltData" android:fillColor="#FFFFFFFF" />
+    <path android:pathData="$ribbonData" android:fillColor="#FFFFFFFF" />
+    <path android:pathData="$tipData" android:fillColor="#FFFFFFFF" />
 </vector>
 "@
 Save-Text (Join-Path $AndroidRes 'drawable\ic_launcher_monochrome.xml') $monochrome
-Save-Text (Join-Path $AndroidRes 'values\ic_launcher_background.xml') '<?xml version="1.0" encoding="utf-8"?><resources><color name="ic_launcher_background">#09271F</color></resources>'
+Save-Text (Join-Path $AndroidRes 'values\ic_launcher_background.xml') '<?xml version="1.0" encoding="utf-8"?><resources><color name="ic_launcher_background">#062725</color></resources>'
 
 $adaptive = @'
 <?xml version="1.0" encoding="utf-8"?>
@@ -307,7 +307,7 @@ $heading = New-Object System.Drawing.Font('Segoe UI', 26, [System.Drawing.FontSt
 try {
     $graphics.Clear([System.Drawing.ColorTranslator]::FromHtml('#F5F5ED'))
     $graphics.DrawString('Nivra', $heading, $ink, 52, 35)
-    $graphics.DrawString('Android launcher · escudo y rayo · capas adaptables', $font, $muted, 54, 87)
+    $graphics.DrawString('Android launcher · monograma N · capas adaptables', $font, $muted, 54, 87)
     $variants = @(@('Square', 'Cuadrado suave'), @('Round', 'Circular'), @('Themed', 'Tema del sistema'))
     for ($index = 0; $index -lt $variants.Count; $index++) {
         $left = 62 + $index * 400
@@ -353,34 +353,19 @@ foreach ($variantId in @('original', 'emerald', 'ivory')) {
 }
 Set-LauncherVariant 'original'
 
+$assets = Join-Path $Root 'nivra-app\src\assets'
+Copy-Item -LiteralPath (Join-Path $assets 'brand\launcher-original.svg') -Destination (Join-Path $assets 'brand\nivra-mark.svg') -Force
+Copy-Item -LiteralPath (Join-Path $assets 'brand\launcher-original.png') -Destination (Join-Path $assets 'icon\icon.png') -Force
+foreach ($entry in @(@(48, 'icon\favicon.png'), @(192, 'brand\icon-192.png'))) {
+    $icon = New-Launcher $entry[0] 'Square'
+    try { Save-Png $icon (Join-Path $assets $entry[1]) } finally { $icon.Dispose() }
+}
+
 if ($IncludeDesktopAndSplash) {
-    # Keep existing Desktop/splash artwork unless explicitly requested by the caller.
-    $legacySourcePath = Join-Path $Root 'Nivra.Api\wwwroot\assets\icon-512.png'
-    $source = [System.Drawing.Image]::FromFile($legacySourcePath)
+    $source = New-Launcher 512 'Square'
     try {
-        $source.Save((Join-Path $Root 'Nivra.Desktop\icon.png'), [System.Drawing.Imaging.ImageFormat]::Png)
-        $entries = foreach ($size in @(16, 24, 32, 48, 64, 128, 256)) {
-            $bitmap = New-Bitmap $size $size
-            $graphics = New-Graphics $bitmap
-            $stream = New-Object System.IO.MemoryStream
-            try {
-                $graphics.DrawImage($source, 0, 0, $size, $size)
-                $bitmap.Save($stream, [System.Drawing.Imaging.ImageFormat]::Png)
-                [pscustomobject]@{ Size = $size; Data = $stream.ToArray() }
-            } finally { $graphics.Dispose(); $bitmap.Dispose(); $stream.Dispose() }
-        }
-        $writer = New-Object System.IO.BinaryWriter([System.IO.File]::Create((Join-Path $Root 'Nivra.Desktop\icon.ico')))
-        try {
-            $writer.Write([UInt16]0); $writer.Write([UInt16]1); $writer.Write([UInt16]$entries.Count)
-            $offset = 6 + ($entries.Count * 16)
-            foreach ($entry in $entries) {
-                $dimension = if ($entry.Size -eq 256) { 0 } else { $entry.Size }
-                $writer.Write([Byte]$dimension); $writer.Write([Byte]$dimension); $writer.Write([Byte]0); $writer.Write([Byte]0)
-                $writer.Write([UInt16]1); $writer.Write([UInt16]32); $writer.Write([UInt32]$entry.Data.Length); $writer.Write([UInt32]$offset)
-                $offset += $entry.Data.Length
-            }
-            foreach ($entry in $entries) { $writer.Write([Byte[]]$entry.Data) }
-        } finally { $writer.Dispose() }
+        Save-Png $source (Join-Path $Root 'Nivra.Desktop\icon.png')
+        Save-LauncherIco (Join-Path $Root 'Nivra.Desktop\icon.ico')
         Get-ChildItem $AndroidRes -Recurse -Filter splash.png | ForEach-Object {
             $existing = [System.Drawing.Image]::FromFile($_.FullName)
             try { $width = $existing.Width; $height = $existing.Height } finally { $existing.Dispose() }

@@ -45,7 +45,7 @@ import { HistoryDeviceSyncService } from './history-device-sync.service';
 import { HistoryArchiveService, ImportedChatHistory } from './history-archive.service';
 import { AccountHistorySyncService } from './account-history-sync.service';
 import { NetworkPolicyService } from './network-policy.service';
-import { ForegroundSyncRecovery } from './foreground-sync-recovery';
+import { ForegroundSyncRecovery, isRecoverableSyncError } from './foreground-sync-recovery';
 import { uniqueCallSummaries, validatedCallSummary } from './call-summary.helpers';
 import { identityDisplayName, isNivraIdAccount } from '../utils/nivra-identity';
 import { TextOutboxService } from './text-outbox.service';
@@ -179,6 +179,7 @@ export class ChatService implements OnDestroy {
   private readonly pendingDeviceRetries = new Set<string>();
   private deviceRetryTimer?: number;
   private readonly pendingHistoryEnvelopes = new Map<string, MessageResponse>();
+  private readonly recoveredControlIds = new Set<string>();
   private readonly removedHistoryMessageIds = new Set<string>();
   private readonly conversationHistoryGenerations = new Map<string, number>();
   private readonly destroyRef = inject(DestroyRef);
@@ -333,7 +334,7 @@ export class ChatService implements OnDestroy {
       if (event.type === 'message.received' && this.auth.session()) {
         const context = this.captureSendContext();
         const message = event.payload as MessageResponse;
-        void this.ingestMessage(message, true).then(() => {
+        void this.ingestMessageBatch([message], true, context).then(() => {
           // The first message can beat conversation.created, or the latter
           // can have been lost while the socket was joining.
           if (this.isSendContextCurrent(context) && message.recipients?.some(item =>
@@ -438,7 +439,7 @@ export class ChatService implements OnDestroy {
       .subscribe(() => {
         void this.signalr.connect().catch(() => undefined);
         this.networkRecovery.wake();
-        this.wakeHistoryRecovery();
+        this.wakeHistoryRecovery(true);
       });
     fromEvent(window, 'offline')
       .pipe(takeUntilDestroyed(this.destroyRef))
@@ -874,6 +875,9 @@ export class ChatService implements OnDestroy {
 
   private async handleRealtimeConnected(): Promise<void> {
     this.invalidateKeyDirectories();
+    // A completed HTTP cursor may be well past a protected row, even when
+    // reconnecting without a browser "online" event. Recheck its exact ID.
+    if (this.hasUnreadableHistory()) this.wakeHistoryRecovery(true);
     // A request already underway may have taken its snapshot before SignalR
     // rejoined. Finish that work, then cover the gap with one shared scan.
     const pending = [this.resumeSyncInFlight, this.messageSyncInFlight].filter(Boolean);
@@ -2447,6 +2451,7 @@ export class ChatService implements OnDestroy {
     if (!this.isSendContextCurrent(ingestContext)) return false;
     if (this.discardHistoryEnvelope(message, historyGeneration)) return true;
     if (decryptError) {
+      if (this.recoveredControlIds?.has(message.id)) return true;
       const firstFailure = !this.pendingHistoryEnvelopes.has(message.id);
       this.pendingHistoryEnvelopes.set(message.id, message);
       if (!message.deleteAfterRead) this.accountArchive?.requestMissingCopy(current.user.id, current.device.id, message.id);
@@ -2494,6 +2499,24 @@ export class ChatService implements OnDestroy {
         deletedByUserId: openedByRecipient.userId,
         deviceId: openedByRecipient.deviceId,
       });
+    }
+    // A protected control packet was temporarily shown as a message. Once
+    // authenticated, it updates its target and must no longer occupy a row.
+    // Keep the ratchet delivery so future replays can still apply the action.
+    if ((payload.type === 'reaction' || payload.type === 'edit' || payload.type === 'delete')
+        && this.messagesByConversation()[message.conversationId]?.some(row => row.id === message.id && row.decryptError)) {
+      const keys = await this.localAccountKeys();
+      if (!this.isSendContextCurrent(ingestContext)) return false;
+      if (this.discardHistoryEnvelope(message, historyGeneration)) return true;
+      await Promise.all(keys.map(key => this.history.removeProtectedPlaceholder(key, message.conversationId, message.id)));
+      if (!this.isSendContextCurrent(ingestContext)) return false;
+      if (this.discardHistoryEnvelope(message, historyGeneration)) return true;
+      this.recoveredControlIds.add(message.id);
+      this.pendingHistoryEnvelopes.delete(message.id);
+      this.clearMessageExpiryTimer(message.conversationId, message.id);
+      this.messagesByConversation.update(state => ({
+        ...state, [message.conversationId]: (state[message.conversationId] ?? []).filter(row => row.id !== message.id || !row.decryptError),
+      }));
     }
     if (payload.type === 'reaction') {
       this.applyReactionPayload(
@@ -2578,14 +2601,27 @@ export class ChatService implements OnDestroy {
     });
   }
 
-  private wakeHistoryRecovery(): void {
-    if (this.localHistoryCheckState() !== 'retryable') return;
+  private wakeHistoryRecovery(reconnected = false): void {
+    const state = this.localHistoryCheckState();
+    if (this.historyRecoveryInFlight || this.privateChats?.appLock?.isContentLocked?.()) return;
+    if (state === 'retryable') {
+      if (!isRecoverableSyncError(this.lastHistoryRecoveryError)) return;
+    } else if (!reconnected || !this.hasUnreadableHistory()) return;
     this.historyRecoveryAutomaticAttempts = 0;
     this.historyRecoveryNetwork.wake();
   }
 
   /** Recheck known messages using this account's retained keys; never approve a transfer. */
-  checkLocalHistory(): Promise<void> {
+  checkLocalHistory(manualMessageId?: string): Promise<void> {
+    const session = this.auth.session();
+    const selected = this.selectedConversationId();
+    if (session && selected && manualMessageId && !this.privateChats?.appLock?.isContentLocked?.()
+        && !this.privateChats?.isLocked?.(selected)) {
+      const row = this.messagesByConversation()[selected]?.find(message => message.id === manualMessageId);
+      if (row?.decryptError && !row.deleteAfterRead && !this.isExpiredMessage(row) && !this.removedHistoryMessageIds.has(row.id)) {
+        this.accountArchive?.requestMissingCopy(session.user.id, session.device.id, row.id, true);
+      }
+    }
     this.historyRecoveryAutomaticAttempts = 0;
     this.historyRecoveryNetwork?.recovered();
     return this.retryRecoveredHistory();
@@ -2623,6 +2659,11 @@ export class ChatService implements OnDestroy {
           for (const messages of Object.values(this.messagesByConversation())) {
             for (const message of messages) {
               if (message.decryptError && !this.isExpiredMessage(message) && !this.removedHistoryMessageIds?.has(message.id)) {
+                // A cache-only placeholder has no envelope to trigger the
+                // account archive lookup, and the HTTP response can omit it.
+                if (!message.deleteAfterRead && !unresolved.has(message.id)) {
+                  this.accountArchive?.requestMissingCopy(context.userId, context.deviceId, message.id);
+                }
                 unresolved.set(message.id, message.conversationId);
               }
             }
@@ -2973,7 +3014,7 @@ export class ChatService implements OnDestroy {
   }
 
   private upsertMessage(message: ChatMessageVm, options: { persist?: boolean } = {}): void {
-    if (this.removedHistoryMessageIds?.has(message.id)) return;
+    if (this.removedHistoryMessageIds?.has(message.id) || (message.decryptError && this.recoveredControlIds?.has(message.id))) return;
     const existing = this.messagesByConversation()[message.conversationId]?.find(item => item.id === message.id);
     if (message.payload && !message.decryptError) this.pendingHistoryEnvelopes.delete(message.id);
     let receiptOnly = false;
@@ -3747,7 +3788,10 @@ export class ChatService implements OnDestroy {
       if (!message?.id) {
         continue;
       }
-      map.set(message.id, message);
+      // The account cache is read first, followed by legacy per-device
+      // records. A failed decryption must never shadow a readable copy.
+      const previous = map.get(message.id);
+      if (!previous || (previous.decryptError && !message.decryptError)) map.set(message.id, message);
     }
     return [...map.values()].sort((left, right) => new Date(left.at).getTime() - new Date(right.at).getTime());
   }
@@ -5074,6 +5118,7 @@ export class ChatService implements OnDestroy {
 
   private resetRefreshState(): void {
     this.liveIndexChanges?.clear();
+    this.recoveredControlIds?.clear();
     if (this.deviceRetryTimer !== undefined) window.clearTimeout(this.deviceRetryTimer);
     this.deviceRetryTimer = undefined;
     this.pendingDeviceRetries?.clear();

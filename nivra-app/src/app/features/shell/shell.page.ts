@@ -8,6 +8,8 @@ import { Capacitor } from '@capacitor/core';
 import { addIcons } from 'ionicons';
 import {
   albumsOutline,
+  notificationsOffOutline,
+  peopleOutline,
   callOutline,
   chatbubbleEllipsesOutline,
   chevronBackOutline,
@@ -49,6 +51,7 @@ export class ShellPage implements AfterViewInit, OnDestroy {
   readonly failedAvatar = signal('');
   readonly auth = inject(AuthService);
   readonly calls = inject(CallsService);
+  readonly answering = signal('');
   readonly realtime = inject(SignalrService);
   readonly unread = inject(UnreadTabService);
   readonly compatibility = inject(ClientCompatibilityService);
@@ -95,6 +98,8 @@ export class ShellPage implements AfterViewInit, OnDestroy {
     void this.compatibility.check(this.api.baseUrl);
     addIcons({
       albumsOutline,
+      notificationsOffOutline,
+      peopleOutline,
       callOutline,
       chatbubbleEllipsesOutline,
       chevronBackOutline,
@@ -235,8 +240,16 @@ export class ShellPage implements AfterViewInit, OnDestroy {
   }
 
   async acceptCall(): Promise<void> {
-    await this.calls.accept();
-    await this.openCalls();
+    const id = this.calls.activeCall()?.id;
+    if (!id || this.answering() === id) return;
+    this.answering.set(id);
+    try {
+      await this.calls.accept();
+      // A second device can win the claim while permission UI is still open.
+      if (this.calls.activeCall()?.id === id && this.calls.phase() !== 'ringing') await this.openCalls();
+    } finally {
+      if (this.answering() === id) this.answering.set('');
+    }
   }
 
   async declineCall(): Promise<void> {

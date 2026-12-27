@@ -1,6 +1,6 @@
 # Nivra launcher appearance
 
-`nivra-launcher.svg` is the canonical shield/lightning geometry. The palette choices
+`nivra-launcher.svg` is the canonical folded N monogram. The palette choices
 are the fixed `original`, `emerald` and `ivory` entries in `generate-app-icons.ps1`.
 They are bundled assets; the native bridge never accepts uploads, file paths,
 component names or arbitrary resource IDs.
@@ -8,19 +8,18 @@ component names or arbitrary resource IDs.
 Regenerate from the repository root:
 
 ```powershell
-pwsh -NoProfile -File tools/generate-app-icons.ps1
+pwsh -NoProfile -File tools/generate-app-icons.ps1 -IncludeDesktopAndSplash
 pwsh -NoProfile -File tools/tests/launcher-icon-tests.ps1 -CompileResources
 ```
 
 The generator writes Android adaptive vectors, Android 13 themed icons, legacy
 PNG densities, `nivra-app/src/assets/brand/launcher-{id}.svg` / `.png` previews, and
 `Nivra.Desktop/icons/launcher-{id}.ico` files (seven resolutions, 16–256 px).
-The existing web brand mark, default Desktop `icon.ico` / `icon.png`, and splash
-images remain unchanged. `-IncludeDesktopAndSplash` explicitly regenerates those
-older Desktop/splash assets from their existing source.
+The web mark, favicon and installable icons use this same source. Use the
+`-IncludeDesktopAndSplash` switch to regenerate the Windows package and startup artwork.
 
 The Android layers use a 108 dp canvas. Essential artwork stays inside the 66 dp
-safe circle; the current foreground radius measures 32.4 dp against the 33 dp
+safe circle; the current foreground radius measures 30.58 dp against the 33 dp
 limit. The launcher applies its own mask. On Android 13+, themed icons intentionally
 use the user's system tint, so the selected color palette may not be visible while
 system themed icons are enabled.

@@ -190,7 +190,12 @@ export class HistoryArchiveService implements OnDestroy {
       const incoming = progress.incoming;
       if (incoming.id !== payload['batchId'] || incoming.nextPart !== part || incoming.parts !== parts || incoming.text.length + payload['chunk'].length > 16 * 1024 * 1024) throw Error('Orden del historial inválido.');
       incoming.text += payload['chunk']; incoming.nextPart++;
-      if (incoming.nextPart === incoming.parts) { await this.importMessages(JSON.parse(incoming.text)); owner.assert(); progress.incoming = undefined; }
+      if (incoming.nextPart === incoming.parts) {
+        const pending = await this.importMessages(JSON.parse(incoming.text));
+        owner.assert();
+        if (pending.length) throw Error('No se pudo comprobar el historial guardado.');
+        progress.incoming = undefined;
+      }
       else if (page.final) throw Error('El último bloque está incompleto.');
       progress.sequence++; progress.complete = page.final; progress.ackPending = page.sequence; await this.save(progress); owner.assert();
       await this.ack(progress, page.sequence);
@@ -203,16 +208,17 @@ export class HistoryArchiveService implements OnDestroy {
     if (response?.leaseExpiresAt && Date.parse(response.leaseExpiresAt) > Date.now()) progress.leaseExpiresAt = response.leaseExpiresAt;
   }
   /** Every source, including root-backed recovery, must pass current server permissions and local deletion fences. */
-  async importMessages(values: unknown): Promise<void> {
+  async importMessages(values: unknown): Promise<string[]> {
     const owner = this.owner();
     if (!Array.isArray(values) || values.length > 8) throw Error('Historial recibido inválido.');
     const candidates = values as ChatMessageVm[];
     if (candidates.some(message => !message || typeof message.id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(message.id) || typeof message.conversationId !== 'string' || !message.payload || typeof message.payload !== 'object')) throw Error('Mensaje del historial inválido.');
-    if (!candidates.length) return;
+    if (!candidates.length) return [];
     const guards = new Map(candidates.map(message => [message.id, this.history.messageWriteGuard(owner.userId, message.conversationId, message.id)]));
     const authoritative = await firstValueFrom(this.api.post<MessageHistoryRecoveryResponse>('/messages/history-recovery', { messageIds: candidates.map(message => message.id) }).pipe(timeout(15000))); owner.assert();
     const allowed = new Map(authoritative.messages.map(message => [message.id, message]));
     const imported: Array<{ message: ChatMessageVm; guard: () => boolean }> = [];
+    const unverified = new Set<string>();
     for (const candidate of candidates) {
       const server = allowed.get(candidate.id);
       if (!server || server.conversationId !== candidate.conversationId || server.senderUserId !== candidate.senderUserId || server.senderDeviceId !== candidate.senderDeviceId || Date.parse(server.serverReceivedAt) !== Date.parse(candidate.at) || server.deleteAfterRead || server.expiresAt && Date.parse(server.expiresAt) <= Date.now()) continue;
@@ -226,7 +232,10 @@ export class HistoryArchiveService implements OnDestroy {
         const saved = await this.history.messageById(owner.userId, record.conversationId, record.id);
         if (!saved) throw Error('No se pudo guardar el historial recibido.');
         owner.assert();
-        if (record === message && !saved.decryptError) {
+        // The record may exist even when the local vault cannot open it.
+        // Leave its checkpoint pending without withholding readable siblings.
+        if (saved.decryptError) { unverified.add(message.id); continue; }
+        if (record === message) {
           // Preserve the local edit, but carry the current server receipts into
           // the open conversation even when the payload was already readable.
           const retained = server.receipts?.length
@@ -240,5 +249,6 @@ export class HistoryArchiveService implements OnDestroy {
     const messages = imported.filter(item => item.guard()).map(item => item.message);
     if (messages.length) this.importedMessages$.next({ userId: owner.userId, deviceId: owner.deviceId, messages });
     this.imported$.next();
+    return [...unverified];
   }
 }

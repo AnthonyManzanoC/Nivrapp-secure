@@ -34,6 +34,8 @@ public class NivraIncomingCallActivity extends Activity {
     private TextView avatarView;
     private TextView kindView;
     private Button answerView;
+    private Button silenceView;
+    private Button replyView;
     private ScrollView rootView;
     private BroadcastReceiver dismissReceiver;
     private boolean routed;
@@ -160,12 +162,15 @@ public class NivraIncomingCallActivity extends Activity {
         actions.addView(reject, buttonParams);
         actions.addView(answerView, new LinearLayout.LayoutParams(buttonParams));
         content.addView(actions, matchWrap());
-        Button reply = actionButton("Responder con mensaje", Color.TRANSPARENT, Color.rgb(206, 243, 229), 14, 48);
-        reply.setOnClickListener(view -> {
+        silenceView = actionButton("Silenciar timbre", Color.TRANSPARENT, Color.rgb(206, 243, 229), 14, 48);
+        silenceView.setOnClickListener(view -> silenceRing());
+        content.addView(silenceView, matchWrap());
+        replyView = actionButton("Responder con mensaje", Color.TRANSPARENT, Color.rgb(206, 243, 229), 14, 48);
+        replyView.setOnClickListener(view -> {
             getIntent().putExtra("callQuickReplies", "1");
             routeCallAction(NivraNativePlugin.ACTION_CALL_OPEN);
         });
-        content.addView(reply, matchWrap());
+        content.addView(replyView, matchWrap());
         Button open = actionButton("Ver llamada", Color.TRANSPARENT, Color.rgb(188, 211, 207), 14, 48);
         open.setOnClickListener(view -> routeCallAction(NivraNativePlugin.ACTION_CALL_OPEN));
         content.addView(open, matchWrap());
@@ -175,10 +180,9 @@ public class NivraIncomingCallActivity extends Activity {
     }
 
     private void bindIntent(Intent intent) {
-        if (intent == null) {
-            return;
-        }
-        callId = stringExtra(intent, "callId", callId);
+        expiryHandler.removeCallbacksAndMessages(null);
+        if (intent == null || stringExtra(intent, "callId", "").isEmpty()) { finish(); return; }
+        callId = stringExtra(intent, "callId", "");
         recipientUserId = stringExtra(intent, "recipientUserId", "");
         recipientDeviceId = stringExtra(intent, "recipientDeviceId", "");
         java.util.Map<String, String> scope = new java.util.HashMap<>();
@@ -192,22 +196,22 @@ public class NivraIncomingCallActivity extends Activity {
             else finish(); // A full-screen reception must never switch accounts.
             return;
         }
-        expiryHandler.removeCallbacksAndMessages(null);
-        long remaining = 75_000;
-        try { remaining = Long.parseLong(stringExtra(intent, "expiresAt", String.valueOf(System.currentTimeMillis() + remaining))) - System.currentTimeMillis(); }
-        catch (NumberFormatException ignored) { remaining = 0; }
+        long remaining = NivraCallPushPolicy.remainingRingTime(intent.getStringExtra("expiresAt"), System.currentTimeMillis());
         if (remaining <= 0) { finish(); return; }
         expiryHandler.postDelayed(() -> {
             NivraNativePlugin.clearIncomingCallNotification(this, callId, recipientUserId, recipientDeviceId);
             finish();
-        }, Math.min(remaining, 75_000));
+        }, remaining);
         String callerName = stringExtra(intent, "callerName", "Nivra");
         scope.put("conversationId", stringExtra(intent, "conversationId", ""));
         if (NivraNativePushRegistration.hideNotificationContent(this, scope)) callerName = "Nivra";
         String callType = stringExtra(intent, "callType", "Voice");
         boolean video = "Video".equalsIgnoreCase(callType);
         avatarView.setText(initials(callerName));
-        kindView.setText(video ? "VIDEOLLAMADA ENTRANTE" : "LLAMADA ENTRANTE");
+        boolean group = NivraCallPushPolicy.isGroup(intent.getStringExtra("isGroup"));
+        kindView.setText(NivraCallPushPolicy.incomingLabel(video, group).toUpperCase(java.util.Locale.ROOT));
+        replyView.setVisibility(group ? View.GONE : View.VISIBLE);
+        showSilenceState(NivraCallPushPolicy.isSilenced(this, recipientUserId, recipientDeviceId, callId, System.currentTimeMillis()));
         answerView.setText(video ? "Aceptar video" : "Contestar");
         answerView.setContentDescription(video ? "Contestar videollamada" : "Contestar llamada de voz");
         rootView.setBackground(callBackground(video));
@@ -216,6 +220,25 @@ public class NivraIncomingCallActivity extends Activity {
         if (NivraNativePlugin.ACTION_CALL_ANSWER.equals(action) || NivraNativePlugin.ACTION_CALL_REJECT.equals(action)) {
             routeCallAction(action);
         }
+    }
+
+    private void showSilenceState(boolean muted) {
+        silenceView.setText(muted ? "Timbre silenciado" : "Silenciar timbre");
+        silenceView.setEnabled(!muted);
+    }
+
+    private void silenceRing() {
+        if (routed || !silenceView.isEnabled() || isFinishing()) return;
+        NivraNativePlugin.silenceIncomingCallNotification(this, callId, recipientUserId, recipientDeviceId);
+        showSilenceState(true);
+    }
+
+    @Override public boolean onKeyDown(int keyCode, android.view.KeyEvent event) {
+        if (keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP) {
+            if (event.getRepeatCount() == 0) silenceRing();
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
     }
 
     private void routeCallAction(String action) {
@@ -236,9 +259,13 @@ public class NivraIncomingCallActivity extends Activity {
         launch.setAction(action);
         copyExtras(source, launch);
         if (!NivraNativePushRegistration.signCallIntent(this, launch)) { finish(); return; }
-        int notificationId = source.getIntExtra("notificationId", 0);
-        if (notificationId != 0) {
-            NotificationManagerCompat.from(this).cancel(NivraPushScopePolicy.notificationTag(recipientUserId, recipientDeviceId), notificationId);
+        // Silence immediately. The signed handoff remains valid while MainActivity starts.
+        synchronized (NivraNativePushRegistration.class) {
+            NivraCallPushPolicy.silence(this, recipientUserId, recipientDeviceId, callId);
+            int notificationId = source.getIntExtra("notificationId", 0);
+            if (notificationId != 0) {
+                NotificationManagerCompat.from(this).cancel(NivraPushScopePolicy.notificationTag(recipientUserId, recipientDeviceId), notificationId);
+            }
         }
         launch.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_NEW_TASK);
         startActivity(launch);

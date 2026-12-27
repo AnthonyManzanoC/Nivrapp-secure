@@ -17,8 +17,9 @@ interface SyncOwner { userId: string; deviceId: string; assert: () => void; }
 class UnreadableArchiveRows extends Error {}
 const PAGE_SIZE = 8;
 const MAX_PAGES_PER_TURN = 3;
-const MAX_PENDING_RECENT = 32;
+const MAX_PENDING_RECENT = 128;
 const MINUTE = 60_000;
+const MANUAL_LOOKUP_INTERVAL = 5_000;
 const REALTIME_RESTORE_INTERVAL = 2500;
 const FOREGROUND_LATEST_INTERVAL = 15_000;
 const messageIdPattern = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -52,6 +53,7 @@ export class AccountHistorySyncService implements OnDestroy {
   private lookAhead?: { root: string; blockedAfter: string; after: string };
   private remoteRestoreRequested = false;
   private readonly recentRemoteIds = new Set<string>();
+  private readonly retriedRemoteIds = new Set<string>();
   private readonly lastMissingLookup = new Map<string, number>();
   private remoteRestoreTimer: number | null = null;
   private captureTimer: number | null = null;
@@ -154,7 +156,8 @@ export class AccountHistorySyncService implements OnDestroy {
       this.lookAhead = undefined;
       this.remoteRestoreRequested = false;
       this.recentRemoteIds.clear();
-      this.lastMissingLookup?.clear();
+      this.retriedRemoteIds.clear();
+      this.lastMissingLookup.clear();
       this.lastRestoreAt = 0;
       this.restoreLatestOnWake = true;
       this.waitingForIdentity = false;
@@ -166,20 +169,31 @@ export class AccountHistorySyncService implements OnDestroy {
   }
   // The archive cursor can be ahead of a missing local row (a cleared cache,
   // a new tab or a missed notification). Look up only the affected IDs.
-  requestMissingCopy(userId: string, deviceId: string, messageId: string): void {
+  requestMissingCopy(userId: string, deviceId: string, messageId: string, manual = false): void {
     const session = this.auth.session();
     if (this.destroyed || !session || session.user.id !== userId || session.device.id !== deviceId
         || this.lock.isContentLocked() || !messageIdPattern.test(messageId)) return;
     this.syncScope();
     const now = Date.now();
+    const lastLookup = this.lastMissingLookup.get(messageId);
     if (this.recentRemoteIds.has(messageId) || this.queued.has(messageId)
-        || now - (this.lastMissingLookup.get(messageId) ?? 0) < MINUTE) return;
+        || lastLookup !== undefined && now - lastLookup < (manual ? MANUAL_LOOKUP_INTERVAL : MINUTE)) return;
     this.lastMissingLookup.set(messageId, now);
     while (this.lastMissingLookup.size > 512) this.lastMissingLookup.delete(this.lastMissingLookup.keys().next().value!);
-    this.recentRemoteIds.add(messageId);
-    while (this.recentRemoteIds.size > MAX_PENDING_RECENT) this.recentRemoteIds.delete(this.recentRemoteIds.values().next().value!);
+    this.prioritizeCopy(messageId);
     this.remoteRestoreRequested = true;
     this.scheduleRemoteRestore();
+  }
+
+  private prioritizeCopy(id: string): void {
+    this.retriedRemoteIds.delete(id);
+    this.recentRemoteIds.add(id);
+    while (this.recentRemoteIds.size > MAX_PENDING_RECENT) {
+      const oldest = this.recentRemoteIds.values().next().value!;
+      this.recentRemoteIds.delete(oldest);
+      this.retriedRemoteIds.delete(oldest);
+      this.lastMissingLookup.delete(oldest);
+    }
   }
 
   private requestRemoteRestore(payload: unknown): void {
@@ -191,11 +205,8 @@ export class AccountHistorySyncService implements OnDestroy {
     if (Array.isArray(event.messageIds) && event.messageIds.length <= PAGE_SIZE) {
       for (const id of event.messageIds) {
         if (typeof id === 'string' && messageIdPattern.test(id) && !this.uploaded.has(id)) {
-          this.recentRemoteIds.add(id);
+          this.prioritizeCopy(id);
         }
-      }
-      while (this.recentRemoteIds.size > MAX_PENDING_RECENT) {
-        this.recentRemoteIds.delete(this.recentRemoteIds.values().next().value!);
       }
     }
     this.remoteRestoreRequested = true;
@@ -296,10 +307,12 @@ export class AccountHistorySyncService implements OnDestroy {
             restored = await this.restore(root, owner, this.restoreLatestOnWake);
           } catch (error) {
             owner.assert();
-            // Invalid old ciphertext must not also strand new, locally
-            // readable messages on the sending device. Only flush live
-            // work here, never bypass an HTTP failure or a changed owner.
-            if (error instanceof UnreadableArchiveRows && this.queued.size) await this.capture(owner, false);
+            // A damaged download must not strand readable local copies,
+            // including messages saved while this device was offline.
+            // Never bypass an HTTP failure or a changed owner.
+            if (error instanceof UnreadableArchiveRows && (captureDue || this.queued.size)) {
+              await this.capture(owner, !freshlyRegistered);
+            }
             throw error;
           }
           owner.assert();
@@ -333,6 +346,7 @@ export class AccountHistorySyncService implements OnDestroy {
   private remember(id:string):void{
     this.uploaded.add(id);this.queued.delete(id);
     this.recentRemoteIds.delete(id);
+    this.retriedRemoteIds.delete(id);
     while(this.uploaded.size>10000)this.uploaded.delete(this.uploaded.keys().next().value!);
   }
   private async restore(root:string, owner = this.owner(), includeLatest = false):Promise<boolean>{
@@ -341,8 +355,15 @@ export class AccountHistorySyncService implements OnDestroy {
     const checkpoint=saved?.state as {v?:number;root?:string;cursor?:string}|undefined;
     let cursor=checkpoint?.v===1&&checkpoint.root===root&&validCursor(checkpoint.cursor)?checkpoint.cursor:'0';
     let blockedAfter: string | undefined;
+    const attempted = new Set<string>();
     for(let turn=0;turn<MAX_PAGES_PER_TURN;turn++){
-      const recentIds = [...this.recentRemoteIds].slice(-PAGE_SIZE);
+      // Cover every pending chat before spending a second turn on misses.
+      const pending = [...this.recentRemoteIds].filter(id => !attempted.has(id));
+      const recentIds = pending.filter(id => !this.retriedRemoteIds.has(id)).slice(-PAGE_SIZE);
+      if (recentIds.length < PAGE_SIZE) {
+        recentIds.push(...pending.filter(id => this.retriedRemoteIds.has(id)).slice(recentIds.length - PAGE_SIZE));
+      }
+      for (const id of recentIds) attempted.add(id);
       const parameters = new URLSearchParams({ after: cursor });
       const latest = includeLatest && turn === 0 && recentIds.length === 0;
       if (recentIds.length) parameters.set('recent', recentIds.join(','));
@@ -364,7 +385,15 @@ export class AccountHistorySyncService implements OnDestroy {
       const recentOk = await this.importRows(recent, owner);
       const pageOk = await this.importRows(page.messages, owner);
       owner.assert();
-      if (recentOk) for (const id of recentIds) this.recentRemoteIds.delete(id);
+      // A chat row can arrive before its encrypted copy. A sibling hint
+      // received during the GET also renews the retry for that specific ID.
+      // Verified rows were already removed by remember(). Retry other misses
+      // once on a later turn, never on another page of the same snapshot.
+      if (recentOk) for (const id of recentIds) {
+        if (!this.recentRemoteIds.has(id) || page.messages.some(row => row.messageId === id)) continue;
+        if (this.retriedRemoteIds.delete(id)) this.recentRemoteIds.delete(id);
+        else this.retriedRemoteIds.add(id);
+      }
       if (!pageOk || !recentOk || blockedAfter !== undefined) {
         blockedAfter ??= cursor;
         const prior = this.lookAhead;
@@ -395,9 +424,17 @@ export class AccountHistorySyncService implements OnDestroy {
       owner.assert();
     }
     if (messages.length) {
-      await this.archive.importMessages(messages);
+      const unavailable = new Set(await this.archive.importMessages(messages) ?? []);
       owner.assert();
-      for (const message of messages) this.remember(message.id);
+      for (const message of messages) {
+        // mergeArchiveMessages emits messagesStored$ before the readback.
+        // Do not echo a failed local merge as a successful new upload.
+        if (unavailable.has(message.id)) this.queued.delete(message.id);
+        else this.remember(message.id);
+      }
+      // Opening the remote envelope alone does not prove the local copy
+      // can be read. Keep this page pending until the guarded merge succeeds.
+      if (unavailable.size) return false;
     }
     return messages.length === rows.length;
   }

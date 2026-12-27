@@ -81,7 +81,8 @@ public class NivraMessagingService extends MessagingService {
             if (NivraNotificationIntentPolicy.callerEcho(data.get("recipientUserId"),
                 firstNonBlank(data.get("callerUserId"), data.get("initiatorUserId"), data.get("callerId"), ""))) return;
             long deadline = NivraCallPushPolicy.currentRingDeadline(this, data, remoteMessage.getSentTime(), System.currentTimeMillis());
-            if (deadline == 0) return;
+            if (deadline == 0 || NivraCallPushPolicy.isSilenced(this, data.get("recipientUserId"), data.get("recipientDeviceId"),
+                data.get("callId"), System.currentTimeMillis())) return;
             data = new HashMap<>(data);
             data.put("expiresAt", Long.toString(deadline));
         }
@@ -90,20 +91,18 @@ public class NivraMessagingService extends MessagingService {
         String callId = stringValue(data, "callId");
         if (type.equals("call-answered-elsewhere")) {
             String winner = stringValue(data, "answeredByDeviceId");
-            if (!callId.isEmpty() && !winner.isEmpty() && !winner.equals(stringValue(data, "recipientDeviceId"))) {
-                NivraCallPushPolicy.markEnded(this, data, callId);
-                cancelNotification(data, notificationId(callId));
+            if (!callId.isEmpty() && NivraCallPushPolicy.answeredElsewhere(data.get("recipientDeviceId"), winner)) {
                 NivraNativePlugin.clearIncomingCallNotification(this, callId, stringValue(data, "recipientUserId"), stringValue(data, "recipientDeviceId"));
                 if (active) NivraNativePlugin.deliverForegroundPush(this, data);
             }
             return;
         }
         if (NivraCallPushPolicy.endsCall(type)) {
-            NivraCallPushPolicy.markEnded(this, data, callId);
-            cancelNotification(data, notificationId(callId.isEmpty() ? stringValue(data, "tag") : callId));
+            if (callId.isEmpty()) cancelNotification(data, notificationId(stringValue(data, "tag")));
             NivraNativePlugin.clearIncomingCallNotification(this, callId, stringValue(data, "recipientUserId"), stringValue(data, "recipientDeviceId"));
             if (!callId.isEmpty()) {
                 NivraOngoingCallService.stopScopeCall(this, stringValue(data, "recipientUserId"), stringValue(data, "recipientDeviceId"), callId);
+                if (active) NivraNativePlugin.releaseEndedCallAudio(callId);
             }
             if (!type.equals("missed-call")) {
                 if (active) NivraNativePlugin.deliverForegroundPush(this, data);
@@ -163,11 +162,21 @@ public class NivraMessagingService extends MessagingService {
         }
 
         if (incomingCall) {
-            builder
+            PendingIntent answer = openIntent(remoteMessage, data, "accept", id);
+            PendingIntent reject = openIntent(remoteMessage, data, "decline", id);
+            long remaining = NivraCallPushPolicy.remainingRingTime(data.get("expiresAt"), System.currentTimeMillis());
+            if (answer == null || reject == null || remaining == 0) return;
+            boolean video = "Video".equalsIgnoreCase(data.get("callType"));
+            Notification notice = builder
+                .setContentText(NivraCallPushPolicy.incomingLabel(video, NivraCallPushPolicy.isGroup(data.get("isGroup"))))
+                .setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE))
                 .setVibrate(new long[] { 320, 140, 320, 140, 480 })
-                .setTimeoutAfter(remainingRingTime(data))
-                .addAction(android.R.drawable.ic_menu_call, "Contestar", openIntent(remoteMessage, data, "accept", id))
-                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Rechazar", openIntent(remoteMessage, data, "decline", id));
+                .setTimeoutAfter(remaining)
+                .addAction(android.R.drawable.ic_menu_call, video ? "Aceptar video" : "Contestar", answer)
+                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Rechazar", reject).build();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) notice.flags |= Notification.FLAG_INSISTENT;
+            NotificationManagerCompat.from(this).notify(scopeTag(data), id, notice);
+            return;
         }
 
         NotificationManagerCompat.from(this).notify(scopeTag(data), id, builder.build());
@@ -199,19 +208,15 @@ public class NivraMessagingService extends MessagingService {
         intent.putExtra("nivraRouteIntent", "tap");
         intent.putExtra("google.message_id", firstNonBlank(remoteMessage.getMessageId(), stringValue(data, "tag"), String.valueOf(notificationId), "nivra-event"));
         if (!NivraNativePushRegistration.signCallIntent(this, intent)) return null;
+        if (data.get("type") != null && NivraCallPushPolicy.isRingingType(data.get("type")) && intent.hasExtra("expiresAt")) {
+            data.put("expiresAt", intent.getStringExtra("expiresAt"));
+        }
         return PendingIntent.getActivity(
             this,
             notificationId + action.hashCode(),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );
-    }
-
-    private long remainingRingTime(Map<String, String> data) {
-        String expiry = data.get("expiresAt");
-        if (expiry == null || expiry.isEmpty()) return 75_000;
-        try { return Math.max(1, Math.min(75_000, Long.parseLong(expiry) - System.currentTimeMillis())); }
-        catch (NumberFormatException ignored) { return 1; }
     }
 
     private PendingIntent declineIntent(Map<String, String> data, String callId, int notificationId) {

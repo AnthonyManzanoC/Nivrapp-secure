@@ -1008,12 +1008,6 @@ body.nivra-light-theme .incoming-call-overlay {
     linear-gradient(180deg, rgba(242, 242, 247, .78), rgba(242, 242, 247, .96));
 }
 
-body.nivra-light-theme .incoming-avatar {
-  background:
-    linear-gradient(#ffffff, #ffffff) padding-box,
-    linear-gradient(135deg, var(--nivra-brand), var(--nivra-rose), #73ebca) border-box;
-}
-
 body.nivra-light-theme .search-box,
 body.nivra-light-theme .native-select,
 body.nivra-light-theme .group-name input,

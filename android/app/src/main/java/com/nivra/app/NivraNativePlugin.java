@@ -229,6 +229,15 @@ public class NivraNativePlugin extends Plugin {
             super.addListener(call);
         }
         if ("nativeCallAction".equals(call.getString("eventName"))) flushPendingCallActions();
+        if ("nativePushIntent".equals(call.getString("eventName"))) {
+            // Revalidate a cold-start action at listener registration, after any late terminal FCM.
+            org.json.JSONObject pending;
+            try { pending = NivraNativePushRegistration.pendingIntent(getContext()); }
+            catch (IllegalStateException unavailable) { return; } // Keep the encrypted route for recovery.
+            if (pending != null && !pending.optString("callId").isEmpty() && NivraCallPushPolicy.isRingingType(pending.optString("type", null))) {
+                notifyListeners("nativePushIntent", new JSObject().put("data", pending), false);
+            }
+        }
     }
 
     @Override
@@ -480,6 +489,14 @@ public class NivraNativePlugin extends Plugin {
         JSObject result = new JSObject();
         result.put("active", active);
         call.resolve(result);
+    }
+
+    static void releaseEndedCallAudio(String callId) {
+        NivraNativePlugin owner = activePlugin.get();
+        if (owner == null) return;
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+            if (activePlugin.get() == owner && owner.callAudio != null) owner.callAudio.releaseIfCurrent(callId);
+        });
     }
 
     @PluginMethod
@@ -923,9 +940,26 @@ public class NivraNativePlugin extends Plugin {
                 data.put("callerUserId", call.getString("callerUserId", ""));
                 data.put("callType", call.getString("callType", "Voice"));
                 data.put("conversationId", call.getString("conversationId", ""));
-                data.put("recipientUserId", session.optString("userId"));
-                data.put("recipientDeviceId", session.optString("deviceId"));
+                data.put("expiresAt", call.getString("expiresAt", ""));
+                data.put("isGroup", Boolean.toString(call.getBoolean("isGroup", false)));
+                data.put("recipientUserId", call.getString("recipientUserId", session.optString("userId")));
+                data.put("recipientDeviceId", call.getString("recipientDeviceId", session.optString("deviceId")));
                 showIncomingCallNotification(getContext(), data);
+            }
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void silenceIncomingCall(PluginCall call) {
+        synchronized (NivraNativePushRegistration.class) {
+            org.json.JSONObject session = NivraNativePushRegistration.read(getContext());
+            if (session != null) {
+                String user = call.getString("recipientUserId", session.optString("userId"));
+                String device = call.getString("recipientDeviceId", session.optString("deviceId"));
+                if (NivraPushScopePolicy.matches(session.optString("userId"), session.optString("deviceId"), user, device)) {
+                    silenceIncomingCallNotification(getContext(), call.getString("callId", ""), user, device);
+                }
             }
         }
         call.resolve();
@@ -1018,18 +1052,21 @@ public class NivraNativePlugin extends Plugin {
         if (context == null || data == null) {
             return;
         }
-        if (!NivraNativePushRegistration.isActive(context, data)) return;
+        if (!NivraNativePushRegistration.isActive(context, data) || !canPostNotifications(context)) return;
+        String callId = data.get("callId");
+        long now = System.currentTimeMillis();
+        long deadline = NivraCallPushPolicy.currentRingDeadline(context, data, now, now);
+        if (deadline == 0 || NivraCallPushPolicy.isSilenced(context, data.get("recipientUserId"), data.get("recipientDeviceId"), callId, now)) return;
+        data = new HashMap<>(data);
+        data.put("expiresAt", Long.toString(deadline));
         if (NivraNotificationIntentPolicy.callerEcho(data.get("recipientUserId"), data.get("callerUserId"))) return;
         if (NivraNativePushRegistration.hideNotificationContent(context, data)) {
             // Keep scoped routing and answer capabilities while omitting the caller's identity.
-            data = new HashMap<>(data);
             data.put("callerName", "Nivra");
             data.remove("title");
         }
-        String callId = firstNonBlank(data.get("callId"), data.get("tag"), "nivra-call");
         int notificationId = notificationId(callId);
         ensureCallChannel(context);
-        wakeForIncomingCall(context);
 
         PendingIntent openIntent = activityIntent(context, ACTION_CALL_OPEN, data, notificationId);
         PendingIntent answerIntent = activityIntent(context, ACTION_CALL_ANSWER, data, notificationId);
@@ -1038,14 +1075,19 @@ public class NivraNativePlugin extends Plugin {
         String callerName = firstNonBlank(data.get("callerName"), data.get("title"), "Nivra");
         String callType = firstNonBlank(data.get("callType"), "Voice", "Voice");
         boolean video = "Video".equalsIgnoreCase(callType);
+        boolean group = NivraCallPushPolicy.isGroup(data.get("isGroup"));
+        long remaining = remainingIncomingRingTime(data);
+        if (remaining == 0) return;
         android.os.Bundle privacyRoute = new android.os.Bundle();
         privacyRoute.putString("nivraConversationId", firstNonBlank(data.get("conversationId"), "", ""));
+        privacyRoute.putString("nivraCallId", callId);
+        privacyRoute.putString("nivraExpiresAt", data.get("expiresAt"));
 
         NotificationCompat.Builder builder = new NotificationCompat.Builder(context, CHANNEL_CALLS)
             .addExtras(privacyRoute)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(callerName)
-            .setContentText(video ? "Videollamada entrante" : "Llamada entrante")
+            .setContentText(NivraCallPushPolicy.incomingLabel(video, group))
             .setContentIntent(openIntent)
             .setFullScreenIntent(openIntent, true)
             .setCategory(NotificationCompat.CATEGORY_CALL)
@@ -1056,29 +1098,59 @@ public class NivraNativePlugin extends Plugin {
             .setOnlyAlertOnce(true)
             .setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE))
             .setVibrate(new long[] { 320, 140, 320, 140, 480 })
-            .setTimeoutAfter(remainingIncomingRingTime(data))
-            .addAction(android.R.drawable.ic_menu_call, "Contestar", answerIntent)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Rechazar", rejectIntent);
+            .setTimeoutAfter(remaining);
 
-        if (!canPostNotifications(context)) {
-            return;
-        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             androidx.core.app.Person caller = new androidx.core.app.Person.Builder().setName(callerName).setImportant(true).build();
             builder.setStyle(NotificationCompat.CallStyle.forIncomingCall(caller, rejectIntent, answerIntent).setIsVideo(video));
+        } else {
+            builder.addAction(android.R.drawable.ic_menu_call, video ? "Aceptar video" : "Contestar", answerIntent)
+                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Rechazar", rejectIntent);
         }
         Notification notification = builder.build();
         // Keep ringing until the user answers/rejects or the bounded notification
         // expires, rather than playing only the first sample of the ringtone.
-        notification.flags |= Notification.FLAG_INSISTENT;
+        // Android 7 lacks a system-enforced timeout, so never start an unbounded loop there.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) notification.flags |= Notification.FLAG_INSISTENT;
+        wakeForIncomingCall(context);
         NotificationManagerCompat.from(context).notify(NivraPushScopePolicy.notificationTag(data.get("recipientUserId"), data.get("recipientDeviceId")), notificationId, notification);
     }
 
     private static long remainingIncomingRingTime(Map<String, String> data) {
-        String expiry = data.get("expiresAt");
-        if (expiry == null || expiry.isEmpty()) return 75_000;
-        try { return Math.max(1, Math.min(75_000, Long.parseLong(expiry) - System.currentTimeMillis())); }
-        catch (NumberFormatException ignored) { return 1; }
+        return NivraCallPushPolicy.remainingRingTime(data.get("expiresAt"), System.currentTimeMillis());
+    }
+
+    static void silenceIncomingCallNotification(Context context, String callId, String userId, String deviceId) {
+        if (callId == null || callId.trim().isEmpty()) return;
+        synchronized (NivraNativePushRegistration.class) {
+            long now = System.currentTimeMillis();
+            if (NivraCallPushPolicy.wasEnded(context, userId, deviceId, callId, now)) return;
+            NivraCallPushPolicy.silence(context, userId, deviceId, callId);
+            NotificationManager manager = context.getSystemService(NotificationManager.class);
+            if (manager == null) return;
+            String tag = NivraPushScopePolicy.notificationTag(userId, deviceId);
+            int id = notificationId(callId);
+            try {
+                for (android.service.notification.StatusBarNotification item : manager.getActiveNotifications()) {
+                    Notification original = item.getNotification();
+                    if (item.getId() != id || !tag.equals(item.getTag()) || !Notification.CATEGORY_CALL.equals(original.category)
+                        || !callId.equals(original.extras.getString("nivraCallId"))) continue;
+                    // Stop the system-owned loop before restoring the original signed buttons silently.
+                    manager.cancel(tag, id);
+                    long remaining = NivraCallPushPolicy.remainingRingTime(original.extras.getString("nivraExpiresAt"), System.currentTimeMillis());
+                    if (remaining == 0 || !canPostNotifications(context)) return;
+                    Notification silent = new NotificationCompat.Builder(context, original)
+                        .setFullScreenIntent(null, false).setSilent(true).setOnlyAlertOnce(true)
+                        .setTimeoutAfter(remaining).build();
+                    silent.flags &= ~Notification.FLAG_INSISTENT;
+                    manager.notify(tag, id, silent);
+                    return;
+                }
+            } catch (RuntimeException unavailable) {
+                // Android can revoke posting permission while the user is viewing the call.
+                manager.cancel(tag, id);
+            }
+        }
     }
 
     public static void clearIncomingCallNotification(Context context, String callId) {
@@ -1090,7 +1162,13 @@ public class NivraNativePlugin extends Plugin {
         if (context == null || callId == null || callId.trim().isEmpty()) {
             return;
         }
-        NotificationManagerCompat.from(context).cancel(NivraPushScopePolicy.notificationTag(userId, deviceId), notificationId(callId));
+        synchronized (NivraNativePushRegistration.class) {
+            Map<String, String> scope = new HashMap<>();
+            scope.put("recipientUserId", userId);
+            scope.put("recipientDeviceId", deviceId);
+            NivraCallPushPolicy.markEnded(context, scope, callId);
+            NotificationManagerCompat.from(context).cancel(NivraPushScopePolicy.notificationTag(userId, deviceId), notificationId(callId));
+        }
         Intent dismiss = new Intent(ACTION_CALL_DISMISS);
         dismiss.setPackage(context.getPackageName());
         dismiss.putExtra("callId", callId);
@@ -1142,11 +1220,26 @@ public class NivraNativePlugin extends Plugin {
         String intentId = intent.getStringExtra("nivraIntentId");
         if (intentId == null || intentId.isEmpty()) { intentId = java.util.UUID.randomUUID().toString(); intent.putExtra("nivraIntentId", intentId); }
         route.put("nivraIntentId", intentId);
-        try { NivraNativePushRegistration.savePendingIntent(context, route); }
-        catch (Exception error) { return false; }
+        synchronized (NivraNativePushRegistration.class) {
+            // A terminal push may arrive while the activity is starting or switching accounts.
+            if (hasCallId(intent) && NivraCallPushPolicy.isRingingType(intent.getStringExtra("type"))) {
+                if (!NivraNativePushRegistration.acceptsCallIntent(context, intent)) return false;
+                String callId = intent.getStringExtra("callId");
+                String user = scope.get("recipientUserId"), device = scope.get("recipientDeviceId");
+                NivraCallPushPolicy.silence(context, user, device, callId);
+                NotificationManagerCompat.from(context).cancel(NivraPushScopePolicy.notificationTag(user, device), notificationId(callId));
+            }
+            try { NivraNativePushRegistration.savePendingIntent(context, route); }
+            catch (Exception error) { return false; }
+        }
         NivraNativePlugin plugin = activePlugin.get();
         if (plugin != null) {
-            JSObject event = new JSObject(); event.put("data", route); plugin.notifyListeners("nativePushIntent", event, true);
+            JSObject event = new JSObject();
+            event.put("data", route);
+            if (hasCallId(intent) && NivraCallPushPolicy.isRingingType(intent.getStringExtra("type"))) {
+                // The durable record is rechecked on cold start. A retained copy could outlive the call.
+                plugin.notifyListeners("nativePushIntent", event, false);
+            } else plugin.notifyListeners("nativePushIntent", event, true);
         }
         // A single durable path adopts the exact account before JS executes
         // answer/reject. Do not also emit nativeCallAction for the same tap.
@@ -1677,6 +1770,8 @@ public class NivraNativePlugin extends Plugin {
         intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_NEW_TASK);
         putCallExtras(intent, data, notificationId);
         if (!NivraNativePushRegistration.signCallIntent(context, intent)) return null;
+        // Keep the notification, the screen and all actions on the earliest signed deadline.
+        data.put("expiresAt", intent.getStringExtra("expiresAt"));
         return PendingIntent.getActivity(
             context,
             notificationId + action.hashCode(),

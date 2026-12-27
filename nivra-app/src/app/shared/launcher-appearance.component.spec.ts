@@ -47,6 +47,17 @@ describe('LauncherAppearanceComponent confirmed account preferences', () => {
     expect(Array.from(fixture.nativeElement.querySelectorAll('img')).map((img: any) => img.getAttribute('src'))).toEqual([
       'assets/brand/launcher-original.svg', 'assets/brand/launcher-emerald.svg', 'assets/brand/launcher-ivory.svg',
     ]);
+    expect(buttons.map(button => button.querySelector('strong')?.textContent?.trim())).toEqual(['Original', 'Esmeralda', 'Marfil']);
+    expect(buttons.map(button => {
+      const descriptionId = button.getAttribute('aria-describedby');
+      return button.querySelector('#' + descriptionId)?.textContent?.trim();
+    })).toEqual([
+      'N en verde menta sobre un fondo verde oscuro.',
+      'N blanca sobre un fondo verde esmeralda.',
+      'N verde sobre un fondo marfil.',
+    ]);
+    expect(buttons[0].querySelector('.selected-mark ion-icon')).not.toBeNull();
+    expect(fixture.nativeElement.querySelectorAll('.selected-mark').length).toBe(1);
     expect(fixture.nativeElement.querySelector('input[type="file"]')).toBeNull();
   });
 
@@ -68,12 +79,20 @@ describe('LauncherAppearanceComponent confirmed account preferences', () => {
     expect(component.saved()).toBeFalse();
     const buttons = Array.from(fixture.nativeElement.querySelectorAll('.launcher-option')) as HTMLButtonElement[];
     expect(buttons.every(button => button.disabled)).toBeTrue();
+    expect(fixture.nativeElement.querySelector('.launcher-options').getAttribute('aria-busy')).toBe('true');
+    expect(buttons[0].querySelector('.selected-mark ion-icon')).not.toBeNull();
+    expect(buttons[1].querySelector('.selected-mark ion-spinner')).not.toBeNull();
+    expect(buttons[1].getAttribute('aria-pressed')).toBe('false');
     launcher.current.set('emerald');
     finish(true);
     await pending;
     fixture.detectChanges();
     expect(component.saved()).toBeTrue();
     expect(component.pendingIcon()).toBeNull();
+    expect(fixture.nativeElement.querySelector('.launcher-options').getAttribute('aria-busy')).toBe('false');
+    expect(buttons[0].querySelector('.selected-mark')).toBeNull();
+    expect(buttons[1].querySelector('.selected-mark ion-icon')).not.toBeNull();
+    expect(buttons[1].getAttribute('aria-pressed')).toBe('true');
     expect(fixture.nativeElement.querySelector('.launcher-success').textContent).toContain('Icono guardado en tu cuenta y aplicado aquí.');
   });
 

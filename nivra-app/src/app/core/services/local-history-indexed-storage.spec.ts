@@ -88,6 +88,30 @@ describe('encrypted browser history transaction boundaries', () => {
     expect((await service.messageById('account',receipt.conversationId,live.id))?.payload['envelopeHash']).toBe('live-authenticated');
   });
 
+  it('keeps the readable copy in both write orders, including a late single-row retry and mixed batches', async () => {
+    const live = message('5', 'Recovered on desktop');
+    const pending = {...message('5', 'pending'), decryptError: true};
+    await service.putMessage('account', pending);
+    await service.mergeArchiveMessages('account', [live], () => true);
+    await service.putMessage('account', pending);
+    await service.putMessages('account', [pending]);
+    await service.removeProtectedPlaceholder('account', live.conversationId, live.id);
+    expect((await service.messageById('account', live.conversationId, live.id))?.payload.text).toBe(live.payload.text);
+    await service.putMessages('other', [pending, live]);
+    expect((await service.messageById('other', live.conversationId, live.id))?.payload.text).toBe(live.payload.text);
+  });
+
+  it('removes only an unresolved control marker and leaves the encrypted receipt and other account intact', async () => {
+    const pending = {...message('6', 'pending'), decryptError: true};
+    const receipt = {...message('6', 'receipt'), conversationId: 'ratchet-receipt:conversation'};
+    await service.putMessages('account', [pending, receipt]);
+    await service.putMessage('other', pending);
+    await service.removeProtectedPlaceholder('account', pending.conversationId, pending.id);
+    expect(await service.messageById('account', pending.conversationId, pending.id)).toBeNull();
+    expect((await service.messageById('account', receipt.conversationId, receipt.id))?.payload.text).toBe('receipt');
+    expect((await service.messageById('other', pending.conversationId, pending.id))?.decryptError).toBeTrue();
+  });
+
   it('never falls back to plaintext persistence when a required protector is unavailable', async () => {
     getSecret.and.resolveTo(null);
     await expectAsync(service.putMessages('account', [message('1', 'must stay private')])).toBeRejectedWithError(/protector seguro/);

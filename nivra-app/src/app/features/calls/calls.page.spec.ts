@@ -1,6 +1,7 @@
 import { signal } from '@angular/core';
 import { fakeAsync, TestBed, tick } from '@angular/core/testing';
 import { CallsPage } from './calls.page';
+import { elapsedCallTime } from './call-elapsed.component';
 import { AuthService } from '../../core/services/auth.service';
 import { CallsService } from '../../core/services/calls.service';
 import { ChatService } from '../../core/services/chat.service';
@@ -52,6 +53,57 @@ describe('call video presentation', () => {
   });
 
   afterEach(() => page.ionViewWillLeave());
+
+  it('counts joined people once across camera, audio and screen tracks, excluding pending invitations', () => {
+    calls.activeCall.set({ ...calls.activeCall(), participantUserIds: ['peer', 'guest', 'invited'], joinedParticipantIds: ['me', 'peer'] });
+    calls.remoteEntries.set([['peer', fakeStream([])], ['peer:screen', fakeStream([])], ['guest', fakeStream([])]]);
+    expect(page.connectedCount()).toBe(3);
+    calls.remoteEntries.set([['peer', fakeStream([])]]);
+    expect(page.connectedCount()).toBe(2);
+  });
+
+  it('shows explicit microphone state for the correct participant independently of output volume', () => {
+    calls.speaker.set(false);
+    calls.remoteStates.set({ peer: { muted: true }, guest: { camera: 'off' } });
+    expect(page.microphoneMuted('peer')).toBeTrue();
+    expect(page.microphoneMuted('peer:screen')).toBeTrue();
+    expect(page.microphoneMuted('guest')).toBeFalse();
+    expect(page.microphoneMuted('me')).toBeFalse();
+    calls.muted.set(true);
+    calls.remoteStates.set({ peer: { muted: false } });
+    expect(page.microphoneMuted('me')).toBeTrue();
+    expect(page.microphoneMuted('peer')).toBeFalse();
+  });
+
+  it('ignores repeated microphone taps and never releases a newer call’s pending action', async () => {
+    const finish: (() => void)[] = [];
+    calls.toggleMute = jasmine.createSpy().and.callFake(() => new Promise<void>(resolve => finish.push(resolve)));
+    calls.localStream.set(fakeStream([]));
+    const first = page.toggleMicrophone();
+    await page.toggleMicrophone();
+    expect(calls.toggleMute).toHaveBeenCalledTimes(1);
+    expect(page.micBusy).toBeTrue();
+    calls.activeCall.set({ ...calls.activeCall(), id: 'next' });
+    TestBed.flushEffects();
+    const second = page.toggleMicrophone();
+    expect(calls.toggleMute).toHaveBeenCalledTimes(2);
+    finish[0](); await first;
+    expect(page.micBusy).toBeTrue();
+    finish[1](); await second;
+    expect(page.micBusy).toBeFalse();
+    page.ionViewWillLeave();
+    await page.toggleMicrophone();
+    expect(calls.toggleMute).toHaveBeenCalledTimes(2);
+  });
+
+  it('formats elapsed time consistently over an hour, clock skew and malformed dates', () => {
+    const start = '2026-01-01T00:00:00Z';
+    const now = Date.parse(start);
+    expect(elapsedCallTime(start, now + 65000)).toBe('01:05');
+    expect(elapsedCallTime(start, now + 3601000)).toBe('1:00:01');
+    expect(elapsedCallTime(start, now - 1000)).toBe('00:00');
+    expect(elapsedCallTime('invalid', now)).toBe('00:00');
+  });
 
   it('hides and reopens the game panel without leaving the match', () => {
     calls.games.leaveGame = jasmine.createSpy('leaveGame');

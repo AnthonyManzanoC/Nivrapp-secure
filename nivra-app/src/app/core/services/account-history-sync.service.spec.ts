@@ -16,11 +16,10 @@ describe('automatic account history recovery boundaries',()=>{
     archive={importMessages:jasmine.createSpy().and.resolveTo()};
     api={get:jasmine.createSpy().and.returnValue(of({messages:[{messageId:message.id}],next:'9007199254740993',hasMore:false})),post:jasmine.createSpy().and.returnValue(of({accepted:[message.id]}))};
     service=Object.assign(Object.create(AccountHistorySyncService.prototype),{auth:{session,sessionGeneration:generation},lock:{isContentLocked:()=>false,lockCycle},identity,archive,history,api,network:{readTimeoutMs:()=>30_000},
-      running:null,scope:'alice-web',scans:[],scanPrepared:true,scanAt:Date.now(),queued:new Map(),uploaded:new Set(),retryAt:0,nextRestoreAt:0,restoreComplete:false,remoteRestoreRequested:false,recentRemoteIds:new Set<string>(),remoteRestoreTimer:null,lastRestoreAt:0,state:signal('idle')});
+      running:null,scope:'alice-web',scans:[],scanPrepared:true,scanAt:Date.now(),queued:new Map(),uploaded:new Set(),retryAt:0,nextRestoreAt:0,restoreComplete:false,remoteRestoreRequested:false,recentRemoteIds:new Set<string>(),retriedRemoteIds:new Set<string>(),lastMissingLookup:new Map(),remoteRestoreTimer:null,lastRestoreAt:0,state:signal('idle')});
   });
   it('recovers a missing copy behind the saved cursor without another device online or replaying the whole archive', async () => {
     spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
-    service.lastMissingLookup = new Map();
     service.syncScope();
     service.scanPrepared = true;
     service.scanAt = Date.now();
@@ -36,6 +35,107 @@ describe('automatic account history recovery boundaries',()=>{
     expect(history.commitRatchetState).not.toHaveBeenCalled();
     service.requestMissingCopy('alice','web',message.id);
     expect(service.recentRemoteIds.size).toBe(0);
+  });
+
+  it('lets a manual retry refresh only the selected ID after five seconds and still honors HTTP backoff', fakeAsync(() => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    service.syncScope();
+    service.lastMissingLookup.set(message.id, Date.now());
+    service.lastMissingLookup.set('other', Date.now());
+    service.retryAt = Date.now() + 60_000;
+    spyOn(service, 'pump').and.resolveTo();
+    tick(4999);
+    service.requestMissingCopy('alice', 'web', message.id, true);
+    expect(service.recentRemoteIds.size).toBe(0);
+    tick(1);
+    service.requestMissingCopy('alice', 'web', 'other');
+    service.requestMissingCopy('alice', 'web', message.id, true);
+    service.requestMissingCopy('alice', 'web', message.id, true);
+    expect([...service.recentRemoteIds]).toEqual([message.id]);
+    tick(54_999);
+    expect(service.pump).not.toHaveBeenCalled();
+    tick(1);
+    expect(service.pump).toHaveBeenCalledTimes(1);
+  }));
+
+  it('rechecks an empty lookup once on a later turn, even with three contiguous pages', async () => {
+    service.syncScope();
+    service.prioritizeCopy(message.id);
+    let next = 0;
+    api.get.and.callFake(() => of({ messages:[], recent:[], next:String(++next), hasMore:next < 3 }));
+    await service.restore('root');
+    expect(api.get.calls.allArgs().map(([path]: string[]) => path)).toEqual([
+      '/account/history-sync?after=0&recent=msg_history', '/account/history-sync?after=1', '/account/history-sync?after=2'
+    ]);
+    expect(service.recentRemoteIds.has(message.id)).toBeTrue();
+    await service.restore('root');
+    expect(service.recentRemoteIds.size).toBe(0);
+    expect(service.retriedRemoteIds.size).toBe(0);
+    expect(archive.importMessages).not.toHaveBeenCalled();
+  });
+
+  it('keeps a sibling upload hint that arrives during the last empty response behind the cursor', async () => {
+    service.syncScope();
+    service.prioritizeCopy(message.id);
+    history.readRatchetState.and.resolveTo({revision:1, state:{v:1, root:'root', cursor:'501'}});
+    const empty = { messages:[], recent:[], next:'501', hasMore:false };
+    api.get.and.returnValue(of(empty));
+    await service.restore('root');
+    const delayed = new Subject<any>();
+    api.get.and.returnValue(delayed);
+    const running = service.restore('root');
+    await Promise.resolve();
+    expect(api.get).toHaveBeenCalledTimes(2);
+    spyOn(service, 'scheduleRemoteRestore');
+    service.requestRemoteRestore({userId:'alice', sourceDeviceId:'apk1', messageIds:[message.id]});
+    delayed.next(empty);
+    delayed.complete();
+    await running;
+    api.get.and.returnValue(of({...empty, recent:[{messageId:message.id}]}));
+    await service.restore('root');
+    expect(api.get.calls.mostRecent().args[0]).toBe('/account/history-sync?after=501&recent=msg_history');
+    expect(archive.importMessages).toHaveBeenCalledOnceWith([message]);
+    expect(history.commitRatchetState).not.toHaveBeenCalled();
+    expect(service.recentRemoteIds.size).toBe(0);
+    expect(service.retriedRemoteIds.size).toBe(0);
+  });
+
+  it('covers two offline chat pages before repeating a missing ID, and drops outstanding retries on account change', async () => {
+    const online = spyOnProperty(navigator, 'onLine', 'get').and.returnValue(false);
+    const ids = Array.from({ length: 60 }, (_, i) => 'msg_' + i);
+    for (const id of ids) service.requestMissingCopy('alice', 'web', id);
+    expect(service.remoteRestoreTimer).toBeNull();
+    expect(api.get).not.toHaveBeenCalled();
+    online.and.returnValue(true);
+    const requested: string[] = [];
+    api.get.and.callFake((path:string) => {
+      const batch = new URL(path, 'https://fixture.test').searchParams.get('recent')!.split(',');
+      expect(batch.length).toBeLessThanOrEqual(8);
+      requested.push(...batch);
+      return of({ messages:[], next:'0', recent:[], hasMore:false });
+    });
+    for (let i = 0; i < 8; i++) await service.restore('root');
+    expect(new Set(requested.slice(0, ids.length))).toEqual(new Set(ids));
+    expect(service.retriedRemoteIds.size).toBeGreaterThan(0);
+    session.set({user:{id:'bob'}, device:{id:'another'}});
+    service.syncScope();
+    expect(service.recentRemoteIds.size).toBe(0);
+    expect(service.retriedRemoteIds.size).toBe(0);
+    expect(service.lastMissingLookup.size).toBe(0);
+  });
+
+  it('archives readable messages saved offline even if an older download cannot be verified', async () => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    api.get.and.returnValue(of({messages:[{messageId:'damaged'}], next:'34', hasMore:false}));
+    identity.openHistory.and.rejectWith(Error('invalid signature'));
+    history.conversations.and.resolveTo([{id:message.conversationId}]);
+    history.conversationMessagesPage.and.returnValues(Promise.resolve([message]), Promise.resolve([]), Promise.resolve([]), Promise.resolve([]));
+    await service.pump();
+    expect(identity.sealHistory).toHaveBeenCalledOnceWith(message);
+    expect(api.post).toHaveBeenCalledOnceWith('/account/history-sync', {messages:[{messageId:message.id}]});
+    expect(history.commitRatchetState).not.toHaveBeenCalled();
+    expect(archive.importMessages).not.toHaveBeenCalled();
+    expect(service.state()).toBe('unavailable');
   });
 
   it('coalesces replacement hub events into one follow-up scan even when the prior snapshot is still running', fakeAsync(() => {
@@ -208,10 +308,30 @@ describe('automatic account history recovery boundaries',()=>{
 
   it('commits a lossless cursor only after verified decryption and authoritative guarded hydration',async()=>{
     const order:string[]=[];
-    identity.openHistory.and.callFake(async()=>{order.push('decrypt');return message;});archive.importMessages.and.callFake(async()=>order.push('import'));
+    identity.openHistory.and.callFake(async()=>{order.push('decrypt');return message;});archive.importMessages.and.callFake(async()=>{order.push('import');return [];});
     history.commitRatchetState.and.callFake(async()=>{order.push('checkpoint');return 1;});
     expect(await service.restore('root')).toBeTrue();expect(order).toEqual(['decrypt','import','checkpoint']);
     expect(history.commitRatchetState.calls.mostRecent().args).toEqual(['alice','account-history-sync:web',0,{v:1,root:'root',cursor:'9007199254740993'}]);
+  });
+  it('keeps the checkpoint before a verified row that is still unreadable after the local merge', async () => {
+    const other = { ...message, id:'already_readable' };
+    api.get.and.returnValue(of({ messages:[{messageId:message.id}, {messageId:other.id}], next:'18', hasMore:false }));
+    identity.openHistory.and.callFake(async (row:AccountHistoryEnvelope) => row.messageId === message.id ? message : other);
+    archive.importMessages.and.callFake(async () => {
+      service.queued.set(message.id, message);
+      return [message.id];
+    });
+    service.prioritizeCopy(message.id);
+    await expectAsync(service.restore('root')).toBeRejected();
+    expect(history.commitRatchetState).not.toHaveBeenCalled();
+    expect([...service.uploaded]).toEqual([other.id]);
+    expect(service.queued.has(message.id)).toBeFalse();
+    expect(service.recentRemoteIds.has(message.id)).toBeTrue();
+    archive.importMessages.and.resolveTo([]);
+    expect(await service.restore('root')).toBeTrue();
+    expect(service.uploaded.has(message.id)).toBeTrue();
+    expect(service.recentRemoteIds.size).toBe(0);
+    expect(history.commitRatchetState.calls.mostRecent().args[3].cursor).toBe('18');
   });
   it('opens a newly synced photo and text before a stalled historical page without advancing its cursor', async () => {
     const root = await createAccountIdentity('alice');
@@ -446,9 +566,14 @@ describe('root archive shares the guarded history importer',()=>{
       auth: { session: () => ({ user: { id: 'alice' }, device: { id: 'web' } }), sessionGeneration: () => 1 },
       lock: { isContentLocked: () => false }, history, api, importedMessages$, imported$: new Subject<void>(),
     });
-    await service.importMessages([candidate, photo, denied]);
+    expect(await service.importMessages([candidate, photo, denied])).toEqual([]);
     expect(mergeArchiveMessages).toHaveBeenCalledTimes(2);
     expect(notified).toHaveBeenCalledOnceWith({ userId: 'alice', deviceId: 'web',
       messages: [{ ...previous, receipts: [jasmine.objectContaining(latestReceipt)] }, jasmine.objectContaining({ id: photo.id, payload: photo.payload })] });
+    read.set(candidate.conversationId + candidate.id, { ...previous, decryptError: true });
+    notified.calls.reset();
+    expect(await service.importMessages([candidate, photo])).toEqual([candidate.id]);
+    expect(notified).toHaveBeenCalledOnceWith({ userId: 'alice', deviceId: 'web',
+      messages: [jasmine.objectContaining({ id: photo.id, payload: photo.payload })] });
   });
 });

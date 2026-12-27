@@ -143,6 +143,10 @@ final class NivraCallAudio {
         return snapshot();
     }
 
+    void releaseIfCurrent(String endedCallId) {
+        if (!callId.isEmpty() && callId.equals(endedCallId)) release();
+    }
+
     void release() {
         if (callId.isEmpty()) return;
         callId = "";

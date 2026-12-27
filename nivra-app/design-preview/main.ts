@@ -28,6 +28,8 @@ import { AuthService } from '../src/app/core/services/auth.service';
 import { ChatService } from '../src/app/core/services/chat.service';
 import { SocialService } from '../src/app/core/services/social.service';
 import { CallsService } from '../src/app/core/services/calls.service';
+import { LauncherAppearanceComponent } from '../src/app/shared/launcher-appearance.component';
+import { LauncherAppearanceService, LauncherIconId } from '../src/app/core/services/launcher-appearance.service';
 import { AccountIdentityService } from '../src/app/core/services/account-identity.service';
 import { DeviceAuthorityService } from '../src/app/core/services/device-authority.service';
 import { AccountIdentityRecoveryComponent } from '../src/app/features/account/account-identity-recovery.component';
@@ -98,6 +100,7 @@ const chat: any = {
 const previewSettings = signal({ chatListDensity: 'three-line' });
 const previewCalls: any = {
   lastResult:signal(null),quickRepliesOpen:signal(false),quickReplyBusy:signal(false),
+  ringSilenced: signal(false), silenceRinging: () => previewCalls.ringSilenced.set(true),
   quickReplies:[{id:'busy',text:'Estoy ocupado, te llamo más tarde.'},{id:'soon',text:'Ahora no puedo hablar. Te llamo en cuanto pueda.'},{id:'message',text:'No puedo atender. Escríbeme por aquí.'}],
   callPhoto:()=>previewAvatar,callInitials:()=> 'SM',
   decline:async()=>{ const call=previewCalls.activeCall();previewCalls.activeCall.set(null);previewCalls.phase.set('idle');previewCalls.lastResult.set({call,kind:'rejected',incoming:true,replied:true}); },
@@ -108,7 +111,7 @@ const previewCalls: any = {
   mediaUpgradeInFlight: signal(false), muted: signal(false), speaker: signal(true), error: signal(''),
   screenShareNotice: signal(''), audioPlaybackBlocked: signal(false),
   retryConnection: async () => { previewCalls.phase.set('connected'); previewCalls.reconnecting.set(false); },
-  isGroupCall: () => false, canEndGroupForEveryone: () => false, clearInactiveCallUi: () => {},
+  isGroupCall: (call: any) => !!call?.isGroupRoom, canEndGroupForEveryone: () => false, clearInactiveCallUi: () => {},
   canOfferScreenShare: () => false, canShareScreen: () => false, callStatusLabel: () => 'En llamada',
   callTitle: () => 'Sofía Martínez', end: async () => { previewCalls.activeCall.set(null); previewCalls.phase.set('idle'); },
   toggleMute: () => previewCalls.muted.update((value: boolean) => !value),
@@ -124,12 +127,23 @@ const previewCalls: any = {
   dismissCallResult:()=>previewCalls.lastResult.set(null), messageLastCaller:async()=>{}, redialLast:async()=>{},
   history: signal(items().slice(0, 6).map((item, index) => ({ id: 'history-' + index, conversationId: item.id, initiatorUserId: index % 2 ? 'peer-1' : user.id, participantUserIds: ['peer-1', user.id], type: index % 2 ? 'Voice' : 'Video', status: index === 1 || index === 4 ? 'Missed' : 'Ended', startedAt: item.updatedAt, endedAt: item.updatedAt }))),
 };
-chat.participantDisplayName = (id: string) => id === user.id ? user.displayName : 'Sofía Martínez';
+chat.participantDisplayName = (id: string) => id === user.id ? user.displayName :
+  id === 'peer-2' ? 'Nicolás Vera' : id === 'peer-3' ? 'Camila Flores' : 'Sofía Martínez';
 chat.participantPhoto = () => '';
 @Component({ selector: 'preview-calls', standalone: true, imports: [CallsPage], template: '<app-calls />' })
 class PreviewCalls {
   constructor() {
     const mode = new URLSearchParams(location.search).get('mode');
+    if (mode === 'group-voice' || mode === 'group-video') {
+      const peers = ['peer-1', 'peer-2', 'peer-3'];
+      previewCalls.activeCall.set({ id: 'session-four', conversationId: 'design', isGroupRoom: true,
+        type: mode === 'group-voice' ? 'Voice' : 'Video', status: 'Active', initiatorUserId: user.id,
+        participantUserIds: [user.id, ...peers], joinedParticipantIds: peers, startedAt: new Date(Date.now() - 83_000).toISOString() });
+      previewCalls.remoteEntries.set(peers.map(id => [id, new MediaStream()]));
+      previewCalls.localStream.set(new MediaStream());
+      previewCalls.remoteStates.set({ 'peer-2': { muted: true } });
+      previewCalls.phase.set('connected');
+    }
     if(mode === 'missed-voice' || mode === 'missed-video'){
       previewCalls.activeCall.set(null);previewCalls.phase.set('idle');
       previewCalls.lastResult.set({call:{id:'synthetic-missed',conversationId:'sofia',type:mode === 'missed-video'?'Video':'Voice',participantUserIds:[user.id,'peer-1'],initiatorUserId:user.id,startedAt:new Date().toISOString()},kind:'missed',incoming:false});
@@ -238,8 +252,20 @@ class PreviewRoot {
 @Component({selector:'preview-account-recovery',standalone:true,imports:[AccountIdentityRecoveryComponent],template:'<main style="padding:20px;max-width:600px;margin:auto"><app-account-identity-recovery /></main>'})
 class PreviewAccountRecovery { constructor(){ (inject(AccountIdentityService).state as any).set('password'); } }
 
+@Component({
+  standalone: true, imports: [LauncherAppearanceComponent],
+  template: '<main style="max-width:570px;margin:0 auto;padding:20px"><app-launcher-appearance /></main>',
+  providers: [{ provide: LauncherAppearanceService, useFactory: () => {
+    const current = signal<LauncherIconId>('original');
+    return { current, platform: () => 'android', accountId: () => 'preview', supported: () => true,
+      revision: () => 1, error: () => null, busy: () => false, synced: () => true,
+      refresh: async () => {}, selectIcon: async (icon: LauncherIconId) => { current.set(icon); return true; } };
+  } }],
+})
+class PreviewLauncher {}
+
 bootstrapApplication(PreviewRoot, { providers: [
-  provideIonicAngular(), provideRouter([{ path: 'app', component: ShellPage, children: [
+  provideIonicAngular(), provideRouter([{path:'preview/launcher', component:PreviewLauncher}, { path: 'app', component: ShellPage, children: [
     { path: 'chats', component: ChatsPage, children: [{ path: ':id', component: PreviewConversation }] },
     { path: 'guide', component: GuidePage },
     { path: 'share', loadComponent: () => import('../src/app/features/share-target/share-target.page').then(m => m.ShareTargetPage) },

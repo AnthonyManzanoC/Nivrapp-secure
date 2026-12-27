@@ -18,6 +18,7 @@ import {
   ellipsisHorizontalOutline,
   enterOutline,
   gameControllerOutline,
+  lockClosedOutline,
   micOffOutline,
   micOutline,
   peopleOutline,
@@ -25,6 +26,7 @@ import {
   phonePortraitOutline,
   refreshOutline,
   searchOutline,
+  swapHorizontalOutline,
   videocamOffOutline,
   videocamOutline,
   volumeHighOutline,
@@ -40,6 +42,7 @@ import { TranslatePipe } from '../../core/pipes/translate.pipe';
 import { LocalizedDatePipe } from '../../core/pipes/localized-date.pipe';
 import { TranslateService } from '../../core/services/translate.service';
 import { MediaStreamDirective } from '../../shared/media-stream.directive';
+import { CallElapsedComponent } from './call-elapsed.component';
 import { CallGamePanelComponent } from '../../shared/call-game-panel.component';
 import { CallTranslationPanelComponent } from '../../shared/call-translation-panel.component';
 
@@ -63,7 +66,7 @@ interface VideoTile {
 @Component({
   selector: 'app-calls',
   standalone: true,
-  imports: [RouterLink, TransientNoticeDirective, LocalizedDatePipe, CommonModule, FormsModule, TranslatePipe, IonButton, IonContent, IonIcon, IonModal, IonSearchbar, IonToast, MediaStreamDirective, CallGamePanelComponent, CallTranslationPanelComponent],
+  imports: [CallElapsedComponent, RouterLink, TransientNoticeDirective, LocalizedDatePipe, CommonModule, FormsModule, TranslatePipe, IonButton, IonContent, IonIcon, IonModal, IonSearchbar, IonToast, MediaStreamDirective, CallGamePanelComponent, CallTranslationPanelComponent],
   templateUrl: './calls.page.html',
   styleUrls: ['./calls.page.scss', './call-controls.scss'],
 })
@@ -74,10 +77,12 @@ export class CallsPage {
   private readonly auth = inject(AuthService);
   private readonly zone = inject(NgZone);
   private readonly destroyRef = inject(DestroyRef);
-  private pageActive = true;
+  pageActive = true;
   private actionRevision = 0;
   private inviteCallId: string | null = null;
   private controlsFocused = false;
+  private micRequest: symbol | null = null;
+  get micBusy(): boolean { return this.micRequest !== null; }
   private observedCallScope = '';
   readonly historyFilter = signal<'all' | 'missed' | 'video'>('all');
   readonly historyLimit = signal(40);
@@ -92,6 +97,15 @@ export class CallsPage {
       ...Object.keys(call?.participantSessions ?? {}),
       ...this.calls.remoteEntries().map(([id]) => this.baseParticipantId(id)),
     ]);
+  });
+  readonly connectedCount = computed(() => {
+    const call = this.calls.activeCall();
+    const people = new Set([this.localParticipantId(), ...(call?.joinedParticipantIds ?? [])]);
+    for (const [id] of this.calls.remoteEntries()) {
+      const person = this.baseParticipantId(id);
+      if (person) people.add(person);
+    }
+    return people.size;
   });
   readonly callInviteContacts = computed(() => {
     const participants = this.currentParticipants();
@@ -155,6 +169,7 @@ export class CallsPage {
       ellipsisHorizontalOutline,
       enterOutline,
       gameControllerOutline,
+      lockClosedOutline,
       micOffOutline,
       micOutline,
       peopleOutline,
@@ -162,6 +177,7 @@ export class CallsPage {
       phonePortraitOutline,
       refreshOutline,
       searchOutline,
+      swapHorizontalOutline,
       videocamOffOutline,
       videocamOutline,
       volumeHighOutline,
@@ -232,6 +248,7 @@ export class CallsPage {
       this.observedCallScope = callScope;
       untracked(() => {
         this.actionRevision++;
+        this.micRequest = null;
         this.callBusyId = '';
         this.closeInviteModal();
         this.closeCallActions();
@@ -277,6 +294,23 @@ export class CallsPage {
     if (!this.calls.activeCall()) {
       this.resetIdleUi(true);
     }
+  }
+
+  async toggleMicrophone(): Promise<void> {
+    if (this.micBusy || !this.pageActive || !this.calls.activeCall() || !this.canControlLocalMedia()) return;
+    const request = Symbol();
+    this.micRequest = request;
+    this.revealCallChrome();
+    try {
+      await this.calls.toggleMute();
+    } finally {
+      if (this.micRequest === request) this.micRequest = null;
+    }
+  }
+
+  microphoneMuted(userId: string): boolean {
+    const id = this.baseParticipantId(userId);
+    return this.isLocalParticipant(id) ? this.calls.muted() : !!id && this.calls.remoteStates()[id]?.['muted'] === true;
   }
 
   async toggleSpeakerRoute(): Promise<void> {
@@ -672,7 +706,7 @@ export class CallsPage {
   activeCallTitle(call: CallSession): string {
     const conversation = this.conversationForCall(call);
     if (conversation) {
-      return this.calls.isGroupCall(call) ? `${this.tr('CALLS.GROUP_CALL', 'Llamada de Grupo')}: ${this.chat.conversationTitle(conversation)}` : this.chat.conversationTitle(conversation);
+      return this.chat.conversationTitle(conversation);
     }
     const labels = this.callParticipantIds(call).map((userId) => this.participantLabel(userId)).filter(Boolean);
     if (labels.length) {

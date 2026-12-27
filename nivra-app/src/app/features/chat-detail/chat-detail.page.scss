@@ -676,8 +676,8 @@ ion-popover.attachment-popover::part(content) {
 }
 
 .message.mine .view-once-tombstone {
-  color: rgba(244, 251, 247, .78);
-  background: rgba(0, 0, 0, .14);
+  color: inherit;
+  background: color-mix(in srgb, currentColor 6%, transparent);
 }
 
 .view-once-tombstone ion-icon {
@@ -946,7 +946,8 @@ ion-popover.attachment-popover::part(content) {
   font-size: 13px;
   line-height: 1.35;
   ion-icon, ion-spinner { flex: 0 0 18px; height: 18px; width: 18px; }
-  button { background: transparent; min-height: 44px; color: var(--ion-color-primary); font-weight: 600; }
+  span { min-width: 0; overflow-wrap: anywhere; }
+  button { flex: none; background: transparent; min-height: 44px; color: var(--ion-color-primary); font-weight: 650; }
 }
 
 .call-log-message {

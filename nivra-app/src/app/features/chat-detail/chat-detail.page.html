@@ -70,7 +70,7 @@
   @if (hasPendingMessages() && !threadHistory().deferred && !auth.deviceIdentityError() && !auth.deviceIdentityNeedsRelink()) {
     <app-history-local-check [state]="chat.localHistoryCheckState()" [compact]="true" (retry)="chat.checkLocalHistory()" />
   }
-  <app-history-sync-notice [showApprovals]="false" [compact]="true" [deferredTimeline]="threadHistory().deferred" [showWaiting]="threadHistory().deferred || chat.localHistoryCheckState() === 'idle' || !!auth.deviceIdentityError() || auth.deviceIdentityNeedsRelink()" [identityError]="!!auth.deviceIdentityError()" [needsRelink]="auth.deviceIdentityNeedsRelink()" (relinkRequested)="auth.relinkDevice()" (linkRequested)="openHistoryLink()" />
+  <app-history-sync-notice [showApprovals]="false" [compact]="true" [deferredTimeline]="threadHistory().deferred" [showWaiting]="showThreadHistoryNotice()" [identityError]="!!auth.deviceIdentityError()" [needsRelink]="auth.deviceIdentityNeedsRelink()" (relinkRequested)="auth.relinkDevice()" (linkRequested)="openHistoryLink()" />
   @if (searchOpen) {
     <section class="thread-search" role="search" (keydown.escape)="closeSearch()" [attr.aria-label]="'CHAT.SEARCH_CHAT' | translate:'Buscar en este chat'">
       <div class="thread-search-input">
@@ -172,13 +172,16 @@
         } @else if (message.decryptError) {
           @if (!messages()[messageIndex - 1]?.decryptError || showMessageDay(messageIndex)) {
             <div class="history-repair" role="status" [attr.id]="messageElementId(message.id)">
-              @if (threadLoading() || chat.localHistoryCheckState() === 'checking') {
+              @if (historyOffline()) {
+                <ion-icon name="time-outline" aria-hidden="true" />
+                <span>{{ 'HISTORY_LOCAL.OFFLINE_ROW' | translate:'Sin conexión. Se comprobará al volver.' }}</span>
+              } @else if (chat.selectedMessagesLoading() || chat.localHistoryCheckState() === 'checking') {
                 <ion-spinner name="crescent" aria-hidden="true" />
-                <span>Buscando la copia cifrada…</span>
+                <span>{{ 'HISTORY_LOCAL.CHECKING_ROW' | translate:'Buscando la copia cifrada…' }}</span>
               } @else {
                 <ion-icon name="lock-closed-outline" aria-hidden="true" />
-                <span>Falta una copia cifrada en este dispositivo.</span>
-                <button type="button" (click)="chat.checkLocalHistory()">{{ 'COMMON.RETRY' | translate:'Reintentar' }}</button>
+                <span>{{ 'HISTORY_LOCAL.PENDING_ROW' | translate:'Mensaje pendiente de descifrar' }}</span>
+                <button type="button" (click)="chat.checkLocalHistory(message.id)">{{ 'COMMON.RETRY' | translate:'Reintentar' }}</button>
               }
             </div>
           }
@@ -463,7 +466,7 @@
             <span class="avatar large">{{ conversation() ? chat.avatarLabel(conversation()!) : 'N' }}</span>
           }
           <h2>{{ conversation() ? chat.conversationTitle(conversation()!) : 'Nivra' }}</h2>
-          <p>{{ (threadHistory().deferred || chat.deviceHistory.state() !== 'idle' ? 'HISTORY_LOADING.NEW_DEVICE_READY' : 'CHAT.ENCRYPTED_READY') | translate:(threadHistory().deferred || chat.deviceHistory.state() !== 'idle' ? 'Ya puedes conversar. Vincula el historial para ver tus mensajes anteriores.' : 'Chat cifrado listo.') }}</p>
+          <p>{{ (threadHistory().deferred ? 'HISTORY_LOADING.NEW_DEVICE_READY' : 'CHAT.ENCRYPTED_READY') | translate:(threadHistory().deferred ? 'Ya puedes conversar. Vincula el historial para ver tus mensajes anteriores.' : 'Chat cifrado listo.') }}</p>
           </div>
         }
       }

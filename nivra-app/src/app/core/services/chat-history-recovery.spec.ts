@@ -23,7 +23,7 @@ describe('chat history recovery and loading continuity', () => {
       localHistoryCheckState: signal('idle'), historyRecoveryAutomaticAttempts: 0, lastHistoryRecoveryError: null,
       selectedConversationId: signal<string | null>('chat'), selectedConversationLoadId: 0,
       messagesByConversation: signal<any>({}), pendingHistoryEnvelopes: new Map(), removedHistoryMessageIds: new Set(),
-      conversationHistoryGenerations: new Map(),
+      conversationHistoryGenerations: new Map(), recoveredControlIds: new Set(), expiryTimers: new Map(),
       conversations: signal<any[]>([]), conversationPaging: signal({}),
       deviceHistory: { markHistoryReadable: jasmine.createSpy('readable'),
         markHistoryRecoveryIncomplete: jasmine.createSpy('incomplete'), requestHistory: jasmine.createSpy('requestHistory'), state: () => 'idle' },
@@ -75,6 +75,67 @@ describe('chat history recovery and loading continuity', () => {
     expect(service.messagesByConversation().chat).toEqual([live, text, photo]);
     expect(service.loadMessages).not.toHaveBeenCalled();
     expect(service.persistLocalMessage).not.toHaveBeenCalled();
+  });
+
+  it('keeps the readable copy across account and legacy device caches in either order', () => {
+    const service = harness();
+    const readable = message(), protectedRow = { ...readable, decryptError: true, payload: { type: 'system' } };
+    expect(service.uniqueMessages([readable, protectedRow])).toEqual([readable]);
+    expect(service.uniqueMessages([protectedRow, readable])).toEqual([readable]);
+  });
+
+  it('asks for a cache-only copy even when HTTP omits its envelope, forcing only the selected eligible row', async () => {
+    const service = harness();
+    const lookup = jasmine.createSpy('lookup');
+    service.accountArchive = { requestMissingCopy: lookup };
+    const protectedRow = { ...message(), decryptError: true };
+    service.messagesByConversation.set({
+      chat: [protectedRow, message('readable'), { ...protectedRow, id: 'once', deleteAfterRead: true },
+        { ...protectedRow, id: 'expired', expiresAt: '2000-01-01T00:00:00Z' }, { ...protectedRow, id: 'deleted' }],
+      other: [{ ...message('elsewhere', 'other'), decryptError: true }],
+    });
+    service.removedHistoryMessageIds.add('deleted');
+    await service.checkLocalHistory('old');
+    expect(lookup).toHaveBeenCalledWith('alice', 'alice-browser', 'old', true);
+    expect(lookup).toHaveBeenCalledWith('alice', 'alice-browser', 'elsewhere');
+    for (const id of ['elsewhere', 'once', 'expired', 'deleted', 'readable']) await service.checkLocalHistory(id);
+    expect(lookup.calls.allArgs().filter(args => args[3])).toEqual([['alice', 'alice-browser', 'old', true]]);
+    expect(lookup.calls.allArgs().every(args => ['old', 'elsewhere'].includes(args[2]))).toBeTrue();
+    expect(service.localHistoryCheckState()).toBe('unavailable');
+  });
+
+  it('rechecks an omitted row on socket reconnect and coalesces simultaneous wakes', fakeAsync(() => {
+    const service = harness(); useRealIngestion(service); enableAutomaticRecovery(service);
+    service.messagesByConversation.set({ chat: [{ ...message(), decryptError: true }] });
+    service.invalidateKeyDirectories = jasmine.createSpy();
+    service.resumeSoftSync = jasmine.createSpy().and.resolveTo();
+    void service.retryRecoveredHistory(); flushMicrotasks();
+    expect(service.localHistoryCheckState()).toBe('unavailable');
+    service.api.post.and.returnValue(of({ messages: [envelope('old')], deletedMessages: [] }));
+    void service.handleRealtimeConnected(); void service.handleRealtimeConnected(); tick(400); flushMicrotasks();
+    expect(service.api.post).toHaveBeenCalledTimes(2);
+    expect(service.messagesByConversation().chat[0].payload.text).toBe('Recovered old');
+    expect(service.localHistoryCheckState()).toBe('idle');
+    void service.handleRealtimeConnected(); tick(400); flushMicrotasks();
+    expect(service.api.post).toHaveBeenCalledTimes(2);
+  }));
+
+  it('removes the protected bubble when a recovered envelope proves to be an edit, retaining the delivery', async () => {
+    const service = harness(); useRealIngestion(service);
+    const placeholder = { ...message('edit'), decryptError: true };
+    service.messagesByConversation.set({ chat: [{ ...message('target'), senderUserId: 'peer' }, placeholder] });
+    service.pendingHistoryEnvelopes.set('edit', envelope('edit'));
+    service.decryptOwnRecipientPayload = async () => ({ type: 'edit', targetMessageId: 'target', newText: 'Revised' });
+    service.history = { accountKeysForUser: async () => ['alice'], removeProtectedPlaceholder: jasmine.createSpy().and.resolveTo(),
+      removeMessage: jasmine.createSpy() };
+    await service.retryRecoveredHistory();
+    expect(service.history.removeProtectedPlaceholder).toHaveBeenCalledWith('alice', 'chat', 'edit');
+    expect(service.history.removeMessage).not.toHaveBeenCalled();
+    service.upsertMessage(placeholder, { persist: false });
+    expect(service.messagesByConversation().chat.map((row: any) => row.payload.text)).toEqual(['Revised']);
+    expect(service.hasUnreadableHistory()).toBeFalse();
+    expect(service.api.post).not.toHaveBeenCalled();
+    expect(service.deviceHistory.markHistoryReadable).toHaveBeenCalledTimes(1);
   });
 
   it('automatically recovers cache-only history after an HTTP failure with no transfer or other device', fakeAsync(() => {
@@ -129,7 +190,7 @@ describe('chat history recovery and loading continuity', () => {
     const service = harness(); enableAutomaticRecovery(service);
     service.messagesByConversation.set({ chat: [{ ...message('old'), decryptError: true }] });
     service.api.post.and.returnValue(throwError(() => new HttpErrorResponse({ status: 403 })));
-    void service.retryRecoveredHistory(); flushMicrotasks(); tick(60_000);
+    void service.retryRecoveredHistory(); flushMicrotasks(); service.wakeHistoryRecovery(true); tick(60_000);
     expect(service.api.post).toHaveBeenCalledTimes(1); expect(service.localHistoryCheckState()).toBe('retryable');
   }));
 

@@ -28,7 +28,9 @@ describe('Unified call return bar',()=>{
     const page:HTMLElement=fixture.nativeElement;
     expect(page.querySelectorAll('.call-return-bar').length).toBe(1);
     expect(page.textContent).toContain('Ana');expect(page.textContent).toContain('Conectado');
+    expect(page.querySelector('[role="timer"]')?.getAttribute('aria-live')).toBe('off');
     calls.phase.set('connecting');calls.reconnecting.set(true);fixture.detectChanges();
+    expect(page.querySelector('[role="timer"]')).toBeNull();
     expect(page.textContent).toContain('Reconectando');
     const navigate=spyOn(TestBed.inject(Router),'navigate').and.resolveTo(true);
     (page.querySelector('.return-action') as HTMLButtonElement).click();

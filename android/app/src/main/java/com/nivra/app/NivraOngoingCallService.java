@@ -172,7 +172,7 @@ public final class NivraOngoingCallService extends Service {
             .putExtra("recipientUserId", userId)
             .putExtra("recipientDeviceId", deviceId)
             // A live call outlasts the incoming ring. Use a separate command
-            // and capability so its tap cannot inherit the 75-second expiry.
+            // and capability so its tap cannot inherit the incoming expiry.
             .putExtra("type", "ongoing-call")
             .putExtra("action", "open-ongoing-call")
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);

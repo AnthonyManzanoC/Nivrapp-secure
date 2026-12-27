@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Alpha-only shield and bolt for Android 13+ themed launcher icons. -->
+<!-- Alpha-only folded N for Android 13+ themed launcher icons. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-    <path android:pathData="M54 25 C45.5 25 37.5 28 31 33 L31 52 C31 65.5 38.3 76 54 83 C69.7 76 77 65.5 77 52 L77 33 C70.5 28 62.5 25 54 25 Z" android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="2.4" android:strokeLineJoin="round" />
-    <path android:pathData="M60 37.5 L43 57.8 L53.8 57.8 L48.8 71 L65.8 50.2 L55.4 50.2 L60 37.5 Z" android:fillColor="#FFFFFFFF" />
+    <path android:pathData="M32 75 L32 39 C32 32 41 29 46 35 L64 55 L76 68 C76 76 67 79 62 73 L44 53 L44 62 C44 66 42 69 39 71 L33 75 C32.5 75.4 32 75.4 32 75 Z" android:fillColor="#FFFFFFFF" />
+    <path android:pathData="M76 33 L76 68 C76 64 69 60 64 55 L64 46 C64 42 66 39 69 37 L75 33 C75.5 32.6 76 32.6 76 33 Z" android:fillColor="#FFFFFFFF" />
 </vector>

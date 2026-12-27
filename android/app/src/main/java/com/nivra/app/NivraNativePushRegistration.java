@@ -335,7 +335,14 @@ final class NivraNativePushRegistration {
         root.put("pendingIntent", data);
         write(context, root);
     }
-    static synchronized JSONObject pendingIntent(Context context) { return registry(context).optJSONObject("pendingIntent"); }
+    static synchronized JSONObject pendingIntent(Context context) {
+        JSONObject pending = registry(context).optJSONObject("pendingIntent");
+        if (pending == null || pending.optString("callId").isEmpty() || !NivraCallPushPolicy.isRingingType(pending.optString("type", null))) return pending;
+        long now = System.currentTimeMillis();
+        if (NivraCallPushPolicy.remainingRingTime(pending.optString("expiresAt"), now) == 0
+            || NivraCallPushPolicy.wasEnded(context, pending.optString("recipientUserId"), pending.optString("recipientDeviceId"), pending.optString("callId"), now)) return null;
+        return pending;
+    }
     static synchronized void clearPendingIntent(Context context, String expectedIntentId) throws Exception {
         JSONObject root = registry(context);
         JSONObject pending = root.optJSONObject("pendingIntent");
@@ -353,8 +360,8 @@ final class NivraNativePushRegistration {
             JSONObject account = find(root.optJSONArray("accounts"), user, device);
             if (account == null) return false;
             String type = intent.getStringExtra("type");
-            boolean ringing = type == null || type.replace('_', '-').equalsIgnoreCase("incoming-call") || "incomingcall".equalsIgnoreCase(type);
-            long now = System.currentTimeMillis(), expiry = now + (ringing ? 75_000 : 86_400_000);
+            boolean ringing = NivraCallPushPolicy.isRingingType(type);
+            long now = System.currentTimeMillis(), expiry = now + (ringing ? NivraCallPushPolicy.RING_WINDOW_MS : 86_400_000);
             String declared = intent.getStringExtra("expiresAt");
             if (ringing && declared != null && !declared.isEmpty()) expiry = Math.min(expiry, Long.parseLong(declared));
             if (expiry <= now) return false;
@@ -368,12 +375,17 @@ final class NivraNativePushRegistration {
             String key = NivraNotificationIntentPolicy.key(user, device, callId, intent.getAction() == null ? "" : intent.getAction(), intent.getStringExtra("action") == null ? "" : intent.getStringExtra("action"));
             JSONObject marker = markers.optJSONObject(key);
             String notificationEpoch = account.optString("notificationEpoch", account.optString("epoch"));
-            if (marker == null || !notificationEpoch.equals(marker.optString("epoch"))) {
-                if (markers.length() >= 96) return false;
+            if (marker == null || !notificationEpoch.equals(marker.optString("epoch")) || marker.optBoolean("ringing", ringing) != ringing) {
+                if (marker == null && markers.length() >= 96) return false;
                 marker = new JSONObject().put("token", java.util.UUID.randomUUID().toString()).put("expiresAt", expiry)
-                    .put("userId", user).put("deviceId", device).put("epoch", notificationEpoch);
+                    .put("userId", user).put("deviceId", device).put("epoch", notificationEpoch).put("ringing", ringing);
                 markers.put(key, marker); root.put("callIntentMarkers", markers); write(context, root);
+            } else if (ringing && expiry < marker.optLong("expiresAt")) {
+                marker.put("expiresAt", expiry);
+                write(context, root);
             }
+            // A duplicate push or a recreated Activity must never grant a fresh ring window.
+            if (ringing) intent.putExtra("expiresAt", Long.toString(Math.min(expiry, marker.getLong("expiresAt"))));
             intent.putExtra("nivraCallIntentMarker", marker.getString("token"));
             return true;
         } catch (Exception unavailable) { return false; }
@@ -390,7 +402,14 @@ final class NivraNativePushRegistration {
             JSONObject markers = root.optJSONObject("callIntentMarkers");
             String key = NivraNotificationIntentPolicy.key(user, device, callId, intent.getAction() == null ? "" : intent.getAction(), intent.getStringExtra("action") == null ? "" : intent.getStringExtra("action"));
             JSONObject marker = markers == null ? null : markers.optJSONObject(key);
-            return marker != null && account.optString("notificationEpoch", account.optString("epoch")).equals(marker.optString("epoch")) && NivraNotificationIntentPolicy.validMarker(marker.optString("token"), intent.getStringExtra("nivraCallIntentMarker"), marker.optLong("expiresAt"), System.currentTimeMillis());
+            boolean ringing = NivraCallPushPolicy.isRingingType(intent.getStringExtra("type"));
+            if (marker == null || marker.optBoolean("ringing", ringing) != ringing) return false;
+            if (ringing) {
+                long now = System.currentTimeMillis();
+                if (NivraCallPushPolicy.wasEnded(context, user, device, callId, now)
+                    || NivraCallPushPolicy.remainingRingTime(intent.getStringExtra("expiresAt"), now) == 0) return false;
+            }
+            return account.optString("notificationEpoch", account.optString("epoch")).equals(marker.optString("epoch")) && NivraNotificationIntentPolicy.validMarker(marker.optString("token"), intent.getStringExtra("nivraCallIntentMarker"), marker.optLong("expiresAt"), System.currentTimeMillis());
         } catch (Exception unavailable) { return false; }
     }
 

@@ -1,6 +1,7 @@
 import { DestroyRef, Injectable, NgZone, OnDestroy, computed, effect, inject, signal, untracked } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { callBandwidth } from './call-bandwidth';
+import { callRingDeadline, playLocalCue, type TonePhase } from './call-tone';
 import { Router } from '@angular/router';
 import { Capacitor } from '@capacitor/core';
 import type { Room, Track, AudioCaptureOptions, VideoCaptureOptions, DisconnectReason } from 'livekit-client';
@@ -79,7 +80,6 @@ interface LiveKitPublicationLike {
   track?: LiveKitTrackLike | null;
 }
 
-const CALL_RING_TIMEOUT_MS = 45_000;
 const VIDEO_UPGRADE_RESPONSE_TIMEOUT_MS = 30_000;
 const CALL_RECOVERY_HINT_KEY = 'nivra.callRecoveryHint';
 const TERMINAL_CALL_STATUSES = new Set(['Ended', 'Rejected', 'Cancelled', 'Canceled', 'Missed', 'Busy', 'Failed']);
@@ -150,11 +150,10 @@ export class CallsService implements OnDestroy {
   private groupEncryptionContext: GroupEncryptionContext | null = null;
   private readonly textDecoder = new TextDecoder();
   private ringTimeout: number | null = null;
-  private ringToneInterval: number | null = null;
-  private ringAudioContext: AudioContext | null = null;
-  private ringDestination: MediaStreamAudioDestinationNode | null = null;
+  private tone: { callId: string; phase: TonePhase; stop: () => void } | null = null;
   readonly ringToneStream = signal<MediaStream | null>(null);
-  private ringTonePhase: 'calling' | 'ringing' | 'connecting' | null = null;
+  private readonly silentCallId = signal('');
+  readonly ringSilenced = computed(() => !!this.silentCallId() && this.activeCall()?.id === this.silentCallId());
   private mediaUpgradeAwaitTimer: number | null = null;
   private outgoingVideoRequestId = '';
   private incomingVideoRequestId = '';
@@ -485,6 +484,11 @@ export class CallsService implements OnDestroy {
       }));
       const normalized = this.withGroupRoomMetadata(call, conversationId, groupCall);
       assertCurrent();
+      // The recipient can reject and end the call over SignalR before the
+      // HTTP start response reaches the caller. Never replay that invitation.
+      if (isTerminalCall(normalized) || (!groupCall && this.invitationClosed(normalized.id))) {
+        throw new Error('La llamada ya finalizó.');
+      }
       this.rememberGroupRoom(normalized);
       this.activeCall.set(normalized);
       this.phase.set('calling');
@@ -524,34 +528,26 @@ export class CallsService implements OnDestroy {
     if (!call || this.callActionInFlight || this.phase() !== 'ringing') {
       return;
     }
+    if (callRingDeadline(call.startedAt) <= Date.now()) {
+      await this.handleRingTimeout(call.id);
+      return;
+    }
     const isCurrent = this.currentCallGuard(call);
     this.callActionInFlight = true;
     this.clearRingTimeout();
-    this.stopRingingTone();
+    this.silenceRinging();
     try {
       this.error.set('');
       if (!await this.claimCall(call) || !isCurrent()) { return; }
       this.setConnectingPhase();
       this.clearRingTimeout();
       void this.nativeDevice.clearIncomingCall(call.id);
-      if (this.isGroupCall(call)) {
-        await this.connectLiveKitRoom(call);
+      const claimed = this.activeCall()!;
+      if (this.isGroupCall(claimed)) {
+        await this.connectLiveKitRoom(claimed);
         return;
       }
-      await Promise.all([this.loadIceConfiguration(), this.prepareMedia(call.type === 'Video')]);
-      if (!isCurrent()) return;
-      this.clearConnectionWatchdog();
-      this.setConnectingPhase();
-      await this.broadcastControl('camera', this.cameraOff() ? 'off' : 'on');
-      if (!isCurrent()) return;
-      await Promise.all(this.otherParticipantIds(call).map((userId) =>
-        this.sendCallSignal(call, userId, 'accepted', { accepted: true }).catch(() => undefined)));
-      if (!isCurrent()) return;
-      await this.establishCallPeers();
-      if (!isCurrent()) return;
-      await this.flushPendingCallSignals();
-      if (!isCurrent()) return;
-      this.scheduleConnectedUiReconcile(call.id);
+      await this.connectDirectAnswer(call);
     } catch (error) {
       if (isCurrent()) {
         if (this.reconcileHealthyConnection(call)) return;
@@ -565,6 +561,25 @@ export class CallsService implements OnDestroy {
     }
   }
 
+  private async connectDirectAnswer(call: CallSession, rejoined = false): Promise<void> {
+    const sameCall = this.currentCallGuard(call);
+    const current = () => sameCall() && !this.isGroupCall(this.activeCall());
+    await Promise.all([this.loadIceConfiguration(), this.prepareMedia(call.type === 'Video')]);
+    if (!current()) return;
+    this.clearConnectionWatchdog();
+    this.setConnectingPhase();
+    await this.broadcastControl('camera', this.cameraOff() ? 'off' : 'on');
+    if (!current()) return;
+    const response = rejoined ? { accepted: true, rejoined: true } : { accepted: true };
+    await Promise.all(this.otherParticipantIds(call).map((userId) =>
+      this.sendCallSignal(call, userId, 'accepted', response).catch(() => undefined)));
+    if (!current()) return;
+    await this.establishCallPeers();
+    if (!current()) return;
+    await this.flushPendingCallSignals();
+    if (current()) this.scheduleConnectedUiReconcile(call.id);
+  }
+
   async decline(replyId?: string): Promise<void> {
     const call = this.activeCall();
     if (!call || this.phase() !== 'ringing' || this.callActionInFlight) {
@@ -576,6 +591,7 @@ export class CallsService implements OnDestroy {
     const scope = this.callAccountScope();
     this.callActionInFlight = true;
     this.quickReplyBusy.set(Boolean(reply));
+    this.silenceRinging();
     try {
     if (this.isGroupCall(call) && this.phase() === 'ringing') {
       this.rememberDismissal(call.id);
@@ -756,18 +772,26 @@ export class CallsService implements OnDestroy {
   }
 
   private async rejoinCore(callId: string, incomingOnly: boolean): Promise<void> {
-    if (!callId || this.activeCall() || (incomingOnly && this.invitationClosed(callId))) {
+    if (!callId || this.activeCall() || this.callActionInFlight || (incomingOnly && this.invitationClosed(callId))) {
       return;
     }
     const session = this.auth.session();
     if (!session) return;
     const scope = this.callAccountScope();
     const generation = this.callGeneration;
-    const isCurrent = () => this.callAccountScope() === scope && this.callGeneration === generation
-      && (!incomingOnly || !this.invitationClosed(callId));
+    const isCurrent = () => this.callAccountScope() === scope && this.callGeneration === generation;
     const call = await firstValueFrom(this.api.get<CallSession>(`/calls/${encodeURIComponent(callId)}`));
-    if (!isCurrent() || this.activeCall() || call.id !== callId) return;
+    if (!isCurrent() || this.callActionInFlight || call.id !== callId || (incomingOnly && this.invitationClosed(callId))) return;
     if (incomingOnly && (call.initiatorUserId === session.user.id || !call.participantUserIds?.includes(session.user.id))) return;
+    // A native answer and the live invitation can race on a cold launch.
+    // Finish the action on that invitation, without claiming a second time.
+    if (this.activeCall()) {
+      if (incomingOnly && this.activeCall()?.id === callId && this.phase() === 'ringing') {
+        if (isTerminalCall(call) || this.ownedElsewhere(call)) await this.applyActiveCallUpdate(call);
+        else await this.accept();
+      }
+      return;
+    }
     if (isTerminalCall(call)) {
       this.addHistory(call);
       return;
@@ -777,44 +801,41 @@ export class CallsService implements OnDestroy {
       this.resumableCall.set(call);
       return;
     }
+    if (incomingOnly && this.discardExpiredInvitation(call)) return;
     let normalized = this.withGroupRoomMetadata(call, call.conversationId ?? null, this.isGroupCall(call));
-    if (!await this.claimCall(normalized, claimed => normalized = { ...normalized, ...claimed }) || !isCurrent()) { return; }
-    this.dismissedCallIds.delete(callId);
-    if (this.isGroupCall(normalized)) {
-      this.rememberGroupRoom(normalized);
-      this.activeCall.set(normalized);
-      this.setConnectingPhase();
-      this.clearRingTimeout();
-      this.addHistory(normalized);
-      try {
-        await this.connectLiveKitRoom(normalized);
-      } catch (error) {
-        if (!isCurrent() || this.activeCall()?.id !== normalized.id) return;
-        this.clearConnectionWatchdog();
-        this.phase.set('failed');
-        this.setConnectionError(error instanceof Error ? error.message : 'No se pudo entrar a la sala.');
-        throw error;
-      }
-      return;
+    this.callActionInFlight = true;
+    try {
+      if (!await this.claimCall(normalized, claimed => normalized = { ...normalized, ...claimed })) return;
+      if (!isCurrent() || this.activeCall() || (incomingOnly && this.invitationClosed(callId))) return;
+      await this.enterClaimedCall(normalized);
+    } finally {
+      if (isCurrent()) this.callActionInFlight = false;
     }
-    await this.loadIceConfiguration();
-    if (!isCurrent()) return;
-    const media = await this.prepareMedia(normalized.type === 'Video');
-    if (!isCurrent()) {
-      media.getTracks().forEach(track => { track.onended = null; track.stop(); });
-      if (this.localStream() === media) this.localStream.set(null);
-      return;
-    }
-    this.rememberGroupRoom(normalized);
-    this.activeCall.set(normalized);
+  }
+
+  private async enterClaimedCall(call: CallSession): Promise<void> {
+    // Expose the claimed call before awaiting media. A hangup or a remote
+    // cancellation must invalidate even a still-open permission prompt.
+    this.dismissedCallIds.delete(call.id);
+    this.rememberGroupRoom(call);
+    this.activeCall.set(call);
+    const current = this.currentCallGuard(call);
     this.setConnectingPhase();
     this.clearRingTimeout();
-    this.addHistory(normalized);
-    await Promise.all(this.otherParticipantIds(normalized).map((userId) =>
-      this.sendCallSignal(normalized, userId, 'accepted', { accepted: true, rejoined: true }).catch(() => undefined)));
-    await this.establishCallPeers();
-    await this.flushPendingCallSignals();
-    this.scheduleConnectedUiReconcile(normalized.id);
+    this.addHistory(call);
+    try {
+      if (this.isGroupCall(call)) {
+        await this.connectLiveKitRoom(call);
+        return;
+      }
+      await this.connectDirectAnswer(call, true);
+    } catch (error) {
+      if (!current() || this.reconcileHealthyConnection(call)) return;
+      this.clearConnectionWatchdog();
+      this.phase.set('failed');
+      this.setConnectionError(error instanceof Error ? error.message : 'No se pudo conectar la llamada.');
+      throw error;
+    }
   }
 
   async toggleMute(): Promise<void> {
@@ -1175,22 +1196,17 @@ export class CallsService implements OnDestroy {
       return;
     }
     this.callActionInFlight = true;
-    const session = this.auth.session();
+    const scope = this.callAccountScope(), generation = this.callGeneration;
+    const current = () => scope === this.callAccountScope() && generation === this.callGeneration;
     try {
       const fresh = await this.refreshActiveGroupRoom(room.conversationId);
-      if (!fresh || this.auth.session()?.user.id !== session?.user.id || this.auth.session()?.device.id !== session?.device.id) return;
-      const call = this.withGroupRoomMetadata(fresh.call, fresh.conversationId, true);
-      if (!await this.claimCall(call)) return;
-      if (this.auth.session()?.user.id !== session?.user.id || this.auth.session()?.device.id !== session?.device.id) return;
-      this.dismissedCallIds.delete(call.id);
-      this.rememberGroupRoom(call);
-      this.activeCall.set(call);
-      this.setConnectingPhase();
-      this.clearRingTimeout();
-      this.addHistory(call);
-      await this.connectLiveKitRoom(call);
+      if (!current() || this.activeCall() || fresh?.call.id !== room.call.id) return;
+      let call = this.withGroupRoomMetadata(fresh.call, fresh.conversationId, true);
+      if (!await this.claimCall(call, claimed => call = { ...call, ...claimed })) return;
+      if (!current() || this.activeCall() || this.activeGroupRoomForConversation(room.conversationId)?.call.id !== call.id) return;
+      await this.enterClaimedCall(call);
     } finally {
-      this.callActionInFlight = false;
+      if (current()) this.callActionInFlight = false;
     }
   }
 
@@ -2193,6 +2209,7 @@ export class CallsService implements OnDestroy {
       this.addHistory(normalized);
       return;
     }
+    if (this.discardExpiredInvitation(normalized)) return;
     if (this.callActionInFlight && !this.activeCall()) { this.addHistory(normalized); return; }
     if (this.activeCall() && this.activeCall()?.id !== normalized.id && this.phase() !== 'idle') {
       if (this.isGroupCall(normalized)) {
@@ -2212,6 +2229,10 @@ export class CallsService implements OnDestroy {
     if (this.phase() === 'ringing') {
       void this.nativeDevice.showIncomingCall({
         callId: normalized.id,
+        recipientUserId: currentUserId,
+        recipientDeviceId: this.currentDeviceId() ?? undefined,
+        expiresAt: String(callRingDeadline(normalized.startedAt)),
+        isGroup: this.isGroupCall(normalized),
         callerName: this.callTitle(normalized),
         callerUserId: normalized.initiatorUserId,
         callType: normalized.type,
@@ -2504,14 +2525,20 @@ export class CallsService implements OnDestroy {
   private async rejectIncomingCallById(callId: string): Promise<void> {
     const session = this.auth.session();
     const scope = this.callAccountScope();
-    if (!session) return;
+    const generation = this.callGeneration;
+    if (!session || this.callActionInFlight) return;
     const call = await firstValueFrom(this.api.get<CallSession>(`/calls/${encodeURIComponent(callId)}`)).catch(() => null);
-    if (this.callAccountScope() !== scope || this.activeCall()) return;
+    if (this.callAccountScope() !== scope || this.callGeneration !== generation || this.callActionInFlight) return;
     if (!call || call.id !== callId || this.invitationClosed(callId) || this.ownedElsewhere(call) ||
       call.initiatorUserId === session.user.id || !call.participantUserIds?.includes(session.user.id) || isTerminalCall(call) ||
       (!this.isGroupCall(call) && call.status !== 'Ringing')) {
       return;
     }
+    if (this.activeCall()) {
+      if (this.activeCall()?.id === callId && this.phase() === 'ringing') await this.decline();
+      return;
+    }
+    if (this.discardExpiredInvitation(call)) return;
     const normalized = this.withGroupRoomMetadata(call, call.conversationId ?? call.groupId ?? null, this.isGroupCall(call));
     this.activeCall.set(normalized);
     this.phase.set('ringing');
@@ -3982,6 +4009,7 @@ export class CallsService implements OnDestroy {
   private cleanup(options: { remember?: boolean; historyStatus?: string; preserveNativeCall?: boolean; returnToPrevious?:boolean } = {}): void {
     this.quickRepliesOpen.set(false);
     this.quickReplyBusy.set(false);
+    this.silentCallId.set('');
     this.callGeneration += 1;
     this.callActionInFlight = false;
     this.cancelRoomRecovery();
@@ -4325,68 +4353,53 @@ export class CallsService implements OnDestroy {
     return this.historyStore.accountKeysForUser(userId).catch(() => [userId]);
   }
 
-  private startRingingTone(phase: CallPhase): void {
-    if (!['calling', 'ringing', 'connecting'].includes(phase)) {
-      return;
-    }
-    const nextPhase = phase as 'calling' | 'ringing' | 'connecting';
-    if (this.ringToneInterval !== null && this.ringTonePhase === nextPhase) {
-      return;
-    }
+  silenceRinging(): void {
+    const callId = this.activeCall()?.id;
+    if (!callId || this.phase() !== 'ringing' || this.ringSilenced()) return;
+    this.silentCallId.set(callId);
     this.stopRingingTone();
-    this.ringTonePhase = nextPhase;
-    const playPulse = () => {
-      if (this.phase() !== nextPhase || !this.activeCall()) return;
-      try {
-        const AudioContextCtor = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-        if (!AudioContextCtor) {
-          return;
-        }
-        this.ringAudioContext ??= new AudioContextCtor();
-        const context = this.ringAudioContext;
-        if (!this.ringDestination) {
-          this.ringDestination = context.createMediaStreamDestination();
-          this.ringToneStream.set(this.ringDestination.stream);
-        }
-        void context.resume?.().catch(() => undefined);
-        const pattern = nextPhase === 'connecting'
-          ? [{ offset: 0, duration: .20, frequency: 523.25 }, { offset: .25, duration: .24, frequency: 659.25 }]
-          : nextPhase === 'calling'
-          ? [{ offset: 0, duration: .48, frequency: 420 }, { offset: .62, duration: .42, frequency: 420 }]
-          : [{ offset: 0, duration: .32, frequency: 720 }, { offset: .42, duration: .32, frequency: 860 }];
-        for (const pulse of pattern) {
-          const oscillator = context.createOscillator();
-          const gain = context.createGain();
-          const startAt = context.currentTime + pulse.offset;
-          oscillator.type = nextPhase === 'ringing' ? 'triangle' : 'sine';
-          oscillator.frequency.setValueAtTime(pulse.frequency, startAt);
-          gain.gain.setValueAtTime(0.0001, startAt);
-          gain.gain.exponentialRampToValueAtTime(nextPhase === 'connecting' ? 0.025 : nextPhase === 'calling' ? 0.042 : 0.052, startAt + 0.035);
-          gain.gain.exponentialRampToValueAtTime(0.0001, startAt + pulse.duration);
-          oscillator.connect(gain);
-          gain.connect(this.ringDestination);
-          oscillator.start(startAt);
-          oscillator.stop(startAt + pulse.duration + 0.02);
-        }
-      } catch {
-        // Browsers can block autoplay for incoming calls; the visual ringing state still works.
+    const userId = this.currentUserId();
+    const deviceId = this.currentDeviceId();
+    if (userId && deviceId) void this.nativeDevice.silenceIncomingCall?.(callId, { userId, deviceId });
+  }
+
+  private startRingingTone(phase: CallPhase): void {
+    const call = this.activeCall();
+    if (!call || this.phase() !== phase || this.reconnecting() ||
+        (phase !== 'calling' && phase !== 'ringing' && phase !== 'connecting')) return;
+    if (this.tone?.callId === call.id && this.tone.phase === phase) return;
+    this.stopRingingTone();
+    // Android's call channel owns the ringer, including DND and the system volume.
+    if (phase === 'ringing' && (this.ringSilenced() || Capacitor.getPlatform() === 'android')) return;
+    const deadline = phase === 'connecting' ? Date.now() + 20_000 : callRingDeadline(call.startedAt);
+    try {
+      const player = playLocalCue(phase, deadline, () => {
+        if (this.tone?.callId !== call.id || this.tone.phase !== phase) return;
+        this.tone = null;
+        this.ringToneStream.set(null);
+      });
+      if (player) {
+        this.tone = { callId: call.id, phase, stop: player.stop };
+        this.ringToneStream.set(player.stream);
       }
-    };
-    playPulse();
-    this.ringToneInterval = window.setInterval(playPulse, nextPhase === 'connecting' ? 3200 : nextPhase === 'calling' ? 2200 : 1800);
+    } catch {
+      // A blocked audio context must never prevent accepting a call.
+    }
   }
 
   private stopRingingTone(): void {
-    if (this.ringToneInterval !== null) {
-      window.clearInterval(this.ringToneInterval);
-      this.ringToneInterval = null;
-    }
-    void this.ringAudioContext?.close().catch(() => undefined);
-    this.ringAudioContext = null;
-    this.ringToneStream()?.getTracks().forEach(track => track.stop());
+    const previous = this.tone;
+    this.tone = null;
+    previous?.stop();
     this.ringToneStream.set(null);
-    this.ringDestination = null;
-    this.ringTonePhase = null;
+  }
+
+  private discardExpiredInvitation(call: CallSession): boolean {
+    const deadline = callRingDeadline(call.startedAt);
+    if (deadline > Date.now()) return false;
+    this.addHistory({ ...call, status: 'Missed', endedAt: new Date(deadline).toISOString() });
+    void this.nativeDevice.clearIncomingCall(call.id).catch(() => undefined);
+    return true;
   }
 
   private scheduleRingTimeout(call: CallSession): void {
@@ -4394,9 +4407,11 @@ export class CallsService implements OnDestroy {
     if (!call?.id || !this.isWaitingForAnswer()) {
       return;
     }
-    this.ringTimeout = window.setTimeout(() => {
-      void this.handleRingTimeout(call.id);
-    }, CALL_RING_TIMEOUT_MS);
+    const current = this.currentCallGuard(call);
+    const timer = window.setTimeout(() => {
+      if (current() && this.ringTimeout === timer) void this.handleRingTimeout(call.id);
+    }, Math.max(0, callRingDeadline(call.startedAt) - Date.now()));
+    this.ringTimeout = timer;
   }
 
   private clearRingTimeout(): void {
@@ -4444,16 +4459,21 @@ export class CallsService implements OnDestroy {
         endedAt: ended.endedAt || endedAt,
       };
       await this.recordCallSystemOnce(missedCall, 'missed-call');
-      this.addHistory(missedCall);
+      if (current()) this.addHistory(missedCall);
     } catch {
-      if (!current()) return;
+      // A live answer can beat a lost timeout acknowledgement. Marking it
+      // missed would also suppress every subsequent offer and ICE candidate.
+      if (!current() || !this.isWaitingForAnswer()) {
+        this.timedOutCallIds.delete(call.id);
+        return;
+      }
       const missedCall = {
         ...call,
         status: 'Missed',
         endedAt,
       };
       await this.recordCallSystemOnce(missedCall, 'missed-call');
-      this.addHistory(missedCall);
+      if (current() && this.isWaitingForAnswer()) this.addHistory(missedCall);
     } finally {
       if (current() && this.activeCall()?.id === callId && this.isWaitingForAnswer()) {
         this.cleanup({ remember: false });

@@ -197,7 +197,7 @@ public sealed class PushNotificationService(
                 ["callerUserId"] = callerUserId,
                 ["callerName"] = callerName,
                 ["callType"] = callType.ToString(),
-                ["expiresAt"] = DateTimeOffset.UtcNow.AddSeconds(75).ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture),
+                ["expiresAt"] = DateTimeOffset.UtcNow.Add(CallPushOutbox.InvitationLifetime).ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture),
                 ["conversationId"] = conversationId ?? "",
                 ["pushIntent"] = "wake_call",
                 ["silent"] = "1",
@@ -398,9 +398,16 @@ public sealed class PushNotificationService(
             var sessions = db.Sessions.Where(session => session.UserId == userId && session.RevokedAt == null && session.ExpiresAt > now);
             destinations = destinations.Where(token => sessions.Any(session => session.DeviceId == token.DeviceId));
             if (pushType == "incoming_call" && data.TryGetValue("conversationId", out var conversationId) &&
-                !string.IsNullOrEmpty(conversationId) && await db.Conversations.AnyAsync(conversation => conversation.Id == conversationId &&
-                    conversation.Type == ConversationType.Group && !conversation.Participants.Any(participant =>
-                        participant.UserId == userId && participant.RemovedAt == null), cancellationToken)) return true;
+                !string.IsNullOrEmpty(conversationId))
+            {
+                // Reuse the membership check so even a cold phone can present the correct actions.
+                var groupMembership = await db.Conversations
+                    .Where(c => c.Id == conversationId && c.Type == ConversationType.Group)
+                    .Select(c => (bool?)c.Participants.Any(p => p.UserId == userId && p.RemovedAt == null))
+                    .FirstOrDefaultAsync(cancellationToken);
+                if (groupMembership == false) return true;
+                if (groupMembership == true) data["isGroup"] = "1";
+            }
         }
         var tokens = await destinations.AsNoTracking().ToListAsync(cancellationToken);
         if (tokens.Count == 0)

@@ -414,25 +414,7 @@ export class LocalHistoryService {
     if (!accountKey || !message?.conversationId || !message.id) {
       return;
     }
-    const sqlite = await this.openNativeSqlite();
-    if (sqlite) {
-      await this.sqlitePutMessage(sqlite, accountKey, message);
-      return;
-    }
-    const db = await this.open();
-    if (!db) {
-      return;
-    }
-    const { payload, ...rest } = message;
-    const record: StoredChatMessage = {
-      ...rest,
-      key: this.messageStorageKey(accountKey, message.conversationId, message.id),
-      accountKey,
-      payloadEnvelope: await this.encryptPayload(accountKey, payload),
-      expiresAtMs: message.expiresAt ? Date.parse(message.expiresAt) || null : null,
-      openedAtMs: null,
-    };
-    await db.transaction(LOCAL_MESSAGE_STORE, 'readwrite').objectStore(LOCAL_MESSAGE_STORE).put(record);
+    await this.writeMessages(accountKey, [message], () => true, false, false);
   }
 
   async outboxMessages(accountKey: string): Promise<ChatMessageVm[]> {
@@ -462,7 +444,7 @@ export class LocalHistoryService {
     await this.writeMessages(accountKey, messages, isCurrent, true);
   }
 
-  private async writeMessages(accountKey: string, messages: ChatMessageVm[], isCurrent: () => boolean, preserveLive: boolean): Promise<void> {
+  private async writeMessages(accountKey: string, messages: ChatMessageVm[], isCurrent: () => boolean, preserveLive: boolean, notify = true): Promise<void> {
     if (!accountKey || !messages.length) {
       return;
     }
@@ -472,7 +454,7 @@ export class LocalHistoryService {
         if (!isCurrent()) throw new Error('El historial cambió durante la escritura.');
         await this.sqlitePutMessage(sqlite, accountKey, message, isCurrent, preserveLive);
       }
-      if (isCurrent()) this.messagesStored$.next({ accountKey, messages });
+      if (notify && isCurrent()) this.messagesStored$.next({ accountKey, messages });
       return;
     }
     const db = await this.open();
@@ -492,14 +474,19 @@ export class LocalHistoryService {
       return record;
     }));
     if (!isCurrent()) throw new Error('El historial cambió durante la escritura.');
+    // A placeholder may finish encrypting after a linked session supplied the
+    // readable row. Keep the comparison and write in the same transaction.
+    const readable = records.some(record => record.decryptError)
+      ? new Set(records.filter(record => !record.decryptError).map(record => record.key)) : undefined;
     const transaction = db.transaction(LOCAL_MESSAGE_STORE, 'readwrite');
     const store = transaction.objectStore(LOCAL_MESSAGE_STORE);
     await Promise.all(records.map(async record => {
-      const existing = preserveLive ? await store.get(record.key) as StoredChatMessage | undefined : undefined;
+      if (record.decryptError && readable?.has(record.key)) return;
+      const existing = preserveLive || record.decryptError ? await store.get(record.key) as StoredChatMessage | undefined : undefined;
       if (!existing || existing.decryptError === true) await store.put(record);
     }));
     await transaction.done;
-    if (isCurrent()) this.messagesStored$.next({ accountKey, messages });
+    if (notify && isCurrent()) this.messagesStored$.next({ accountKey, messages });
   }
 
   async conversations(accountKey: string): Promise<Conversation[]> {
@@ -789,6 +776,27 @@ export class LocalHistoryService {
     await db.transaction(LOCAL_STORY_STORE, 'readwrite')
       .objectStore(LOCAL_STORY_STORE)
       .delete(this.storyStorageKey(accountKey, storyId));
+  }
+
+  /** Resolving a reaction or edit removes its error marker, never its authenticated receipt. */
+  async removeProtectedPlaceholder(accountKey: string, conversationId: string, messageId: string): Promise<void> {
+    if (!accountKey || !conversationId || !messageId || conversationId.startsWith('ratchet-receipt:')) return;
+    const key = this.messageStorageKey(accountKey, conversationId, messageId);
+    const sqlite = await this.openNativeSqlite();
+    if (sqlite) {
+      await sqlite.run("DELETE FROM local_messages WHERE key = ? AND account_key = ? AND conversation_id = ? AND id = ? AND json_extract(record_json, '$.decryptError') = 1",
+        [key, accountKey, conversationId, messageId]);
+      return;
+    }
+    const db = await this.open();
+    if (!db) return;
+    const tx = db.transaction(LOCAL_MESSAGE_STORE, 'readwrite');
+    const store = tx.objectStore(LOCAL_MESSAGE_STORE);
+    const row = await store.get(key) as StoredChatMessage | undefined;
+    if (row?.decryptError === true && row.id === messageId && row.conversationId === conversationId && row.accountKey === accountKey) {
+      await store.delete(key);
+    }
+    await tx.done;
   }
 
   async removeMessage(accountKey: string, conversationId: string, messageId: string): Promise<void> {
@@ -1579,6 +1587,7 @@ export class LocalHistoryService {
     if (!message?.conversationId || !message.id) {
       return;
     }
+    preserveLive ||= message.decryptError === true;
     const { payload, ...rest } = message;
     const record: StoredChatMessage = {
       ...rest,

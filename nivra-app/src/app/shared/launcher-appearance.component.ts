@@ -3,9 +3,7 @@ import { IonIcon, IonSpinner } from '@ionic/angular/standalone';
 import { addIcons } from 'ionicons';
 import { checkmarkOutline, personCircleOutline } from 'ionicons/icons';
 import { TranslatePipe } from '../core/pipes/translate.pipe';
-import { LAUNCHER_ICON_IDS, LauncherAppearanceService } from '../core/services/launcher-appearance.service';
-
-type LauncherIconId = (typeof LAUNCHER_ICON_IDS)[number];
+import { LauncherIconId, LauncherAppearanceService } from '../core/services/launcher-appearance.service';
 
 @Component({
   selector: 'app-launcher-appearance',
@@ -19,11 +17,11 @@ export class LauncherAppearanceComponent {
   readonly pendingIcon = signal<LauncherIconId | null>(null);
   readonly saved = signal(false);
   readonly localError = signal(false);
-  readonly options: ReadonlyArray<{ id: LauncherIconId; key: string; fallback: string }> = [
-    { id: 'original', key: 'LAUNCHER_ACCOUNT.ORIGINAL', fallback: 'Original' },
-    { id: 'emerald', key: 'LAUNCHER_ACCOUNT.EMERALD', fallback: 'Esmeralda' },
-    { id: 'ivory', key: 'LAUNCHER_ACCOUNT.IVORY', fallback: 'Marfil' },
-  ];
+  readonly options = [
+    { id: 'original', key: 'LAUNCHER.ORIGINAL', fallback: 'Original', description: 'N en verde menta sobre un fondo verde oscuro.' },
+    { id: 'emerald', key: 'LAUNCHER.EMERALD', fallback: 'Esmeralda', description: 'N blanca sobre un fondo verde esmeralda.' },
+    { id: 'ivory', key: 'LAUNCHER.IVORY', fallback: 'Marfil', description: 'N verde sobre un fondo marfil.' },
+  ] as const satisfies ReadonlyArray<{ id: LauncherIconId; key: string; fallback: string; description: string }>;
   private destroyed = false;
   private accountSequence = 0;
 

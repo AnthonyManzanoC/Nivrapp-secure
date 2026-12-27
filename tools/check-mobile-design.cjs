@@ -410,6 +410,18 @@ async function main() {
     await waitFor("!!document.querySelector('.game-invitation')");
     await evaluate("document.querySelector('.preview-controls').style.display='none'");
     await capture('desktop-game-invitation');
+    for (const [width, theme] of [[390, 'light'], [320, 'dark']]) {
+      await viewport(width, 760, true);
+      await call('Page.navigate', {url: base + '/preview/launcher?theme=' + theme});
+      await waitFor("document.querySelectorAll('.launcher-option img').length===3 && [...document.querySelectorAll('.launcher-option img')].every(i=>i.naturalWidth>0)");
+      await evaluate("document.querySelector('.preview-controls').style.display='none'");
+      for (const i of [2, 3, 1]) {
+        await tap('.launcher-option:nth-child(' + i + ')');
+        await waitFor("document.querySelectorAll('.launcher-option[aria-pressed=true]').length===1 && document.querySelector('.launcher-option:nth-child(" + i + ")').getAttribute('aria-pressed')==='true'");
+      }
+      assert(await evaluate("[...document.querySelectorAll('.launcher-option')].every(b=>{const r=b.getBoundingClientRect();return r.width>=44&&r.height>=44&&r.left>=0&&r.right<=innerWidth})"), 'launcher color choices fit narrow phones');
+      await capture('mobile-launcher-' + theme);
+    }
     await waitFor("!document.querySelector('preview-invitation p[role=status]')?.textContent.trim()");
     await viewport(390,844,true);
     await call('Page.navigate',{url:base+'/app/chats?theme=light&incoming=voice'});
@@ -417,6 +429,10 @@ async function main() {
     await evaluate("document.querySelector('.preview-controls').style.display='none'");
     assert.equal(await evaluate("getComputedStyle(document.querySelector('.incoming-call-card h2')).color"),'rgb(242, 251, 247)','incoming caller remains readable with the light theme');
     await capture('mobile-incoming-voice');
+    await tap('.quiet-ring');
+    await waitFor("document.querySelector('.quiet-ring')?.disabled && !!document.querySelector('.incoming-call-card.quiet')");
+    assert.equal(await evaluate("document.querySelector('.incoming-action.accept').disabled"), false, 'a silent invitation can still be answered');
+    assert.ok(await evaluate("document.querySelector('.app-stage').inert"), 'underlying chat controls are inactive while ringing');
     await tap('.reply-call-toggle');
     await waitFor("document.querySelectorAll('.call-quick-replies button').length===3");
     await capture('mobile-call-quick-replies');
@@ -480,6 +496,27 @@ async function main() {
     await waitFor("!!document.querySelector('.voice-connected')");
     await evaluate("document.querySelector('.preview-controls').style.display='none'");
     await capture('mobile-active-voice');
+    for (const [width, height, mobile] of [[360, 740, true], [1366, 768, false]]) {
+      await viewport(width, height, mobile);
+      for (const mode of ['group-voice', 'group-video']) {
+        await call('Page.navigate', { url: base + '/preview/calls?theme=dark&mode=' + mode });
+        const video = mode === 'group-video';
+        const tile = video ? '.gallery-tile' : '.voice-connected';
+        await waitFor("document.querySelectorAll('" + tile + "').length === " + (video ? 4 : 3));
+        await evaluate("document.querySelector('.preview-controls').style.display='none'");
+        assert(await evaluate("document.querySelector('.active-call-heading').textContent.includes('4')"), 'the local participant counts once');
+        assert.equal(await evaluate("document.querySelectorAll('" + tile + " .mic-state').length"), 1, 'only one participant has muted');
+        assert(await evaluate("[...document.querySelectorAll('" + tile + "')].every(element => { const box = element.getBoundingClientRect();return box.width > 0 && box.left >= 0 && box.right <= innerWidth && box.bottom <= document.querySelector('.call-controls').getBoundingClientRect().top + 1 })"), 'gallery stays above the control bar');
+        await capture((mobile ? 'mobile-' : 'desktop-') + mode);
+        if (video) {
+          await tap('.gallery-tile:nth-child(2)');
+          await waitFor("!!document.querySelector('.pinned-main')");
+          await tap('.pinned-main');
+          await waitFor("document.querySelectorAll('.gallery-tile').length === 4");
+        }
+      }
+    }
+    await viewport(390,844,true);
     await call('Page.navigate',{url:base+'/preview/calls?theme=dark&mode=video'});
     await waitFor("!!document.querySelector('.direct-video')");
     await evaluate("document.querySelector('.preview-controls').style.display='none'");

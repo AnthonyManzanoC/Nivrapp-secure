@@ -253,7 +253,7 @@ Check(jobs.Length == 2 && jobs.All(item => item.RecipientUserId != "alice"), "ca
 Check(db.Entry(outboxCall).State == EntityState.Added && jobs.All(item => db.Entry(item).State == EntityState.Added), "call and durable wakeups participate in the same database SaveChanges transaction");
 var job = jobs.Single(item => item.RecipientUserId == "bob");
 var started = outboxCall.StartedAt;
-Check(job.ExpiresAt == started.AddSeconds(75), "retrying a wakeup cannot extend the original invitation lifetime");
+Check(job.ExpiresAt == started.AddSeconds(45), "retrying a wakeup cannot extend the original invitation lifetime");
 Check(CallPushOutbox.ShouldSend(outboxCall, job, started), "an unanswered callee receives a timely wakeup");
 Check(!CallPushOutbox.ShouldSend(null, job, started) && !CallPushOutbox.ShouldSend(outboxCall, job, job.ExpiresAt), "missing or expired invitations cannot trigger a delayed ring");
 outboxCall.Status = CallStatus.Failed;
@@ -280,7 +280,7 @@ Check(!CallPushOutbox.ShouldSend(outboxCall, job, started), "an acknowledged inv
 job.CompletedAt = null; job.NextAttemptAt = started.AddSeconds(2);
 Check(!ready(job), "transient failures respect their retry delay"); job.NextAttemptAt = started;
 Check(CallPushOutbox.RetryDelay(1) < CallPushOutbox.RetryDelay(3) && CallPushOutbox.RetryDelay(100) <= TimeSpan.FromSeconds(15), "wakeup retries use bounded exponential backoff");
-Check(CallPushOutbox.ShouldExpire(outboxCall, started.AddSeconds(75)) && !CallPushOutbox.ShouldExpire(outboxCall, started.AddSeconds(74)), "the server closes orphaned ringing only after its invitation deadline");
+Check(CallPushOutbox.ShouldExpire(outboxCall, started.AddSeconds(45)) && !CallPushOutbox.ShouldExpire(outboxCall, started.AddSeconds(44)), "the server closes orphaned ringing only after its invitation deadline");
 Check(!CallPushOutbox.ShouldExpire(outboxCall, started.AddSeconds(90), isGroup: true), "a lone participant may keep a group call room open");
 outboxCall.ParticipantSessions["bob"] = new("phone-b", "session-b");
 Check(!CallPushOutbox.ShouldExpire(outboxCall, started.AddSeconds(90)), "an answer claim wins a race against the server ringing expiry");

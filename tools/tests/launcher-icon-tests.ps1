@@ -55,7 +55,7 @@ foreach ($relative in @('drawable-v24\ic_launcher_foreground.xml', 'drawable\ic_
     Assert-Icon ($vector.vector.GetAttribute('viewportWidth', $AndroidNs) -eq '108' -and $vector.vector.GetAttribute('viewportHeight', $AndroidNs) -eq '108') "Wrong adaptive layer canvas: $relative"
 }
 [xml]$monochrome = [System.IO.File]::ReadAllText((Join-Path $Res 'drawable\ic_launcher_monochrome.xml'))
-Assert-Icon (@($monochrome.vector.path).Count -eq 2) 'The themed mark must preserve both shield and bolt.'
+Assert-Icon (@($monochrome.vector.path).Count -eq 2) 'The themed mark must preserve both halves of the N.'
 foreach ($path in $monochrome.vector.path) {
     foreach ($attribute in @('fillColor', 'strokeColor')) {
         if ($path.HasAttribute($attribute, $AndroidNs)) {

@@ -215,6 +215,75 @@ public class IncomingCallExperienceInstrumentedTest {
         }
     }
 
+    @Test public void openingTheSameInvitationTwiceDoesNotExtendTheFirstDeadline() throws Exception {
+        Intent intent = incoming("Voice", false);
+        String original = intent.getStringExtra("expiresAt");
+        assertTrue(Long.parseLong(original) <= System.currentTimeMillis() + 45_000);
+        Intent duplicate = new Intent(intent).putExtra("expiresAt", Long.toString(System.currentTimeMillis() + 120_000));
+        assertTrue(NivraNativePushRegistration.signCallIntent(context, duplicate));
+        assertEquals(original, duplicate.getStringExtra("expiresAt"));
+        assertFalse(NivraNativePushRegistration.acceptsCallIntent(context,
+            new Intent(intent).putExtra("expiresAt", Long.toString(System.currentTimeMillis() - 1))));
+    }
+
+    @Test public void silencedGroupVideoCanStillBeAnsweredUntilItEnds() throws Exception {
+        Intent intent = incoming("Video", false).putExtra("isGroup", "true");
+        String id = intent.getStringExtra("callId");
+        try (ActivityScenario<NivraIncomingCallActivity> scenario = ActivityScenario.launch(intent)) {
+            scenario.onActivity(activity -> {
+                View root = activity.getWindow().getDecorView();
+                assertTrue(contains(root, "VIDEOLLAMADA GRUPAL ENTRANTE"));
+                int key = android.view.KeyEvent.KEYCODE_VOLUME_DOWN;
+                assertTrue(activity.onKeyDown(key, new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, key)));
+                assertTrue(contains(root, "Timbre silenciado"));
+                assertTrue(contains(root, "Aceptar video"));
+                assertTrue(contains(root, "Rechazar"));
+                assertFalse(activity.isFinishing());
+            });
+            long now = System.currentTimeMillis();
+            assertTrue(NivraCallPushPolicy.isSilenced(context, user, device, id, now));
+            assertFalse(NivraCallPushPolicy.isSilenced(context, user, "other", id, now));
+            assertFalse(NivraCallPushPolicy.wasEnded(context, user, device, id, now));
+            Intent answer = new Intent(intent).setAction(NivraNativePlugin.ACTION_CALL_ANSWER);
+            assertTrue(NivraNativePushRegistration.signCallIntent(context, answer));
+            assertTrue(NivraNativePlugin.handleCallIntent(context, answer));
+            assertNotNull(NivraNativePushRegistration.pendingIntent(context));
+            NivraNativePlugin.clearIncomingCallNotification(context, id, user, device);
+            assertNull(NivraNativePushRegistration.pendingIntent(context));
+            assertFalse(NivraNativePlugin.handleCallIntent(context, answer));
+            assertFalse(NivraNativePushRegistration.acceptsCallIntent(context, intent));
+        }
+    }
+
+    @Test public void answeringElsewhereBlocksLateIncomingPushAndTapButPreservesHistory() throws Exception {
+        Intent request = incoming("Video", false);
+        String id = request.getStringExtra("callId");
+        class Receiver extends NivraMessagingService {
+            void attach(Context application) { attachBaseContext(application); }
+        }
+        Receiver service = new Receiver();
+        service.attach(context);
+        for (String winner : new String[] { device, "other-device" }) {
+            service.onMessageReceived(new RemoteMessage.Builder("synthetic-recipient")
+                .addData("type", "call_answered_elsewhere").addData("callId", id)
+                .addData("recipientUserId", user).addData("recipientDeviceId", device)
+                .addData("answeredByDeviceId", winner).build());
+            assertEquals(device.equals(winner), NivraNativePushRegistration.acceptsCallIntent(context, request));
+        }
+        long now = System.currentTimeMillis();
+        Map<String, String> late = new HashMap<>();
+        late.put("recipientUserId", user);
+        late.put("recipientDeviceId", device);
+        late.put("callId", id);
+        late.put("expiresAt", Long.toString(now + 50_000));
+        assertEquals(0, NivraCallPushPolicy.currentRingDeadline(context, late, now, now));
+        Intent history = new Intent(request).setAction("com.nivra.app.OPEN_PUSH")
+            .putExtra("type", "missed_call").putExtra("action", "tap");
+        assertTrue(NivraNativePushRegistration.signCallIntent(context, history));
+        assertTrue(NivraNativePlugin.handleCallIntent(context, history));
+        assertEquals("missed_call", NivraNativePushRegistration.pendingIntent(context).optString("type"));
+    }
+
     @Test public void persistedCancellationRemainsScopedAfterActivityStops() throws Exception {
         Intent intent=incoming("Voice",false);
         Map<String,String> scope=new HashMap<>();scope.put("recipientUserId",user);scope.put("recipientDeviceId",device);

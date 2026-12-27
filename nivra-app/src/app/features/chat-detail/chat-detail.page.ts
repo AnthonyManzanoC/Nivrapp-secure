@@ -480,6 +480,9 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   readonly messages = computed(() => this.displayedMessages());
   readonly hasReadableMessages = computed(() => this.messages().some(message => !message.decryptError));
   readonly hasPendingMessages = computed(() => this.messages().some(message => message.decryptError));
+  readonly historyOffline = computed(() => this.performanceMode.offline());
+  readonly showThreadHistoryNotice = computed(() => !!this.auth.deviceIdentityError() || this.auth.deviceIdentityNeedsRelink()
+    || this.threadHistory().deferred || (this.hasPendingMessages() && this.chat.localHistoryCheckState() === 'idle'));
   private voiceRecorder: MediaRecorder | null = null;
   private voiceStream: MediaStream | null = null;
   private voiceChunks: Blob[] = [];

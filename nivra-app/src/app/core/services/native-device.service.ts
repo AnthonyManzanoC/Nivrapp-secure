@@ -144,10 +144,15 @@ export interface NivraNativePlugin {
   showIncomingCall(options: {
     callId: string;
     callerName: string;
+    expiresAt?: string;
+    isGroup?: boolean;
+    recipientUserId?: string;
+    recipientDeviceId?: string;
     callerUserId?: string;
     callType?: string;
     conversationId?: string;
   }): Promise<void>;
+  silenceIncomingCall(options: { callId: string; recipientUserId: string; recipientDeviceId: string }): Promise<void>;
   clearIncomingCall(options: { callId: string; recipientUserId?: string; recipientDeviceId?: string }): Promise<void>;
   clearConversationNotifications(options: { conversationId: string; userId: string; deviceId: string }): Promise<void>;
   getPendingShareIntent(): Promise<PendingShareResponse>;
@@ -298,6 +303,10 @@ export class NativeDeviceService {
   async showIncomingCall(options: {
     callId: string;
     callerName: string;
+    expiresAt?: string;
+    isGroup?: boolean;
+    recipientUserId?: string;
+    recipientDeviceId?: string;
     callerUserId?: string;
     callType?: string;
     conversationId?: string;
@@ -306,6 +315,11 @@ export class NativeDeviceService {
       return;
     }
     await NivraNative.showIncomingCall(options).catch(() => undefined);
+  }
+
+  async silenceIncomingCall(callId: string, scope: { userId: string; deviceId: string }): Promise<void> {
+    if (Capacitor.getPlatform() !== 'android' || !callId) return;
+    await NivraNative.silenceIncomingCall({ callId, recipientUserId: scope.userId, recipientDeviceId: scope.deviceId }).catch(() => undefined);
   }
 
   async clearIncomingCall(callId: string | null | undefined, scope?: { userId: string; deviceId: string }): Promise<void> {
