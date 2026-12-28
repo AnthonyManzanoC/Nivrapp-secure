@@ -234,6 +234,43 @@ describe('AppComponent', () => {
     }
   });
 
+  it('keeps the outgoing workspace detached until the public route has actually arrived', () => {
+    const fixture = TestBed.createComponent(AppComponent);
+    const app = fixture.componentInstance as any;
+    const navigation = signal<object | null>({ id: 8 });
+    spyOn(app.router, 'currentNavigation').and.callFake(() => navigation());
+    const navigate = spyOn(app.router, 'navigateByUrl').and.resolveTo(true);
+    app.currentUrl.set('/app/chats/old?from=push');
+    fixture.detectChanges();
+    expect(app.accountView.ready()).toBeTrue();
+    expect(fixture.nativeElement.querySelector('ion-router-outlet')).toBeNull();
+    expect(fixture.nativeElement.querySelector('.account-transition [role=status]')).toBeTruthy();
+    expect(fixture.nativeElement.querySelector('.account-transition button')).toBeNull();
+    app.retryExit();
+    expect(navigate).not.toHaveBeenCalled();
+    navigation.set(null);
+    fixture.detectChanges();
+    fixture.nativeElement.querySelector('.account-transition button').click();
+    expect(navigate).toHaveBeenCalledOnceWith('/welcome', { replaceUrl: true });
+    app.currentUrl.set('/auth');
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('.account-transition')).toBeNull();
+    expect(fixture.nativeElement.querySelector('ion-router-outlet')).toBeTruthy();
+    fixture.destroy();
+  });
+
+  it('retries the add-account form without restarting sign-out or losing the return account', () => {
+    const app = TestBed.createComponent(AppComponent).componentInstance as any;
+    const navigate = spyOn(app.router, 'navigateByUrl').and.resolveTo(true);
+    const logout = spyOn(app.auth, 'logout');
+    app.auth.addingAccount.set(true);
+    app.currentUrl.set('/app/account');
+    app.retryExit();
+    expect(navigate).toHaveBeenCalledOnceWith('/auth', { replaceUrl: true });
+    expect(logout).not.toHaveBeenCalled();
+    app.auth.addingAccount.set(false);
+  });
+
   it('makes routed content inert while locked and restores it after unlocking', () => {
     const fixture = TestBed.createComponent(AppComponent);
     fixture.detectChanges();

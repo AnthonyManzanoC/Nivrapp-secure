@@ -34,6 +34,8 @@
 }
 .profile-form {
   gap:20px;
+  align-items:start;
+  > label { min-width:0; align-content:start; }
   > label:not(.switch-line):not(.toggle-row) { display:grid; gap:8px; color:var(--nivra-text); }
   > label > span { font-size:13px; font-weight:650; color:var(--nivra-soft); }
   ion-input,ion-textarea { --background:var(--nivra-panel-2); --border-radius:14px; --padding-start:14px; --padding-end:14px; --highlight-color-focused:var(--nivra-brand); border-radius:14px; }
@@ -51,7 +53,7 @@
 .nivra-id-profile-tag ion-icon { font-size: 15px; }
 .alias-inspiration { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .alias-inspiration small { flex: 1 1 180px; color: var(--nivra-muted); line-height: 1.5; }
-.alias-inspiration button { min-height: 36px; }
+.alias-inspiration button { min-height: 40px; color:var(--nivra-brand-2); background:color-mix(in srgb,var(--nivra-brand) 12%,transparent); }
 .profile-draft-tag { display: inline-flex; align-items: center; gap: 6px; border-radius: 20px; padding: 5px 9px; color: var(--nivra-brand-2); background: color-mix(in srgb, var(--nivra-brand) 10%, transparent); font-size: 12px; }
 .profile-draft-tag.pending { color: var(--nivra-text); background: color-mix(in srgb, var(--nivra-text) 8%, transparent); }
 .profile-draft-tag ion-spinner { width: 13px; height: 13px; }

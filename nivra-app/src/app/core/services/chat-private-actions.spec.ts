@@ -159,6 +159,8 @@ describe('protected chats guard central message actions', () => {
 
   it('anchors a scheduled expiry only after recipient encryption is ready and before its HTTP request', async () => {
     const h = harness(); h.grant.set('private');
+    h.service.api.post.and.returnValue(of({ id: 'sent', senderUserId: 'alice', senderDeviceId: 'phone',
+      conversationId: 'private', clientMessageId: 'scheduled-stable' }));
     const sealed = deferred<any[]>(), started = deferred();
     h.service.encryptedRecipients.and.callFake(() => { started.resolve(); return sealed.promise; });
     const expiry = new Date(Date.now() + 3600000).toISOString();
@@ -171,6 +173,41 @@ describe('protected chats guard central message actions', () => {
     expect(prepare).toHaveBeenCalledTimes(1);
     expect(h.service.api.post.calls.mostRecent().args[1].expiresAt).toBe(expiry);
     expect(h.service.api.post.calls.mostRecent().args[1].clientMessageId).toBe('scheduled-stable');
+  });
+
+  it('reconciles a lost HTTP response only with the original device, chat and exact committed ID', async () => {
+    const h = harness(); h.grant.set('private');
+    const entry = { mine: true, conversationId: 'private', clientMessageId: 'retry-1', senderUserId: 'alice', senderDeviceId: 'phone',
+      payload: { type: 'text', text: 'Original', __nivraOutbox: 'private metadata' } };
+    const message = { ...entry, id: 'saved', recipients: [{ userId: 'alice', deviceId: 'phone' }] };
+    const confirmSent = jasmine.createSpy().and.resolveTo();
+    h.service.ratchet = { confirmSent };
+    h.service.api.post.and.returnValues(of({ messageId: 'saved' }), of({ messages: [message] }));
+    expect(await h.service.recoverQueuedSend(entry)).toBeTrue();
+    expect(h.service.api.post.calls.allArgs()).toEqual([
+      ['/messages/sent-status', { conversationId: 'private', clientMessageId: 'retry-1' }],
+      ['/messages/history-recovery', { messageIds: ['saved'] }],
+    ]);
+    expect(confirmSent).toHaveBeenCalledOnceWith(message, { type: 'text', text: 'Original' }, jasmine.any(Function));
+    expect(h.service.ingestLocalSent).toHaveBeenCalledTimes(1);
+    h.service.api.post.and.returnValues(of({ messageId: 'saved' }), of({ messages: [{ ...message, senderDeviceId: 'other' }] }));
+    await expectAsync(h.service.recoverQueuedSend(entry)).toBeRejectedWith(jasmine.objectContaining({ code: 'send_confirmation_pending' }));
+    expect(confirmSent).toHaveBeenCalledTimes(1);
+    expect(await h.service.recoverQueuedSend({ ...entry, deleteAfterRead: true })).toBeFalse();
+    h.grant.set(null);
+    expect(await h.service.recoverQueuedSend(entry)).toBeFalse();
+    expect(h.service.api.post).toHaveBeenCalledTimes(4);
+  });
+
+  it('retains the queue when the local confirmation fails after a committed send', async () => {
+    const h = harness(); h.grant.set('private');
+    h.service.ratchet = { isEnvelope: () => true, confirmed: async () => null, confirmSent: jasmine.createSpy().and.rejectWith(Error('disk')) };
+    h.service.api.post.and.returnValue(of({ id: 'committed', senderUserId: 'alice', senderDeviceId: 'phone',
+      conversationId: 'private', clientMessageId: 'durable' }));
+    await expectAsync(h.service.sendPayload(h.conversation, h.message.payload, 'Text', null,
+      { queueManaged: true, clientMessageId: 'durable' })).toBeRejectedWith(jasmine.objectContaining({ code: 'send_confirmation_pending', retryable: true }));
+    expect(h.service.api.post).toHaveBeenCalledTimes(1);
+    expect(h.service.ingestLocalSent).not.toHaveBeenCalled();
   });
 
   it('does not transmit a scheduled message if the chat relocks while its deadline is being persisted', async () => {

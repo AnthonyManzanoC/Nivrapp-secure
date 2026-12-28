@@ -336,6 +336,7 @@ export class SignalrService implements OnDestroy {
     };
     [
       'message.received',
+      'message.available',
       'account.historyUpdated',
       'message.receipt',
       'sync_read_receipts',
@@ -422,6 +423,7 @@ export class SignalrService implements OnDestroy {
   private unbind(connection: HubConnection): void {
     [
       'message.received',
+      'message.available',
       'account.historyUpdated',
       'message.receipt',
       'sync_read_receipts',

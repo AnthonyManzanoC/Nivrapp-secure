@@ -39,6 +39,46 @@ describe('Account profile editing experience', () => {
   });
   afterEach(() => page.ngOnDestroy());
 
+  it('saves an inspired alias on a nameless ID account, preserving simultaneous changes on another session', async () => {
+    const user = { ...owner().user, alias: 'sombra-magica-4577', displayName: null, isPrivateAccount: true, nivraNumber: '619622786' };
+    session.set({ ...owner(), user });
+    await page.reload();
+    page.suggestAlias();
+    const alias = page.alias;
+    page.aliasStatus = 'available';
+    account.updateProfile.and.resolveTo({ ...user, alias, bio: 'Desde el móvil' });
+    await page.saveProfile();
+    expect(account.updateProfile).toHaveBeenCalledOnceWith({ alias });
+    expect(page.bio).toBe('Desde el móvil');
+    expect(page.alias).toBe(alias);
+    expect(page.hasProfileChanges()).toBeFalse();
+    expect(session().user.nivraNumber).toBe('619622786');
+  });
+
+  it('retries the unsaved patch, not a profile reload, after a network failure', async () => {
+    const loads = account.load.calls.count();
+    account.updateProfile.and.rejectWith({ status: 0 });
+    page.displayName = 'Lucía';
+    await page.saveProfile();
+    expect(page.profileError).toContain('conexión');
+    account.updateProfile.and.resolveTo({ ...owner().user, displayName: 'Lucía' });
+    await page.retryProfile();
+    expect(account.updateProfile.calls.allArgs()).toEqual([[{ displayName: 'Lucía' }], [{ displayName: 'Lucía' }]]);
+    expect(account.load.calls.count()).toBe(loads);
+    expect(page.hasProfileChanges()).toBeFalse();
+  });
+
+  it('retains the draft and withdraws availability when a competing profile claims the alias', async () => {
+    page.aliasChanged('brisa.suave73');
+    page.aliasStatus = 'available';
+    account.updateProfile.and.rejectWith({ status: 409, error: { code: 'alias_taken' } });
+    await page.saveProfile();
+    expect(page.aliasStatus).toBe('taken');
+    expect(page.alias).toBe('brisa.suave73');
+    expect(page.hasProfileChanges()).toBeTrue();
+    expect(page.canSaveProfile()).toBeFalse();
+  });
+
   it('does not remove the photo while a profile save or load is in progress', () => {
     page.profilePhotoDataUrl = 'data:image/jpeg;base64,b2xk';
     page.saving = true;

@@ -48,7 +48,7 @@ import { NetworkPolicyService } from './network-policy.service';
 import { ForegroundSyncRecovery, isRecoverableSyncError } from './foreground-sync-recovery';
 import { uniqueCallSummaries, validatedCallSummary } from './call-summary.helpers';
 import { identityDisplayName, isNivraIdAccount } from '../utils/nivra-identity';
-import { TextOutboxService } from './text-outbox.service';
+import { QueuedText, TextOutboxService } from './text-outbox.service';
 import { ViewOnceOpenOutboxService, ViewOnceOpenRecord } from './view-once-open-outbox.service';
 import { RatchetMessagingService, RatchetTarget } from './ratchet-messaging.service';
 import { ratchetTransport } from './ratchet-runtime';
@@ -179,6 +179,10 @@ export class ChatService implements OnDestroy {
   private readonly pendingDeviceRetries = new Set<string>();
   private deviceRetryTimer?: number;
   private readonly pendingHistoryEnvelopes = new Map<string, MessageResponse>();
+  private readonly linkedMessageHints = new Map<string, { conversationId: string; revision: number }>();
+  private readonly recentLiveMessageIds = new Set<string>();
+  private linkedHintTimer?: number;
+  private linkedHintRunning = false;
   private readonly recoveredControlIds = new Set<string>();
   private readonly removedHistoryMessageIds = new Set<string>();
   private readonly conversationHistoryGenerations = new Map<string, number>();
@@ -306,7 +310,8 @@ export class ChatService implements OnDestroy {
     }, entry => {
       const conversation = this.conversations().find(row => row.id === entry.conversationId);
       if (conversation) entry.payload = this.normalizeOutgoingPayload(conversation, entry.payload);
-    },entry=>this.ratchet.discardPending(entry.conversationId,entry.clientMessageId!));
+    }, entry => this.ratchet.discardPending(entry.conversationId, entry.clientMessageId!),
+    entry => this.recoverQueuedSend(entry));
     this.deviceHistory.recovered$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(() => {
       void this.retryRecoveredHistory();
     });
@@ -331,6 +336,12 @@ export class ChatService implements OnDestroy {
       }
     });
     this.signalr.events$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe((event) => {
+      if (event.type === 'message.available') {
+        const hint = event.payload as { conversationId?: unknown; messageId?: unknown } | null;
+        if (typeof hint?.messageId === 'string' && typeof hint.conversationId === 'string') {
+          this.queueLinkedMessages(hint.conversationId, [hint.messageId]);
+        }
+      }
       if (event.type === 'message.received' && this.auth.session()) {
         const context = this.captureSendContext();
         const message = event.payload as MessageResponse;
@@ -752,7 +763,7 @@ export class ChatService implements OnDestroy {
       void this.refreshPresenceForConversations().catch(() => undefined);
       const firstBootstrap = !this.hasBootstrappedSession;
       this.hasBootstrappedSession = true;
-      if (firstBootstrap && !this.auth.isFirstUseOfNewAccount?.()) this.scheduleCatchup(context, generation);
+      if (firstBootstrap && (messages.length || !this.auth.isFirstUseOfNewAccount?.())) this.scheduleCatchup(context, generation);
       void this.refreshAccountReadState().catch(() => undefined);
       this.syncError.set('');
       this.lastSyncedAt.set(Date.now());
@@ -1366,6 +1377,46 @@ export class ChatService implements OnDestroy {
     }
   }
 
+  private async recoverQueuedSend(entry: QueuedText): Promise<boolean> {
+    if (!entry.clientMessageId || entry.deleteAfterRead || !entry.mine) return false;
+    const context = this.captureSendContext();
+    if (entry.senderUserId !== context.userId || entry.senderDeviceId !== context.deviceId) return false;
+    const conversationId = entry.conversationId;
+    const generation = this.historyGeneration(conversationId);
+    const available = () => this.isSendContextCurrent(context) && generation === this.historyGeneration(conversationId)
+      && !this.isConversationBlocked(conversationId) && !this.privateChats.isLocked(conversationId)
+      && !this.privateChats.appLock?.isContentLocked?.() && !this.isExpiredMessage(entry);
+    if (!available()) return false;
+    let status: { messageId?: string } | null;
+    try {
+      status = await firstValueFrom(this.api.post<{ messageId?: string } | null>('/messages/sent-status',
+        { conversationId, clientMessageId: entry.clientMessageId }).pipe(timeout(8000)));
+    } catch (error) {
+      // Older API nodes lack this optional route. The regular send continues
+      // with its original idempotency key, never with a new message identity.
+      if ([404, 405].includes((error as HttpErrorResponse)?.status)) return false;
+      throw error;
+    }
+    if (!available() || !status?.messageId || typeof status.messageId !== 'string' || status.messageId.length > 64) return false;
+    try {
+      const recovered = await firstValueFrom(this.api.post<MessageHistoryRecoveryResponse>('/messages/history-recovery',
+        { messageIds: [status.messageId] }).pipe(timeout(this.chatReadTimeoutMs())));
+      const message = recovered.messages.find(row => row.id === status!.messageId && row.conversationId === conversationId
+        && row.clientMessageId === entry.clientMessageId && row.senderUserId === context.userId && row.senderDeviceId === context.deviceId
+        && !row.deleteAfterRead && (!row.expiresAt || Date.parse(row.expiresAt) > Date.now())
+        && row.recipients.some(target => target.userId === context.userId && target.deviceId === context.deviceId));
+      if (!message || !available()) throw new Error('La copia cambió durante la comprobación.');
+      const { __nivraOutbox: _binding, ...payload } = entry.payload;
+      await this.ratchet.confirmSent(message, payload, available);
+      if (available()) await this.ingestLocalSent(message, payload);
+      return true;
+    } catch (error) {
+      this.assertSendContext(context);
+      if ([401, 403, 429].includes((error as HttpErrorResponse)?.status)) throw error;
+      throw Object.assign(new Error('Falta sincronizar la confirmación de envío.'), { retryable: true, code: 'send_confirmation_pending' });
+    }
+  }
+
   async sendPayload(
     conversation: Conversation,
     payload: ChatPayload,
@@ -1456,8 +1507,21 @@ export class ChatService implements OnDestroy {
       response = await firstValueFrom(this.api.post<MessageResponse>(endpoint, request));
     }
     this.assertSendContext(context);
-    await this.ratchet?.confirmSent(response, outgoingPayload,
-      () => this.isSendContextCurrent(context) && historyGeneration === this.historyGeneration(conversation.id));
+    const exactConfirmation = response?.id && response.conversationId === conversation.id && response.clientMessageId === clientMessageId
+      && response.senderUserId === context.userId && response.senderDeviceId === context.deviceId;
+    if (options.queueManaged && !exactConfirmation) {
+      throw Object.assign(new Error('La respuesta no confirma este envío.'), { retryable: true, status: 0 });
+    }
+    try {
+      await this.ratchet?.confirmSent(response, outgoingPayload,
+        () => this.isSendContextCurrent(context) && historyGeneration === this.historyGeneration(conversation.id));
+    } catch (error) {
+      this.assertSendContext(context);
+      if (!options.queueManaged || !exactConfirmation) throw error;
+      // A local persistence failure after a successful POST is not a rejection.
+      // Keep the encrypted original until the device can record the exact receipt.
+      throw Object.assign(new Error('Falta sincronizar la confirmación de envío.'), { retryable: true, code: 'send_confirmation_pending' });
+    }
     this.assertSendContext(context);
     if (historyGeneration !== this.historyGeneration(conversation.id)
       || !internalSummary && this.privateChats?.isLocked(conversation.id)) return response;
@@ -2408,6 +2472,86 @@ export class ChatService implements OnDestroy {
     this.reconcileHistoryReadability();
   }
 
+  // Sibling devices can receive a read event or a commit hint before the
+  // encrypted packet. Give real-time delivery a head start, then repair just
+  // the missing IDs without changing the continuous scan's cursor.
+  private queueLinkedMessages(conversationId: string, ids: string[]): void {
+    if (!this.linkedMessageHints || !conversationId || conversationId.length > 64
+        || !this.auth.session() || this.privateChats?.appLock?.isContentLocked?.()
+        || this.privateChats?.isLocked?.(conversationId)) return;
+    const revision = this.historyGeneration(conversationId);
+    for (const id of ids) {
+      if (!id || id.length > 64 || id !== id.trim() || this.removedHistoryMessageIds?.has(id) || this.recentLiveMessageIds?.has(id)) continue;
+      if (this.linkedMessageHints.size >= 500) {
+        this.networkRecovery?.wake();
+        break;
+      }
+      this.linkedMessageHints.set(id, { conversationId, revision });
+    }
+    this.scheduleLinkedMessages();
+  }
+
+  private scheduleLinkedMessages(): void {
+    if (!this.linkedMessageHints.size || this.linkedHintTimer !== undefined || this.linkedHintRunning) return;
+    const context = this.captureSendContext();
+    const generation = this.messageLoadGeneration;
+    const current = () => generation === this.messageLoadGeneration && this.isSendContextCurrent(context);
+    this.linkedHintTimer = window.setTimeout(() => {
+      this.linkedHintTimer = undefined;
+      if (!current()) return;
+      this.linkedHintRunning = true;
+      void this.recoverLinkedMessages(context, current).catch(() => {
+        if (current()) this.networkRecovery?.wake();
+      }).finally(() => {
+        if (!current()) return;
+        this.linkedHintRunning = false;
+        this.scheduleLinkedMessages();
+      });
+    }, 350);
+  }
+
+  private async recoverLinkedMessages(context: ChatSendContext, current: () => boolean): Promise<void> {
+    const gaps = new Map<string, string>();
+    const timeline = this.messagesByConversation();
+    for (const [id, hint] of this.linkedMessageHints) {
+      this.linkedMessageHints.delete(id);
+      if (this.historyGeneration(hint.conversationId) !== hint.revision || this.removedHistoryMessageIds.has(id)
+          || this.privateChats?.isLocked?.(hint.conversationId) || this.recoveredControlIds?.has(id)) continue;
+      const row = timeline[hint.conversationId]?.find(message => message.id === id);
+      if (row && (!row.decryptError || row.deleteAfterRead || this.isExpiredMessage(row))) continue;
+      gaps.set(id, hint.conversationId);
+      if (gaps.size === 100) break;
+    }
+    if (!gaps.size || this.privateChats?.appLock?.isContentLocked?.()) return;
+    const envelopes = await this.fetchHistoryBatch([...gaps.keys()], gaps, context, current);
+    if (!current() || !envelopes.length) return;
+    if (envelopes.some(row => !this.conversations().some(chat => chat.id === row.conversationId))) this.networkRecovery?.wake();
+    await this.ackDelivered(envelopes);
+  }
+
+  private async fetchHistoryBatch(batch: string[], expected: ReadonlyMap<string, string>, context: ChatSendContext,
+      current: () => boolean): Promise<MessageResponse[]> {
+    const requested = new Set(batch);
+    const historyGenerations = new Map(this.conversationHistoryGenerations);
+    const response = await firstValueFrom(this.api.post<MessageHistoryRecoveryResponse>('/messages/history-recovery', {
+      messageIds: batch,
+    }).pipe(timeout(this.chatReadTimeoutMs())));
+    if (!current() || this.privateChats?.appLock?.isContentLocked?.()) return [];
+    if (!Array.isArray(response?.messages) || !Array.isArray(response.deletedMessages)) throw new Error('No se pudo comprobar la respuesta del historial.');
+    const eligible = (id: string, conversationId: string) => requested.has(id) && expected.get(id) === conversationId
+      && this.historyGeneration(conversationId) === (historyGenerations.get(conversationId) ?? 0)
+      && !this.privateChats?.isLocked?.(conversationId);
+    for (const deleted of response.deletedMessages) {
+      const tombstone = deleted as { messageId?: unknown; conversationId?: unknown } | null;
+      if (typeof tombstone?.messageId === 'string' && typeof tombstone.conversationId === 'string'
+          && eligible(tombstone.messageId, tombstone.conversationId)) this.applyMessageDeleted(deleted);
+    }
+    const envelopes = response.messages.filter(message => eligible(message.id, message.conversationId)
+      && !this.removedHistoryMessageIds?.has(message.id));
+    await this.ingestMessageBatch(envelopes, false, context, historyGenerations);
+    return envelopes;
+  }
+
   private async ingestMessage(message: MessageResponse, markDelivered: boolean, historyGeneration = this.historyGeneration(message.conversationId)): Promise<boolean> {
     if (this.discardHistoryEnvelope(message, historyGeneration)) return true;
     const current = this.auth.session();
@@ -2443,10 +2587,10 @@ export class ChatService implements OnDestroy {
           payload = { type: 'system', title: 'Historial protegido', text: 'Este mensaje aún no se pudo abrir con las llaves disponibles.' };
         }
       }
-    } else if (message.senderUserId === current.user.id) {
-      payload = { type: 'system', text: 'Mensaje enviado desde otro dispositivo.' };
     } else {
-      payload = { type: 'system', text: 'Paquete cifrado no disponible para este dispositivo.' };
+      // A receipt-only envelope must not shadow a later archive import.
+      decryptError = true;
+      payload = { type: 'system', title: 'Historial protegido' };
     }
     if (!this.isSendContextCurrent(ingestContext)) return false;
     if (this.discardHistoryEnvelope(message, historyGeneration)) return true;
@@ -2468,6 +2612,11 @@ export class ChatService implements OnDestroy {
       const validated = validatedCallSummary(message.clientMessageId, payload, message.conversationId);
       if (!validated) return false;
       payload = validated;
+      if (markDelivered && this.recentLiveMessageIds) {
+        this.recentLiveMessageIds.add(message.id);
+        if (this.recentLiveMessageIds.size > 512) this.recentLiveMessageIds.delete(this.recentLiveMessageIds.values().next().value!);
+        this.linkedMessageHints?.delete(message.id);
+      }
     }
 
     let vm: ChatMessageVm = {
@@ -2671,23 +2820,7 @@ export class ChatService implements OnDestroy {
           const unresolvedIds = [...unresolved.keys()];
           for (let index = 0; index < unresolvedIds.length; index += 100) {
             const batch = unresolvedIds.slice(index, index + 100);
-            const requested = new Set(batch);
-            const historyGenerations = new Map(this.conversationHistoryGenerations);
-            const response = await firstValueFrom(this.api.post<MessageHistoryRecoveryResponse>('/messages/history-recovery', {
-              messageIds: batch,
-            }).pipe(timeout(this.chatReadTimeoutMs())));
-            if (!current()) return;
-            if (!Array.isArray(response?.messages) || !Array.isArray(response.deletedMessages)) throw new Error('No se pudo comprobar la respuesta del historial.');
-            for (const deleted of response.deletedMessages) {
-              const tombstone = deleted as { messageId?: unknown; conversationId?: unknown } | null;
-              if (!tombstone || typeof tombstone.messageId !== 'string' || typeof tombstone.conversationId !== 'string'
-                || !requested.has(tombstone.messageId) || unresolved.get(tombstone.messageId) !== tombstone.conversationId
-                || this.historyGeneration(tombstone.conversationId) !== (historyGenerations.get(tombstone.conversationId) ?? 0)) continue;
-              this.applyMessageDeleted(deleted);
-            }
-            const envelopes = response.messages.filter(message => requested.has(message.id)
-              && unresolved.get(message.id) === message.conversationId);
-            await this.ingestMessageBatch(envelopes, false, context, historyGenerations);
+            await this.fetchHistoryBatch(batch, unresolved, context, current);
             if (!current()) return;
           }
           const unreadable = this.hasUnreadableHistory();
@@ -3974,6 +4107,9 @@ export class ChatService implements OnDestroy {
       messageId, conversationId: event.conversationId!, userId: current.user.id,
       deviceId: event.sourceDeviceId || current.device.id, at, opened: opened.has(messageId),
     })));
+    if (event.sourceDeviceId !== current.device.id) {
+      this.queueLinkedMessages(event.conversationId, ids.filter(id => !opened.has(id)));
+    }
   }
 
   private async refreshAccountReadState(conversationId?: string): Promise<void> {
@@ -5117,6 +5253,11 @@ export class ChatService implements OnDestroy {
   }
 
   private resetRefreshState(): void {
+    this.recentLiveMessageIds?.clear();
+    this.linkedMessageHints?.clear();
+    if (this.linkedHintTimer !== undefined) window.clearTimeout(this.linkedHintTimer);
+    this.linkedHintTimer = undefined;
+    this.linkedHintRunning = false;
     this.liveIndexChanges?.clear();
     this.recoveredControlIds?.clear();
     if (this.deviceRetryTimer !== undefined) window.clearTimeout(this.deviceRetryTimer);

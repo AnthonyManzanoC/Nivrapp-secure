@@ -94,6 +94,10 @@ export class AppComponent {
   protected readonly desktopUpdates = inject(DesktopUpdateService);
   private readonly launcherAppearance = inject(LauncherAppearanceService);
   private readonly currentUrl = signal(this.router.url);
+  // A scope change detaches the outlet for one frame. A lazy public route may
+  // need longer, so never remount the previous chat shell with an empty session.
+  readonly leavingWorkspace = computed(() => !this.auth.session() && /^\/app(?:[/?#;]|$)/.test(this.currentUrl()));
+  readonly canRetryExit = computed(() => this.leavingWorkspace() && !this.router.currentNavigation());
   private readonly foreground = signal(document.visibilityState !== 'hidden');
   private readonly windowFocused = signal(document.hasFocus());
   private readonly dismissedWebVersion = signal<string | null>(null);
@@ -295,6 +299,14 @@ export class AppComponent {
 
   dismissWebUpdate(role?: string): void {
     if (role === 'cancel' || role === 'timeout') this.dismissedWebVersion.set(this.webLaunch.availableVersion());
+  }
+
+  retryExit(): void {
+    if (!this.canRetryExit()) return;
+    // Navigation alone is safe to retry. Never revoke the session twice or
+    // discard the saved return account while opening the add-account form.
+    const target = this.auth.addingAccount() ? '/auth' : '/welcome';
+    void this.router.navigateByUrl(target, { replaceUrl: true }).catch(() => undefined);
   }
 
   private canPresentDailyLaunch(url: string): boolean {

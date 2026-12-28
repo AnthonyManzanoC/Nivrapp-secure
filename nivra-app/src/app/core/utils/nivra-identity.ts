@@ -28,12 +28,17 @@ export function identityDisplayName(profile: IdentityProfile | null | undefined,
   return profile?.phone?.trim() || profile?.alias?.trim() || fallback;
 }
 
-const aliasPlaces = ['luna', 'bruma', 'nube', 'eco', 'aura', 'orbe', 'noche', 'bosque', 'cielo', 'mar'];
-const aliasMoods = ['azul', 'lunar', 'libre', 'polar', 'dorado', 'secreto', 'sereno', 'suave', 'claro', 'oculto'];
+const femininePlaces = ['luna', 'bruma', 'nube', 'aura', 'noche', 'brisa', 'sombra', 'isla', 'selva', 'ola', 'roca', 'flor'];
+const aliasPlaces = [...femininePlaces, 'eco', 'sol', 'bosque', 'cielo', 'mar', 'rio', 'valle', 'faro', 'lago', 'rayo', 'viento', 'monte'];
+const aliasMoods = ['azul', 'lunar', 'libre', 'polar', 'dorado', 'secreto', 'sereno', 'suave', 'claro', 'oculto', 'magico', 'verde', 'feliz', 'noble', 'vivo', 'brillante'];
 
 // This is a draft suggestion, never a password or an automatically saved alias.
 // The regular server availability check still owns uniqueness.
-export function suggestNivraAlias(): string {
+export function suggestNivraAlias(previous = ''): string {
   const values = crypto.getRandomValues(new Uint32Array(3));
-  return `${aliasPlaces[values[0] % aliasPlaces.length]}.${aliasMoods[values[1] % aliasMoods.length]}${10 + values[2] % 90}`;
+  let index = values[0] % aliasPlaces.length;
+  if (previous.startsWith(aliasPlaces[index] + '.')) index = (index + 1) % aliasPlaces.length;
+  const mood = aliasMoods[values[1] % aliasMoods.length];
+  const adjective = index < femininePlaces.length ? mood.replace(/o$/, 'a') : mood;
+  return `${aliasPlaces[index]}.${adjective}${10 + values[2] % 90}`;
 }

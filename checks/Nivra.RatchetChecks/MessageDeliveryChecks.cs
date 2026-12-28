@@ -78,6 +78,24 @@ public static class MessageDeliveryChecks
             Check(sent.StatusCode==HttpStatusCode.Created,"real hybrid message sends with one ready device per participant while older linked devices remain offline");
             messageId=(await sent.Content.ReadFromJsonAsync<MessageResponse>(json))!.Id;
         }
+        const string statusPath="/messages/sent-status";
+        var lookup=new MessageSentStatusRequest(chatId,frame.ClientMessageId);
+        using(var status=await Post("alice-hybrid",statusPath,lookup))
+        {
+            var body=await status.Content.ReadFromJsonAsync<JsonElement>(json);
+            Check(status.StatusCode==HttpStatusCode.OK && status.Headers.CacheControl?.NoStore==true &&
+                body.EnumerateObject().Count()==1 && body.GetProperty("messageId").GetString()==messageId,
+                "originating device recovers only the committed ID after losing the send response");
+        }
+        using(var denied=await Post(null,statusPath,lookup))
+            Check(denied.StatusCode==HttpStatusCode.Unauthorized,"anonymous clients cannot probe send acknowledgements");
+        foreach(var actor in new[]{"alice-client","bob-hybrid"})
+        {
+            using var denied=await Post(actor,statusPath,lookup);
+            Check(denied.StatusCode==HttpStatusCode.NoContent,"send lookup is private to the sending device, excluding "+actor);
+        }
+        using(var wrong=await Post("alice-hybrid",statusPath,lookup with {ConversationId=otherChatId}))
+            Check(wrong.StatusCode==HttpStatusCode.NoContent,"another chat cannot reconcile an unrelated local send");
         var retries=await Task.WhenAll(Enumerable.Range(0,12).Select(async _=>
         {
             using var response=await Post("alice-hybrid",sendPath,frame);

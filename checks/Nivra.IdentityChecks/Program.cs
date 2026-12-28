@@ -93,11 +93,23 @@ var user = new UserAccount
 };
 Check(!user.IsPrivateAccount, "a hidden or technical-looking ordinary account is not automatically private");
 user.IsPrivateAccount = true;
+Check(ProfileDisplayNames.TryResolve(user, "  ", out var emptyName) && emptyName is null,
+    "ID registration can save a suggested alias without a display name");
+Check(ProfileDisplayNames.TryResolve(user, "  María  ", out var normalizedName) && normalizedName == "María",
+    "an ID profile accepts an optional name with accents");
+Check(!ProfileDisplayNames.TryResolve(user, new string('a', 161), out _),
+    "overlong display names are rejected before saving");
+Check(aliases.All(alias => !Regex.IsMatch(alias, @"^(sombra|brisa|luna|nube)-[a-z]+o-")),
+    "suggested feminine nouns agree with the generated adjective");
 var identity = user.Id;
 var number = user.NivraNumber;
 var passwordHash = user.PasswordHash;
 user.Alias = "custom-name";
 user.DisplayName = "Nombre elegido";
+Check(ProfileDisplayNames.TryResolve(user, null, out var kept) && kept == user.DisplayName,
+    "alias-only updates preserve names saved by another session");
+Check(ProfileDisplayNames.TryResolve(user, "", out var cleared) && cleared is null,
+    "an ID profile can deliberately clear a previously supplied name");
 user.Phone = "+570000000000";
 user.Email = "test@example.invalid";
 user.IsDiscoverable = true;

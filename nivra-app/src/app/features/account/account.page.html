@@ -202,7 +202,7 @@
             </ion-button>
           </div>
         </div>
-        @if (profileError) { <p class="error profile-inline-error" role="alert">{{ profileError }} <button type="button" class="profile-text-action" (click)="reload()" [disabled]="profileLoading || saving">{{ 'COMMON.RETRY' | translate:'Reintentar' }}</button></p> }
+        @if (profileError) { <p class="error profile-inline-error" role="alert">{{ profileError }} <button type="button" class="profile-text-action" (click)="retryProfile()" [disabled]="profileLoading || saving">{{ 'COMMON.RETRY' | translate:'Reintentar' }}</button></p> }
         <details class="profile-recovery-section">
           <summary>{{ 'ACCOUNT.PROFILE_RECOVERY' | translate:'Recuperación de cuenta' }}</summary>
           <app-recovery-email (stateChange)="onRecoveryEmailState($event)"></app-recovery-email>

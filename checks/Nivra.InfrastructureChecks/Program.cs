@@ -168,6 +168,19 @@ try
         "a stalled realtime device leaves the other devices free to receive the committed message");
 }
 finally { stalledDevice.TrySetResult(); }
+var announced = new List<string>();
+await MessageDeliveryDispatch.NotifyCommittedRealtimeAsync(committedMessage, (_, _) => Task.CompletedTask,
+    NullLogger.Instance, notifyAccounts: (accounts, _) => {
+        announced.AddRange(accounts);
+        return Task.FromException(new IOException("unavailable hub"));
+    });
+Check(announced.SequenceEqual(committedMessage.Recipients.Select(item => item.UserId).Distinct()),
+    "announce once per addressed account, including sender siblings, without failing a committed send");
+committedMessage.DeleteAfterRead = true;
+await MessageDeliveryDispatch.NotifyCommittedRealtimeAsync(committedMessage, (_, _) => Task.CompletedTask,
+    NullLogger.Instance, notifyAccounts: (_, _) => { announced.Clear(); return Task.CompletedTask; });
+Check(announced.Count > 0, "view-once invitations never fan out to sibling recovery");
+committedMessage.DeleteAfterRead = false;
 notifiedUsers.Clear();
 await MessageDeliveryDispatch.NotifyAsync(committedMessage,
     (_, _) => Task.FromException(new IOException("realtime unavailable")),

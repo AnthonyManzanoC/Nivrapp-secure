@@ -60,6 +60,12 @@ h1 { max-width: 17ch; margin: 0 0 15px; color: var(--access-ink); font-size: cla
 .auth-modes button ion-icon { flex-shrink: 0; font-size: 18px; }
 .auth-modes button.active { border-color: #cfdcc7; color: var(--access-ink); background: #fffefa; box-shadow: 0 3px 6px #173b2410; }
 .auth-form { display: grid; gap: 17px; }
+.signup-choice { display:grid; grid-template-columns:1fr 1fr; gap:4px; padding:4px; background:color-mix(in srgb,var(--access-green) 9%,transparent); border-radius:16px; }
+.signup-choice button,.alias-suggest { min-height:42px; border:0; border-radius:12px; background:transparent; font:inherit; font-size:13px; font-weight:650; color:var(--access-green); cursor:pointer; }
+.signup-choice button[aria-pressed=true] { background:var(--access-green); color:var(--access-on-green, #fff); }
+:host-context(.ion-palette-dark) .signup-choice { --access-on-green:#092f24; }
+.alias-suggest { justify-self:end; margin-top:-12px; margin-bottom:-8px; padding:0 13px; background:color-mix(in srgb,var(--access-green) 10%,transparent); }
+.alias-suggest:focus-visible,.signup-choice button:focus-visible { outline:2px solid var(--access-green); outline-offset:2px; }
 .auth-form > label { display: grid; gap: 8px; }
 .auth-form label > span { color: #43594a; font-size: 12px; font-weight: 600; }
 ion-input {

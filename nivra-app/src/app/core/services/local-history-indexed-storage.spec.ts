@@ -63,6 +63,19 @@ describe('encrypted browser history transaction boundaries', () => {
     expect(restored.some(item => item.decryptError)).toBeFalse();
   });
 
+  it('signals the live archive only after a readable single-row recovery commits', async () => {
+    const recovered = { ...message('7', 'recuperado'), senderDeviceId:'phone' };
+    const event = jasmine.createSpy('stored');
+    const subscription = service.messagesStored$.subscribe(event);
+    try {
+      await service.putMessage('account', { ...recovered, decryptError:true });
+      expect(event).not.toHaveBeenCalled();
+      await service.putMessage('account', recovered);
+      expect(event).toHaveBeenCalledOnceWith({ accountKey:'account', messages:[recovered] });
+      expect((await service.messageById('account', recovered.conversationId, recovered.id))?.payload).toEqual(recovered.payload);
+    } finally { subscription.unsubscribe(); }
+  });
+
   it('keeps concurrent first batches readable under one retained account key', async () => {
     await Promise.all([
       service.putMessages('account', [message('1', 'batch one')]),

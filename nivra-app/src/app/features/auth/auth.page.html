@@ -76,20 +76,27 @@
             <button type="button" [class.active]="aliasMode === 'login'" [attr.aria-pressed]="aliasMode === 'login'" [disabled]="submitting || auth.busy()" (click)="setAliasMode('login')">{{ 'LOGIN.ENTER' | translate:'Entrar' }}</button>
             <button type="button" [class.active]="aliasMode !== 'login'" [attr.aria-pressed]="aliasMode !== 'login'" [disabled]="submitting || auth.busy()" (click)="setAliasMode('private')">{{ 'LOGIN.CREATE_PRIVATE' | translate:'Crear cuenta privada' }}</button>
           </div>
-          <p class="private-access"><ion-icon name="shield-checkmark-outline" aria-hidden="true"></ion-icon>{{ aliasMode === 'private' ? ('LOGIN.PRIVATE_CREATE_HELP' | translate:'Elige tu contraseña. Te asignaremos un ID Nivra único de 9 dígitos, sin teléfono ni correo.') : ('LOGIN.PRIVATE_LOGIN_HELP' | translate:'Tu ID Nivra y tu alias abren la misma cuenta. Tu número de teléfono no es necesario.') }}</p>
+          @if (aliasMode !== 'login') {
+            <div class="signup-choice" role="group" [attr.aria-label]="'LOGIN.PRIVATE_TAB' | translate:'ID / Alias'">
+              <button type="button" (click)="setAliasMode('private')" [disabled]="submitting || auth.busy()" [attr.aria-pressed]="aliasMode === 'private'">ID Nivra</button>
+              <button type="button" (click)="setAliasMode('register')" [disabled]="submitting || auth.busy()" [attr.aria-pressed]="aliasMode === 'register'">{{ 'LOGIN.ALIAS' | translate:'Alias' }}</button>
+            </div>
+          }
+          <p class="private-access"><ion-icon name="shield-checkmark-outline" aria-hidden="true"></ion-icon>{{ aliasMode === 'private' ? ('LOGIN.PRIVATE_CREATE_HELP' | translate:'Elige tu contraseña. Te asignaremos un ID Nivra único de 9 dígitos, sin teléfono ni correo.') : aliasMode === 'register' ? ('LOGIN.ALIAS_PRIVATE' | translate:'Crea tu cuenta con un alias, sin número de teléfono.') : ('LOGIN.PRIVATE_LOGIN_HELP' | translate:'Tu ID Nivra y tu alias abren la misma cuenta. Tu número de teléfono no es necesario.') }}</p>
           @if (aliasMode !== 'private') {
           <label>
             <span>{{ aliasMode === 'login' ? ('LOGIN.IDENTIFIER' | translate:'ID Nivra o @alias') : ('LOGIN.ALIAS' | translate:'Alias') }}</span>
             <ion-input mode="ios" fill="outline" name="alias" [(ngModel)]="alias" autocomplete="username" autocapitalize="off" autocorrect="off" [spellcheck]="false" [maxlength]="33" [disabled]="submitting || auth.busy()" [attr.aria-label]="aliasMode === 'login' ? ('LOGIN.IDENTIFIER' | translate:'ID Nivra o @alias') : ('LOGIN.ALIAS' | translate:'Alias')" [attr.aria-invalid]="alias && !validIdentifier() ? 'true' : null" [attr.aria-describedby]="alias && !validIdentifier() ? 'identifier-hint' : null"></ion-input>
             @if (alias && !validIdentifier()) {
-              <small class="field-hint" id="identifier-hint">{{ 'LOGIN.IDENTIFIER_ERROR' | translate:'Ingresa tu ID Nivra de 9 dígitos o tu alias.' }}</small>
+              <small class="field-hint" id="identifier-hint">{{ aliasMode === 'register' ? ('LOGIN.ALIAS_HINT' | translate:'Usa entre 3 y 32 caracteres.') : ('LOGIN.IDENTIFIER_ERROR' | translate:'Ingresa tu ID Nivra de 9 dígitos o tu alias.') }}</small>
             }
           </label>
           }
           @if (aliasMode === 'register') {
+            <button class="alias-suggest" type="button" [disabled]="submitting || auth.busy()" (click)="inspireAlias()">{{ 'ACCOUNT.ALIAS_INSPIRE' | translate:'Inspirarme' }}</button>
             <label>
               <span>{{ 'LOGIN.NAME' | translate:'Nombre' }}</span>
-              <ion-input mode="ios" fill="outline" name="displayName" [(ngModel)]="displayName" autocomplete="nickname" [disabled]="submitting || auth.busy()" [attr.aria-label]="'LOGIN.NAME' | translate:'Nombre'"></ion-input>
+              <ion-input mode="ios" fill="outline" name="displayName" maxlength="160" [(ngModel)]="displayName" [placeholder]="alias" autocomplete="nickname" [disabled]="submitting || auth.busy()" [attr.aria-label]="'LOGIN.NAME' | translate:'Nombre'"></ion-input>
             </label>
           }
           <label>
@@ -100,9 +107,9 @@
               </button>
             </ion-input>
             @if (aliasMode !== 'login') {
-              <small class="password-hint" id="password-hint" [class.ready]="password.length >= 10">
-                <ion-icon [name]="password.length >= 10 ? 'checkmark-circle-outline' : 'shield-checkmark-outline'" aria-hidden="true"></ion-icon>
-                {{ password.length >= 10 ? ('LOGIN.PASSWORD_LENGTH_READY' | translate:'Longitud mínima lista. Usa una contraseña única.') : ('LOGIN.PASSWORD_HINT' | translate:'Al menos 10 caracteres. Usa una contraseña que no compartas con otras cuentas.') }}
+              <small class="password-hint" id="password-hint" [class.ready]="passwordReady()">
+                <ion-icon [name]="passwordReady() ? 'checkmark-circle-outline' : 'shield-checkmark-outline'" aria-hidden="true"></ion-icon>
+                {{ passwordReady() ? ('LOGIN.PASSWORD_LENGTH_READY' | translate:'Longitud mínima lista. Usa una contraseña única.') : ('LOGIN.PASSWORD_HINT' | translate:'Al menos 10 caracteres. Usa una contraseña que no compartas con otras cuentas.') }}
               </small>
             }
             @if (capsLockOn) {
@@ -113,9 +120,6 @@
             @if (submitting || auth.busy()) { <ion-spinner slot="start" name="crescent" aria-hidden="true"></ion-spinner> } @else { <ion-icon slot="start" name="log-in-outline" aria-hidden="true"></ion-icon> }
             {{ submitting || auth.busy() ? ('COMMON.LOADING' | translate:'Cargando') : aliasMode === 'private' ? ('LOGIN.CREATE_PRIVATE' | translate:'Crear cuenta privada') : aliasMode === 'register' ? ('LOGIN.CREATE_ACCOUNT' | translate:'Crear cuenta') : ('LOGIN.ENTER' | translate:'Entrar') }}
           </ion-button>
-          @if (aliasMode === 'private') {
-            <button class="alias-registration" type="button" [disabled]="submitting || auth.busy()" (click)="setAliasMode('register')">{{ 'LOGIN.CHOOSE_ALIAS' | translate:'Prefiero elegir un alias al registrarme' }}</button>
-          }
           @if (aliasMode === 'login') {
             <a class="alias-registration" routerLink="/recover">{{ 'LOGIN.FORGOT_PASSWORD' | translate:'¿Olvidaste tu contraseña?' }}</a>
           }

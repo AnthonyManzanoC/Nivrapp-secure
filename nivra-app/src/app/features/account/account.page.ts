@@ -219,6 +219,7 @@ export class AccountPage implements OnInit, AfterViewInit, OnDestroy {
   private readonly aliasChecks = new Subject<{ alias: string; scope: string; revision: number }>();
   private aliasCheckSub?: Subscription;
   aliasStatus: AliasStatus = 'idle';
+  private profileSaveFailed = false;
   readonly setupPinKeys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '', '0', 'backspace'];
   readonly pinSlots = [0, 1, 2, 3];
 
@@ -307,6 +308,7 @@ export class AccountPage implements OnInit, AfterViewInit, OnDestroy {
     if (!scope || !this.active) return;
     this.profileLoading = true;
     this.profileError = '';
+    this.profileSaveFailed = false;
     const keepDraft = this.hasProfileChanges();
     try {
       await this.account.load();
@@ -366,19 +368,51 @@ export class AccountPage implements OnInit, AfterViewInit, OnDestroy {
     }
     const scope = this.currentScope();
     const draft = this.readProfileDraft();
+    const before = this.profileBaseline;
     this.profileError = '';
+    this.profileSaveFailed = false;
     await this.run(async () => {
       const alias = draft.alias;
-      await this.account.updateProfile({
-        alias,
-        displayName: draft.displayName.trim(),
-        bio: draft.bio.trim(),
+      // PATCH only edited fields. A blank optional name on an ID account must
+      // not invalidate an alias change or undo a sibling's new name or bio.
+      const name = draft.displayName.trim();
+      const changes = {
+        ...(alias !== before?.alias ? { alias } : {}),
+        ...(name !== before?.displayName.trim() ? { displayName: name || (this.privateIdentity() ? '' : alias) } : {}),
+        ...(draft.bio.trim() !== before?.bio.trim() ? { bio: draft.bio.trim() } : {}),
         ...(this.profilePhotoDirty ? { profilePhotoDataUrl: draft.profilePhotoDataUrl } : {}),
-        isDiscoverable: draft.isDiscoverable,
-        allowStoryReposts: draft.allowStoryReposts,
-      });
+        ...(draft.isDiscoverable !== before?.isDiscoverable ? { isDiscoverable: draft.isDiscoverable } : {}),
+        ...(draft.allowStoryReposts !== before?.allowStoryReposts ? { allowStoryReposts: draft.allowStoryReposts } : {}),
+      };
+      let saved;
+      try {
+        saved = Object.keys(changes).length ? await this.account.updateProfile(changes) : this.auth.session()?.user;
+      } catch (failure) {
+        if (!this.isCurrent(scope)) return;
+        const code = (failure as { error?: { code?: string } } | null)?.error?.code;
+        if (code === 'alias_taken' || code === 'profile_conflict') {
+          this.aliasRevision++;
+          this.aliasStatus = 'taken';
+          throw new Error(this.t('ACCOUNT.ALIAS_TAKEN_DOT', 'Alias no disponible.'));
+        }
+        if (code === 'invalid_alias') {
+          this.aliasStatus = 'invalid';
+          throw new Error(this.t('ACCOUNT.ALIAS_INVALID', 'Usa de 3 a 32 caracteres.'));
+        }
+        if ((failure as { status?: number } | null)?.status === 0) {
+          throw new Error(this.t('ACCOUNT.PROFILE_LOAD_ERROR', 'Revisa la conexión y vuelve a intentarlo.'));
+        }
+        throw failure;
+      }
       if (!this.isCurrent(scope)) return;
-      this.alias = this.auth.session()?.user?.alias ?? alias;
+      this.alias = saved?.alias ?? alias;
+      if (saved) {
+        this.displayName = saved.displayName ?? '';
+        this.bio = saved.bio ?? '';
+        this.isDiscoverable = saved.isDiscoverable;
+        this.allowStoryReposts = saved.allowStoryReposts !== false;
+        this.profilePhotoDataUrl = saved.profilePhotoDataUrl ?? '';
+      }
       this.originalAlias = this.normalizeAlias(this.alias);
       this.aliasStatus = 'idle';
       this.profilePhotoDirty = false;
@@ -386,10 +420,20 @@ export class AccountPage implements OnInit, AfterViewInit, OnDestroy {
       this.profileBaseline = this.readProfileDraft();
       this.notice = this.t('ACCOUNT.PROFILE_UPDATED', 'Perfil actualizado.');
     });
-    if (this.isCurrent(scope) && this.error) this.profileError = this.error;
+    if (this.isCurrent(scope) && this.error) {
+      this.profileError = this.error;
+      this.profileSaveFailed = true;
+    }
+  }
+
+  async retryProfile(): Promise<void> {
+    if (!this.profileSaveFailed) return this.reload();
+    if (this.aliasStatus === 'taken' || this.aliasStatus === 'error') return this.retryAliasCheck();
+    await this.saveProfile();
   }
 
   aliasChanged(value: string | number | null | undefined): void {
+    if (this.profileSaveFailed) this.profileError = this.error = '';
     this.alias = this.normalizeAlias(String(value ?? ''));
     this.aliasRevision += 1;
     const alias = this.normalizeAlias(this.alias);
@@ -409,7 +453,7 @@ export class AccountPage implements OnInit, AfterViewInit, OnDestroy {
 
   suggestAlias(): void {
     if (this.saving || this.profileLoading || !this.isCurrent(this.profileOwnerScope)) return;
-    this.aliasChanged(suggestNivraAlias());
+    this.aliasChanged(suggestNivraAlias(this.alias));
   }
 
   privateIdentity(): boolean {

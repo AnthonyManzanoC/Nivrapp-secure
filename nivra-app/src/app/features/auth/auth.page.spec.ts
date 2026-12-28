@@ -36,6 +36,36 @@ describe('AuthPage access safeguards', () => {
 
   afterEach(() => page.ngOnDestroy());
 
+  it('preserves drafts between the two signup modes and only submits the chosen identity', async () => {
+    page.setAliasMode('register');
+    page.alias = ' @Rio.Azul57 ';
+    page.displayName = '  Sol  ';
+    page.password = 'valid password';
+    page.setAliasMode('private');
+    page.setAliasMode('register');
+    await page.submitAlias();
+    expect(auth.loginWithAlias).toHaveBeenCalledOnceWith('rio.azul57', 'valid password', 'register', 'Sol');
+    expect(auth.createPrivateAccount).not.toHaveBeenCalled();
+    page.setAliasMode('private');
+    await page.submitAlias();
+    expect(auth.createPrivateAccount).toHaveBeenCalledOnceWith('valid password');
+  });
+
+  it('suggests different valid words and rejects whitespace passwords before creating an account', async () => {
+    page.setAliasMode('register');
+    page.inspireAlias();
+    const first = page.alias;
+    page.inspireAlias();
+    expect(page.alias.split('.')[0]).not.toBe(first.split('.')[0]);
+    expect(page.validIdentifier()).toBeTrue();
+    page.password = '          ';
+    await page.submitAlias();
+    page.setAliasMode('private');
+    await page.submitAlias();
+    expect(auth.loginWithAlias).not.toHaveBeenCalled();
+    expect(auth.createPrivateAccount).not.toHaveBeenCalled();
+  });
+
   it('hides a revealed password when another access method is selected', () => {
     page.password = 'a password kept for editing';
     page.passwordVisible = true;

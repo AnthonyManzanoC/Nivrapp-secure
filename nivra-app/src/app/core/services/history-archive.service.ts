@@ -191,7 +191,7 @@ export class HistoryArchiveService implements OnDestroy {
       if (incoming.id !== payload['batchId'] || incoming.nextPart !== part || incoming.parts !== parts || incoming.text.length + payload['chunk'].length > 16 * 1024 * 1024) throw Error('Orden del historial inválido.');
       incoming.text += payload['chunk']; incoming.nextPart++;
       if (incoming.nextPart === incoming.parts) {
-        const pending = await this.importMessages(JSON.parse(incoming.text));
+        const pending = await this.importMessages(JSON.parse(incoming.text), 'device');
         owner.assert();
         if (pending.length) throw Error('No se pudo comprobar el historial guardado.');
         progress.incoming = undefined;
@@ -208,7 +208,7 @@ export class HistoryArchiveService implements OnDestroy {
     if (response?.leaseExpiresAt && Date.parse(response.leaseExpiresAt) > Date.now()) progress.leaseExpiresAt = response.leaseExpiresAt;
   }
   /** Every source, including root-backed recovery, must pass current server permissions and local deletion fences. */
-  async importMessages(values: unknown): Promise<string[]> {
+  async importMessages(values: unknown, source: 'account' | 'device' = 'account'): Promise<string[]> {
     const owner = this.owner();
     if (!Array.isArray(values) || values.length > 8) throw Error('Historial recibido inválido.');
     const candidates = values as ChatMessageVm[];
@@ -217,11 +217,25 @@ export class HistoryArchiveService implements OnDestroy {
     const guards = new Map(candidates.map(message => [message.id, this.history.messageWriteGuard(owner.userId, message.conversationId, message.id)]));
     const authoritative = await firstValueFrom(this.api.post<MessageHistoryRecoveryResponse>('/messages/history-recovery', { messageIds: candidates.map(message => message.id) }).pipe(timeout(15000))); owner.assert();
     const allowed = new Map(authoritative.messages.map(message => [message.id, message]));
+    const deleted = new Set<string>();
+    for (const row of authoritative.deletedMessages ?? []) {
+      if (row && typeof row === 'object' && 'messageId' in row && typeof row.messageId === 'string') deleted.add(row.messageId);
+    }
     const imported: Array<{ message: ChatMessageVm; guard: () => boolean }> = [];
     const unverified = new Set<string>();
     for (const candidate of candidates) {
       const server = allowed.get(candidate.id);
-      if (!server || server.conversationId !== candidate.conversationId || server.senderUserId !== candidate.senderUserId || server.senderDeviceId !== candidate.senderDeviceId || Date.parse(server.serverReceivedAt) !== Date.parse(candidate.at) || server.deleteAfterRead || server.expiresAt && Date.parse(server.expiresAt) <= Date.now()) continue;
+      if (deleted.has(candidate.id)) continue;
+      // Account archive rows were just selected by the permission-filtered
+      // feed. Absence in a second request is not proof of deletion or a
+      // successful import. Keep the checkpoint for a fresh authorization.
+      // A direct transfer can legitimately include inaccessible old chats.
+      if (!server || server.conversationId !== candidate.conversationId || server.senderUserId !== candidate.senderUserId ||
+          server.senderDeviceId !== candidate.senderDeviceId || Date.parse(server.serverReceivedAt) !== Date.parse(candidate.at)) {
+        if (source === 'account') unverified.add(candidate.id);
+        continue;
+      }
+      if (server.deleteAfterRead || server.expiresAt && Date.parse(server.expiresAt) <= Date.now()) continue;
       const message: ChatMessageVm = { ...candidate, at: server.serverReceivedAt, mine: server.senderUserId === owner.userId, clientMessageId: server.clientMessageId, receipts: server.receipts, expiresAt: server.expiresAt, deleteAfterRead: server.deleteAfterRead, decryptError: false };
       const guard = guards.get(message.id)!;
       if (!guard()) continue;
@@ -230,11 +244,10 @@ export class HistoryArchiveService implements OnDestroy {
       await this.history.mergeArchiveMessages(owner.userId, records, () => { owner.assert(); return guard(); }); owner.assert();
       for (const record of records) {
         const saved = await this.history.messageById(owner.userId, record.conversationId, record.id);
-        if (!saved) throw Error('No se pudo guardar el historial recibido.');
         owner.assert();
         // The record may exist even when the local vault cannot open it.
         // Leave its checkpoint pending without withholding readable siblings.
-        if (saved.decryptError) { unverified.add(message.id); continue; }
+        if (!saved || saved.decryptError) { unverified.add(message.id); continue; }
         if (record === message) {
           // Preserve the local edit, but carry the current server receipts into
           // the open conversation even when the payload was already readable.

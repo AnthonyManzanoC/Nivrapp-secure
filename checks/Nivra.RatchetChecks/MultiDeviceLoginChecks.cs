@@ -149,6 +149,43 @@ public static class MultiDeviceLoginChecks
             Check(response.StatusCode==HttpStatusCode.OK&&!(await response.Content.ReadAsStringAsync()).Contains(root,StringComparison.Ordinal),
                 "a foreign account never receives the recovered root backup");
         CryptographicOperations.ZeroMemory(secret);CryptographicOperations.ZeroMemory(entropy);
+
+        // Reproduce ID signup with no personal profile, followed by Inspirarme.
+        var idBundle = new KeyBundleRequest(PublicKey(), null, null, []);
+        const string idHardware = "private-profile-phone";
+        using var signup = await Request(HttpMethod.Post, "/auth/register-private",
+            new PrivateRegisterRequest(password, "ID profile phone", idBundle, idHardware));
+        Check(signup.StatusCode == HttpStatusCode.Created, "private registration needs no name, phone or email");
+        var idAccount = (await signup.Content.ReadFromJsonAsync<AuthResponse>())!;
+        var idToken = idAccount.Tokens.AccessToken;
+        const string chosen = "brisa.dorada57";
+        using var available = await Request(HttpMethod.Get, "/users/check-alias?alias=" + chosen, token: idToken);
+        Check(available.IsSuccessStatusCode && await available.Content.ReadFromJsonAsync<bool>(),
+            "an available generated suggestion passes the production availability check");
+        using var change = await Request(HttpMethod.Patch, "/me", new { alias = chosen, displayName = "", bio = "Hola" }, idToken);
+        Check(change.IsSuccessStatusCode, "an older ID client can save its alias with a blank name");
+        var updated = (await change.Content.ReadFromJsonAsync<UserResponse>())!;
+        Check(updated.Id == idAccount.User.Id && updated.NivraNumber == idAccount.User.NivraNumber
+            && updated.Alias == chosen && updated.DisplayName is null && updated.IsPrivateAccount,
+            "changing the suggested alias preserves ID, owner and private registration");
+        using var rename = await Request(HttpMethod.Patch, "/me", new { displayName = "  María  " }, idToken);
+        Check(rename.IsSuccessStatusCode, "a private account can add its name after registration");
+        using var editAlias = await Request(HttpMethod.Patch, "/me", new { alias = "cielo.claro38" }, idToken);
+        Check(editAlias.IsSuccessStatusCode && (await editAlias.Content.ReadFromJsonAsync<UserResponse>())!.DisplayName == "María",
+            "a partial profile patch keeps the existing name");
+        using var conflict = await Request(HttpMethod.Patch, "/me", new { alias }, idToken);
+        Check(conflict.StatusCode == HttpStatusCode.Conflict, "a taken alias cannot overwrite another profile");
+        foreach (var identifier in new[] { idAccount.User.NivraNumber!, "@cielo.claro38" })
+        {
+            using var login = await Request(HttpMethod.Post, "/auth/login", new LoginRequest(identifier, password, "ID profile phone", idBundle, idHardware));
+            Check(login.IsSuccessStatusCode, "either the stable Nivra ID or updated alias signs in");
+            var result = (await login.Content.ReadFromJsonAsync<AuthResponse>())!;
+            Check(result.User.Id == updated.Id && result.Device.Id == idAccount.Device.Id && result.User.Alias == "cielo.claro38",
+                "the edited login retains the original device address and account");
+        }
+        using var editRegular = await Request(HttpMethod.Patch, "/me", new { displayName = "Mateo", bio = "Perfil" }, recovered.Tokens.AccessToken);
+        Check(editRegular.IsSuccessStatusCode && (await editRegular.Content.ReadFromJsonAsync<UserResponse>())!.DisplayName == "Mateo",
+            "alias registration also supports subsequent profile edits");
         Console.WriteLine($"PASS {count} real HTTP multi-device login, refresh, revocation and root recovery checks");
     }
 }

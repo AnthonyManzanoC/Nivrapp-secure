@@ -414,7 +414,9 @@ export class LocalHistoryService {
     if (!accountKey || !message?.conversationId || !message.id) {
       return;
     }
-    await this.writeMessages(accountKey, [message], () => true, false, false);
+    // ChatService persists live and recovered rows individually. Notify the
+    // same archive subscriber as batch writes, only after the store commits.
+    await this.writeMessages(accountKey, [message], () => true, false, !message.decryptError);
   }
 
   async outboxMessages(accountKey: string): Promise<ChatMessageVm[]> {

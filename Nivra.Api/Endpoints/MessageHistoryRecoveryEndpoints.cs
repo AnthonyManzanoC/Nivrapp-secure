@@ -13,6 +13,7 @@ public static partial class EndpointExtensions
 {
     private static void MapMessageHistoryRecoveryEndpoints(this WebApplication app)
     {
+        app.MapMessageSentStatusEndpoint();
         app.MapPost("/messages/history-recovery", async Task<IResult> (MessageHistoryRecoveryRequest request, HttpContext http,
             NivraDbContext db, TimeProvider clock, CancellationToken ct) =>
         {

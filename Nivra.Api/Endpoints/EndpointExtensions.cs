@@ -151,7 +151,7 @@ public static partial class EndpointExtensions
             {
                 Id = NivraIds.NewId("usr"),
                 Alias = PgSqlNivraStore.NormalizeAlias(request.Alias),
-                DisplayName = request.DisplayName?.Trim(),
+                DisplayName = NormalizeOptional(request.DisplayName) ?? requestedAlias,
                 Email = NormalizeOptional(request.Email),
                 Phone = phone,
                 PhoneHash = phone is null ? null : PrivacyHashes.PhoneContactHash(phone),
@@ -572,10 +572,11 @@ public static partial class EndpointExtensions
             }
 
             var current = http.GetCurrentUser();
+            // The unique indexes still reserve aliases and IDs of disabled accounts.
+            var currentUserId = current?.UserId;
             var occupied = await db.Users.AsNoTracking().AnyAsync(candidate =>
                 (candidate.Alias == normalizedAlias || candidate.NivraNumber == normalizedAlias) &&
-                candidate.DisabledAt == null &&
-                (current == null || candidate.Id != current.UserId),
+                candidate.Id != currentUserId,
                 cancellationToken);
 
             return Results.Ok(!occupied);
@@ -601,8 +602,6 @@ public static partial class EndpointExtensions
                 return Results.Unauthorized();
             }
 
-            if (request.DisplayName is not null && (string.IsNullOrWhiteSpace(request.DisplayName) || request.DisplayName.Trim().Length > 160))
-                return Error("invalid_display_name", "El nombre debe tener entre 1 y 160 caracteres.");
             if (request.Bio is not null && request.Bio.Trim().Length > 500)
                 return Error("invalid_bio", "La descripción puede tener hasta 500 caracteres.");
 
@@ -611,6 +610,9 @@ public static partial class EndpointExtensions
             {
                 return Results.Unauthorized();
             }
+
+            if (!ProfileDisplayNames.TryResolve(user, request.DisplayName, out var displayName))
+                return Error("invalid_display_name", "El nombre debe tener entre 1 y 160 caracteres.");
 
             string? normalizedAlias = null;
             if (request.Alias is not null)
@@ -624,8 +626,7 @@ public static partial class EndpointExtensions
                 if (!string.Equals(normalizedAlias, user.Alias, StringComparison.Ordinal) &&
                     await db.Users.AnyAsync(candidate =>
                         candidate.Id != user.Id &&
-                        (candidate.Alias == normalizedAlias || candidate.NivraNumber == normalizedAlias) &&
-                        candidate.DisabledAt == null,
+                        (candidate.Alias == normalizedAlias || candidate.NivraNumber == normalizedAlias),
                         cancellationToken))
                 {
                     return Error("alias_taken", "Ese alias ya esta ocupado.", StatusCodes.Status409Conflict);
@@ -652,7 +653,7 @@ public static partial class EndpointExtensions
             var previousPhoneHash = user.PhoneHash;
             var wasDiscoverable = user.IsDiscoverable;
             user.Alias = normalizedAlias ?? user.Alias;
-            user.DisplayName = request.DisplayName?.Trim() ?? user.DisplayName;
+            user.DisplayName = displayName;
             user.Email = NormalizeOptional(request.Email) ?? user.Email;
             user.Phone = request.Phone is null ? user.Phone : normalizedPhone;
             user.PhoneHash = request.Phone is null
@@ -1897,7 +1898,9 @@ public static partial class EndpointExtensions
                     "message.received",
                     ToMessageResponseForDevice(message, recipient.UserId, recipient.DeviceId),
                     token),
-                loggerFactory.CreateLogger(typeof(MessageDeliveryDispatch).FullName!));
+                loggerFactory.CreateLogger(typeof(MessageDeliveryDispatch).FullName!),
+                notifyAccounts: (accounts, token) => hub.Clients.Groups(accounts.Select(GroupsFor.User).ToList())
+                    .SendAsync("message.available", new { messageId = message.Id, message.ConversationId }, token));
 
             return Results.Created($"/messages/{message.Id}", ToMessageResponse(message));
         });
@@ -4823,6 +4826,9 @@ public static partial class EndpointExtensions
 
     private static IResult ValidateRegister(RegisterRequest request)
     {
+        if (request.DisplayName?.Trim().Length > 160)
+            return Error("invalid_display_name", "El nombre puede tener hasta 160 caracteres.");
+
         if (string.IsNullOrWhiteSpace(request.Alias) || !AliasPattern.IsMatch(request.Alias.Trim()))
         {
             return Error("invalid_alias", "El alias debe tener 3 a 32 caracteres: letras, numeros, guion, punto o guion bajo.");

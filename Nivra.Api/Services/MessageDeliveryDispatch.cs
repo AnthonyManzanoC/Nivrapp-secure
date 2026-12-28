@@ -8,7 +8,8 @@ public static class MessageDeliveryDispatch
     private const int MaxConcurrentRealtimeSends = 8;
 
     public static async Task NotifyCommittedRealtimeAsync(MessageEnvelope message,
-        Func<RecipientCiphertext, CancellationToken, Task> sendRealtime, ILogger logger, TimeSpan? sendBudget = null)
+        Func<RecipientCiphertext, CancellationToken, Task> sendRealtime, ILogger logger, TimeSpan? sendBudget = null,
+        Func<IReadOnlyList<string>, CancellationToken, Task>? notifyAccounts = null)
     {
         using var deadline = new CancellationTokenSource(sendBudget ?? TimeSpan.FromSeconds(2));
         // Persistence and durable push already succeeded. Closing the sending client must not
@@ -20,7 +21,12 @@ public static class MessageDeliveryDispatch
                 ? Task.WhenAll(message.Recipients.Select(recipient => Send(recipient, deadline.Token).AsTask()))
                 : Parallel.ForEachAsync(message.Recipients,
                     new ParallelOptions { MaxDegreeOfParallelism = MaxConcurrentRealtimeSends, CancellationToken = deadline.Token }, Send);
-            await delivery.WaitAsync(deadline.Token);
+            // A linked session may not have had a ready envelope at send time.
+            // Announce only the identifiers, never another device's ciphertext.
+            var hints = notifyAccounts is null || message.DeleteAfterRead
+                ? Task.CompletedTask
+                : NotifyAccountsAsync(message, notifyAccounts, logger, deadline.Token);
+            await Task.WhenAll(delivery, hints).WaitAsync(deadline.Token);
         }
         catch (OperationCanceledException) when (deadline.IsCancellationRequested)
         {
@@ -61,6 +67,19 @@ public static class MessageDeliveryDispatch
             {
                 logger.LogWarning(exception, "Push notification failed for persisted message {MessageId} and user {UserId}; other notifications will continue.", message.Id, userId);
             }
+        }
+    }
+
+    private static async Task NotifyAccountsAsync(MessageEnvelope message,
+        Func<IReadOnlyList<string>, CancellationToken, Task> notify, ILogger logger, CancellationToken ct)
+    {
+        var accounts = message.Recipients.Select(r => r.UserId).Distinct(StringComparer.Ordinal).ToArray();
+        if (accounts.Length == 0) return;
+        try { await notify(accounts, ct); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception exception)
+        {
+            logger.LogWarning(exception, "Failed to announce persisted message {MessageId} to linked sessions.", message.Id);
         }
     }
 

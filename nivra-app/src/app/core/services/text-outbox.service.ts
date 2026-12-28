@@ -18,7 +18,7 @@ export interface QueuedText extends ChatMessageVm {
   queueOrder: number;
   lastStatus?: number;
   failureSchema?: number;
-  lastFailure?: 'recipient-keys' | 'encryption' | 'protocol' | 'queue-full' | 'identity' | 'network' | 'server' | 'rate-limit' | 'authorization' | 'storage' | 'cleanup' | 'unknown';
+  lastFailure?: 'recipient-keys' | 'encryption' | 'protocol' | 'queue-full' | 'identity' | 'network' | 'server' | 'rate-limit' | 'authorization' | 'storage' | 'cleanup' | 'confirmation' | 'unknown';
 }
 @Injectable({ providedIn: 'root' })
 export class TextOutboxService {
@@ -44,6 +44,9 @@ export class TextOutboxService {
   private allowed: (entry: QueuedText) => boolean = () => false;
   private prepareEntry?: (entry: QueuedText) => void;
   private abandonEntry?: (entry: QueuedText) => Promise<void>;
+  private recoverAccepted?: (entry: QueuedText) => Promise<boolean>;
+  private readonly probeAfterRestore = new Set<string>();
+  private readonly checkedBlocked = new Set<string>();
   private readonly running = new Map<string, string>();
   private readonly wakeHints = new Map<string, { recipient: boolean; network: boolean }>();
   private readonly tasks = new Map<string, Promise<void>>();
@@ -67,6 +70,8 @@ export class TextOutboxService {
         this.sessionGeneration = generation;
         this.scope = scope; const epoch = ++this.epoch;
         this.acknowledged.clear();
+        this.probeAfterRestore.clear();
+        this.checkedBlocked.clear();
         if (this.earlyConfirmations?.scope !== scope || this.earlyConfirmations.generation !== generation) this.earlyConfirmations = undefined;
         this.entries.set([]);
         this.storageError.set('');
@@ -94,7 +99,9 @@ export class TextOutboxService {
       connection?.removeEventListener?.('change', resume);
     });
   }
-  configure(sender: (entry: QueuedText) => Promise<unknown>, allowed: (entry: QueuedText) => boolean, prepareEntry?: (entry: QueuedText) => void, abandonEntry?: (entry:QueuedText)=>Promise<void>): void {
+  configure(sender: (entry: QueuedText) => Promise<unknown>, allowed: (entry: QueuedText) => boolean, prepareEntry?: (entry: QueuedText) => void,
+    abandonEntry?: (entry:QueuedText)=>Promise<void>, recoverAccepted?: (entry: QueuedText) => Promise<boolean>): void {
+    this.recoverAccepted = recoverAccepted;
     this.sender = sender; this.allowed = allowed; this.prepareEntry = prepareEntry; this.abandonEntry=abandonEntry; this.wake();
   }
   async enqueue(conversation: Conversation, text: string, policy: MessagePolicyOptions = {}, scheduleAt?: number): Promise<QueuedText> {
@@ -210,7 +217,8 @@ export class TextOutboxService {
         return;
       }
       if (entry.lastFailure === 'rate-limit' && entry.retryAt > Date.now()) return;
-      const next = { ...entry, blocked: false, retryAt: 0, lastFailure: undefined };
+      this.checkedBlocked.delete(id);
+      const next: QueuedText = { ...entry, blocked: false, retryAt: 0, lastFailure: entry.lastFailure === 'confirmation' ? entry.lastFailure : undefined };
       await this.persist(scope, next);
       if (epoch === this.epoch) this.entries.update(rows => rows.map(row => row.id === id ? next : row));
     });
@@ -254,7 +262,7 @@ export class TextOutboxService {
     this.applyConfirmations(confirmed);
   }
   private applyConfirmations(confirmed: Set<string>): void {
-    for (const entry of this.entries()) if (confirmed.has(this.messageIdentity(entry))) {
+    for (const entry of this.entries()) if (!this.acknowledged.has(entry.id) && confirmed.has(this.messageIdentity(entry))) {
       void this.acknowledge(entry, this.scope, this.epoch);
     }
   }
@@ -274,6 +282,7 @@ export class TextOutboxService {
       : 'Hora programada alcanzada. Esperando que esta cuenta y el chat estén abiertos y desbloqueados, con conexión y el cifrado preparado.';
     if (!queued.attempts) return navigator.onLine === false ? 'Sin conexión. El texto quedó guardado en este equipo y se enviará al recuperar la conexión.' : '';
     switch (queued.lastFailure) {
+      case 'confirmation': return 'El servidor recibió el mensaje. Estamos sincronizando tu copia cifrada.';
       case 'recipient-keys': return 'Preparando el cifrado en el dispositivo de tu contacto. El texto sigue guardado y se reintentará automáticamente.';
       case 'encryption': return 'Preparando la conversación con tu contacto. El texto está guardado y el envío se reintentará automáticamente.';
       case 'protocol': return 'El servicio necesita una actualización para completar este envío. Tu texto sigue guardado.';
@@ -297,6 +306,9 @@ export class TextOutboxService {
     const now = Date.now();
     for (const entry of this.entries()) {
       // A future message must not hold up a text the user is sending now.
+      if (this.acknowledged.has(entry.id) && !this.confirming.has(entry.id) && entry.retryAt <= now) {
+        void this.acknowledge(entry, this.scope, this.epoch);
+      }
       if (this.acknowledged.has(entry.id) || this.confirming.has(entry.id)
         || !entry.abandoning && entry.scheduledFor && Date.parse(entry.scheduledFor) > now) continue;
       if (!heads.has(entry.conversationId)) heads.set(entry.conversationId, entry);
@@ -309,7 +321,11 @@ export class TextOutboxService {
       const key = scopePrefix + entry.conversationId;
       const retiring = this.isRetiring(entry, now);
       const waiting = entry.retryAt > now && (!retiring || entry.lastFailure === 'cleanup');
-      if (this.running.has(key) || this.paused.has(key) || waiting || (!retiring && (!online || entry.blocked || !this.allowed(entry)))) continue;
+      // A previous build may have classified a failed local commit as permanent.
+      // A lookup may clear that row, but must never resend a blocked message.
+      const checkOnly = this.recoverAccepted && !entry.deleteAfterRead && entry.lastFailure === 'unknown'
+        && entry.lastStatus === 0 && !this.checkedBlocked.has(entry.id);
+      if (this.running.has(key) || this.paused.has(key) || waiting || (!retiring && (!online || (entry.blocked && !checkOnly) || !this.allowed(entry)))) continue;
       this.running.set(key, entry.id);
       active++;
       const task = this.deliver(entry, this.scope, this.epoch).finally(() => { this.running.delete(key); this.tasks.delete(key); this.wake(); });
@@ -335,8 +351,32 @@ export class TextOutboxService {
     // previous request has even returned. Keep that hint through the disk write.
     this.wakeHints.set(entry.id, { recipient: false, network: false });
     try {
+      const restored = this.probeAfterRestore.delete(entry.id);
+      if (this.recoverAccepted && !entry.deleteAfterRead && (!entry.scheduledFor || entry.scheduleStartedAt)
+          && (restored || entry.attempts > 0 && (!entry.lastFailure || ['unknown', 'network', 'server', 'storage', 'confirmation'].includes(entry.lastFailure)))) {
+        if (entry.blocked) this.checkedBlocked.add(entry.id);
+        const accepted = await this.recoverAccepted(structuredClone(entry));
+        if (accepted) return await this.acknowledge(entry, scope, epoch);
+        if (entry.blocked) return;
+        if (epoch !== this.epoch || this.acknowledged.has(entry.id) || !this.entries().some(row => row.id === entry.id)
+          || this.appLock.isContentLocked() || !this.allowed(entry) || this.paused.has(scope + ':' + entry.conversationId)
+          || this.isRetiring(entry) || this.sessionGeneration !== this.auth.sessionGeneration?.()) return;
+      }
+      if (entry.blocked) { this.checkedBlocked.add(entry.id); return; }
       await this.sender!(structuredClone(entry));
     } catch (error) {
+      if (entry.blocked) {
+        // A lookup failure is not evidence to change the original rejection or
+        // resend. Retry only this metadata probe, with a bounded background rate.
+        const status = Number((error as { status?: number })?.status);
+        if (epoch === this.epoch && (status === 0 || status >= 500 || (error as Error)?.name === 'TimeoutError'
+            || (error as { code?: string })?.code === 'send_confirmation_pending')) {
+          this.checkedBlocked.delete(entry.id);
+          this.entries.update(rows => rows.map(row => row.id === entry.id && row.blocked
+            ? { ...row, retryAt: Date.now() + 60000 } : row));
+        }
+        return;
+      }
       await this.mutate(() => this.recordFailure(entry.id, scope, epoch, error));
       return;
     } finally {
@@ -351,17 +391,20 @@ export class TextOutboxService {
     if (!entry) return;
     // Access was interrupted. The durable original can be rechecked on
     // unlock with the same ID, without touching a locked vault.
-    const code = (error as { code?: string })?.code;
+    const code = (error as { code?: string })?.code ?? (error as { error?: { code?: string } })?.error?.code;
     if ((code === 'ratchet_locked' || code === 'delivery_locked') && (this.appLock.isContentLocked() || !this.allowed(entry))) return;
     const status = Number((error as { status?: number })?.status);
-    const transient = code !== 'identity_changed' && (status === 0 || [408, 425, 429, 500, 502, 503, 504].includes(status)
+    const deviceChanged = status === 404 && code === 'ratchet_device_unavailable'
+      || status === 409 && code === 'ratchet_registration_required';
+    const transient = code !== 'identity_changed' && (deviceChanged || status === 0 || [408, 425, 429, 500, 502, 503, 504].includes(status)
+      || !Number.isFinite(status) && ['NetworkError', 'AbortError'].includes((error as Error)?.name)
       || (error as Error)?.name === 'TimeoutError' || (error as { retryable?: boolean })?.retryable === true);
     const retryAfter = (error as { headers?: { get?(name: string): string | null } })?.headers?.get?.('Retry-After')?.trim();
     const hintedDelay = retryAfter ? (/^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now()) : 0;
     const serverWait = transient && Number.isSafeInteger(hintedDelay) && hintedDelay > 0 ? hintedDelay : 0;
     const next = { ...entry, attempts: entry.attempts + 1, blocked: !transient,
       failureSchema: 1,
-      lastFailure: serverWait ? 'rate-limit' as const : this.failureKind(error, status),
+      lastFailure: serverWait ? 'rate-limit' as const : deviceChanged ? 'recipient-keys' as const : this.failureKind(error, status),
       lastStatus: Number.isFinite(status) ? status : 0,
       retryAt: Date.now() + Math.max(serverWait,
         this.network.retryDelayMs(entry.attempts, 2000, 60000)) };
@@ -408,6 +451,7 @@ export class TextOutboxService {
       this.protectedRows = rows.length - valid.length;
       this.storageError.set(this.protectedRows ? 'Hay mensajes pendientes que este dispositivo aún no puede abrir. Se conservaron cifrados.' : '');
       this.entries.set(valid.sort((a, b) => a.queueOrder - b.queueOrder));
+      for (const entry of valid) if (!entry.attempts) this.probeAfterRestore.add(entry.id);
       const early = this.earlyConfirmations;
       this.earlyConfirmations = undefined;
       // acknowledge() marks matching rows synchronously and serializes cleanup
@@ -436,7 +480,8 @@ export class TextOutboxService {
   }
 
   private failureKind(error: unknown, status: number): QueuedText['lastFailure'] {
-    const code = (error as { code?: string } | null)?.code;
+    const code = (error as { code?: string } | null)?.code ?? (error as { error?: { code?: string } })?.error?.code;
+    if (code === 'send_confirmation_pending') return 'confirmation';
     if (code === 'recipient_keys_unavailable') return 'recipient-keys';
     if (code === 'ratchet_preparing') return 'encryption';
     if (code === 'ratchet_protocol_unavailable') return 'protocol';
@@ -445,7 +490,7 @@ export class TextOutboxService {
     if (status === 429) return 'rate-limit';
     if ([401, 403].includes(status)) return 'authorization';
     if ([500, 502, 503, 504].includes(status)) return 'server';
-    if (status === 0 || [408, 425].includes(status) || (error as Error)?.name === 'TimeoutError') return 'network';
+    if (status === 0 || [408, 425].includes(status) || ['TimeoutError', 'NetworkError', 'AbortError'].includes((error as Error)?.name)) return 'network';
     return 'unknown';
   }
   private async persist(scope: string, entry: QueuedText): Promise<void> {
@@ -499,7 +544,8 @@ export class TextOutboxService {
       } catch {
         if (scope === this.scope) {
           this.acknowledged.add(entry.id);
-          this.entries.update(rows => rows.map(row => row.id === entry.id && !row.blocked ? { ...row, blocked: true } : row));
+          this.entries.update(rows => rows.map(row => row.id === entry.id
+            ? { ...row, blocked: false, retryAt: Date.now() + this.network.retryDelayMs(row.attempts, 3000, 60000) } : row));
         }
       }
     }).finally(() => {
@@ -516,6 +562,8 @@ export class TextOutboxService {
     }
   }
   private forgetEntry(id: string): void {
+    this.checkedBlocked.delete(id);
+    this.probeAfterRestore.delete(id);
     this.acknowledged.delete(id);
     this.entries.update(rows => rows.filter(row => row.id !== id));
   }

@@ -57,6 +57,71 @@ describe('chat history recovery and loading continuity', () => {
     recoveryControllers.push(service.historyRecoveryNetwork);
   }
 
+  function linkedHarness() {
+    const service = harness();
+    useRealIngestion(service);
+    service.linkedMessageHints = new Map();
+    service.accountReadEvidence = new Map();
+    service.privateChats = { isLocked: () => false };
+    service.conversations.set([{ id: 'chat' }]);
+    service.ackDelivered = jasmine.createSpy('ack').and.resolveTo();
+    service.chatReadTimeoutMs = () => 10000;
+    return service;
+  }
+
+  it('repairs a read-before-delivery gap by ID without reading the next message', fakeAsync(() => {
+    const service = linkedHarness();
+    service.api.post.and.returnValue(of({ messages: [envelope('read'), envelope('new'), envelope('other', 'private')], deletedMessages: [] }));
+    service.applyReadSync({ userId: 'alice', sourceDeviceId: 'phone', conversationId: 'chat', messageIds: ['read'], at: '2026-10-02T12:00:00Z' });
+    service.queueLinkedMessages('chat', ['read', 'new', 'other']);
+    tick(350); flushMicrotasks();
+    expect(service.api.post).toHaveBeenCalledOnceWith('/messages/history-recovery', { messageIds: ['read', 'new', 'other'] });
+    const timeline = service.messagesByConversation();
+    expect(timeline.private).toBeUndefined();
+    expect(timeline.chat.map((m: any) => [m.id, service.isUnreadMessage(m)])).toEqual([['read', false], ['new', true]]);
+    expect(service.ackDelivered).toHaveBeenCalledTimes(1);
+  }));
+
+  it('avoids a second fetch for a live body and ignores deleted, opened and locked rows', fakeAsync(() => {
+    const service = linkedHarness();
+    service.removedHistoryMessageIds.add('deleted');
+    service.privateChats.isLocked = (id: string) => id === 'locked';
+    service.queueLinkedMessages('chat', ['live', 'deleted']);
+    service.queueLinkedMessages('locked', ['hidden']);
+    service.applyReadSync({ userId: 'alice', sourceDeviceId: 'phone', conversationId: 'chat',
+      messageIds: ['once'], openedMessageIds: ['once'] });
+    service.messagesByConversation.set({ chat: [message('live')] });
+    tick(350); flushMicrotasks();
+    expect(service.api.post).not.toHaveBeenCalled();
+  }));
+
+  it('drops linked responses after account changes and ignores chats cleared while waiting', fakeAsync(() => {
+    const service = linkedHarness();
+    const late = new Subject<any>();
+    service.api.post.and.returnValue(late);
+    service.queueLinkedMessages('chat', ['cleared']);
+    service.conversationHistoryGenerations.set('chat', 1);
+    tick(350); flushMicrotasks();
+    expect(service.api.post).not.toHaveBeenCalled();
+    service.queueLinkedMessages('chat', ['late']);
+    tick(350); service.auth.session.set(session('bob'));
+    late.next({ messages: [envelope('late')], deletedMessages: [] }); flushMicrotasks();
+    expect(service.messagesByConversation()).toEqual({});
+    expect(service.ackDelivered).not.toHaveBeenCalled();
+  }));
+
+  it('keeps an incomplete sibling packet recoverable until an authorized copy arrives', async () => {
+    const service = linkedHarness();
+    const packet = envelope('sibling');
+    packet.recipients[0].ciphertext = '';
+    service.accountArchive = { requestMissingCopy: jasmine.createSpy() };
+    await service.ingestMessage(packet, false);
+    expect(service.messagesByConversation().chat[0].decryptError).toBeTrue();
+    expect(service.accountArchive.requestMissingCopy).toHaveBeenCalledWith('alice', 'alice-browser', 'sibling');
+    service.applyImportedChatHistory({ userId: 'alice', deviceId: 'alice-browser', messages: [message('sibling')] });
+    expect(service.messagesByConversation().chat[0].payload.text).toBe('Recovered text');
+  });
+
   it('immediately adds archived sibling-device text and photos without reopening or overwriting a live edit', () => {
     const service = harness();
     service.conversations.set([{ id: 'chat' }]);

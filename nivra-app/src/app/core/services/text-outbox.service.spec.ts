@@ -531,6 +531,46 @@ describe('durable text outbox', () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  it('checks a lost send response before retrying and continues the queue without a duplicate POST', async () => {
+    const service = open(), send = jasmine.createSpy().and.rejectWith({ status: 0 });
+    const probe = jasmine.createSpy().and.resolveTo(true);
+    service.configure(send, () => true, undefined, undefined, probe); await settle();
+    const first = await service.enqueue({ id: 'chat' } as any, 'Uno'); await settle();
+    expect(probe).not.toHaveBeenCalled();
+    await service.enqueue({ id: 'chat' } as any, 'Dos'); await settle();
+    send.and.resolveTo({});
+    window.dispatchEvent(new Event('online')); await settle();
+    expect(probe).toHaveBeenCalledOnceWith(jasmine.objectContaining({ clientMessageId: first.clientMessageId }));
+    expect(send.calls.allArgs().map(args => args[0].payload.text)).toEqual(['Uno', 'Dos']);
+    expect(disk.size).toBe(0);
+  });
+
+  it('can clear a blocked unknown legacy failure by positive evidence alone and never resends it automatically', async () => {
+    let now = Date.now(); spyOn(Date, 'now').and.callFake(() => now);
+    const service = open(), send = jasmine.createSpy().and.rejectWith(Error('legacy error'));
+    const probe = jasmine.createSpy().and.resolveTo(false);
+    service.configure(send, () => true, undefined, undefined, probe); await settle();
+    const first = await service.enqueue({ id: 'chat' } as any, 'Uno'); await settle();
+    now += 10000; service.wake(); await settle(); service.wake(); await settle();
+    expect(probe).toHaveBeenCalledTimes(1); expect(send).toHaveBeenCalledTimes(1);
+    expect(service.entries()[0].blocked).toBeTrue();
+    probe.and.resolveTo(true);
+    await service.retry(first.id); await settle();
+    expect(disk.size).toBe(0); expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('rechecks transient registration changes without treating a denied conversation as temporary', async () => {
+    const service = open(), send = jasmine.createSpy().and.rejectWith({ status: 409, error: { code: 'ratchet_registration_required' } });
+    service.configure(send, () => true); await settle();
+    const first = await service.enqueue({ id: 'chat' } as any, 'Uno'); await settle();
+    expect(service.entries()[0].lastFailure).toBe('recipient-keys');
+    send.and.rejectWith({ status: 403, error: { code: 'prekey_conversation_forbidden' } });
+    service.recipientReady(id => id === 'chat'); await settle();
+    expect(send.calls.mostRecent().args[0].clientMessageId).toBe(first.clientMessageId);
+    expect(service.entries()[0].blocked).toBeTrue();
+    expect(service.entries()[0].lastFailure).toBe('authorization');
+  });
+
   it('reconciles a realtime acknowledgement without retrying or deleting a different queued message', async () => {
     const service = open(); service.configure(() => new Promise(() => undefined), () => true); await settle();
     const first = await service.enqueue({ id: 'chat' } as any, 'Uno');

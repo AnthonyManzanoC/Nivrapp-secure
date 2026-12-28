@@ -18,6 +18,36 @@ describe('automatic account history recovery boundaries',()=>{
     service=Object.assign(Object.create(AccountHistorySyncService.prototype),{auth:{session,sessionGeneration:generation},lock:{isContentLocked:()=>false,lockCycle},identity,archive,history,api,network:{readTimeoutMs:()=>30_000},
       running:null,scope:'alice-web',scans:[],scanPrepared:true,scanAt:Date.now(),queued:new Map(),uploaded:new Set(),retryAt:0,nextRestoreAt:0,restoreComplete:false,remoteRestoreRequested:false,recentRemoteIds:new Set<string>(),retriedRemoteIds:new Set<string>(),lastMissingLookup:new Map(),remoteRestoreTimer:null,lastRestoreAt:0,state:signal('idle')});
   });
+  it('queues new readable rows after a completed scan, without echoing receipts or leaking across sessions', async () => {
+    const wake = spyOn(service, 'pump').and.resolveTo();
+    service.syncScope();
+    service.scanPrepared = true;
+    service.scans = [{ account:'alice', conversation: message.conversationId, complete:true }];
+    const read = { ...message, receipts: [{ userId:'alice', deviceId:'phone', readAt:message.at }] };
+    const store = (row: any, accountKey = 'alice') => service.onMessagesStored({ accountKey, messages:[row] });
+    store(message, 'alice2:phone');
+    store({ ...message, decryptError: true });
+    store({ ...message, payload: { type: 'system', text: 'Paquete no disponible' } });
+    store({ ...message, deleteAfterRead: true });
+    expect(wake).not.toHaveBeenCalled();
+    store(message);
+    store(read);
+    expect(wake).toHaveBeenCalledTimes(1);
+    await service.capture();
+    expect(identity.sealHistory).toHaveBeenCalledOnceWith(message);
+    store(read);
+    expect(wake).toHaveBeenCalledTimes(1);
+    expect(service.queued.size).toBe(0);
+    generation.set(2);
+    session.set({user:{id:'bob'}, device:{id:'phone'}});
+    store(message);
+    expect(wake).toHaveBeenCalledTimes(1);
+    const bob = {...message, senderUserId:'bob'};
+    store(bob, 'bob:phone');
+    expect(wake).toHaveBeenCalledTimes(2);
+    expect([...service.queued.values()]).toEqual([bob]);
+  });
+
   it('recovers a missing copy behind the saved cursor without another device online or replaying the whole archive', async () => {
     spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
     service.syncScope();
@@ -57,6 +87,26 @@ describe('automatic account history recovery boundaries',()=>{
     tick(1);
     expect(service.pump).toHaveBeenCalledTimes(1);
   }));
+
+  it('restores the latest missed messages during a targeted lookup on the first long archive scan', async () => {
+    service.syncScope();
+    service.prioritizeCopy('pending');
+    api.get.and.returnValues(
+      of({ messages:[{ messageId:'first' }], recent:[], next:'8', hasMore:true }),
+      of({ messages:[{ messageId:'second' }], recent:[{ messageId:'new_photo' }], next:'16', hasMore:true }),
+      of({ messages:[{ messageId:'third' }], recent:[], next:'24', hasMore:true }),
+    );
+    identity.openHistory.and.callFake(async (row: AccountHistoryEnvelope) => ({ ...message, id: row.messageId }));
+    expect(await service.restore('root', service.owner(), true)).toBeFalse();
+    expect(api.get.calls.allArgs().map(([path]:string[]) => path)).toEqual([
+      '/account/history-sync?after=0&recent=pending',
+      '/account/history-sync?after=8&latest=true',
+      '/account/history-sync?after=16',
+    ]);
+    expect([...service.uploaded]).toEqual(['first','new_photo','second','third']);
+    expect(service.recentRemoteIds.has('pending')).toBeTrue();
+    expect(history.commitRatchetState.calls.mostRecent().args[3].cursor).toBe('24');
+  });
 
   it('rechecks an empty lookup once on a later turn, even with three contiguous pages', async () => {
     service.syncScope();
@@ -222,6 +272,25 @@ describe('automatic account history recovery boundaries',()=>{
     await service.pump();
     expect(api.get).toHaveBeenCalledTimes(1);
     expect(archive.importMessages).toHaveBeenCalledWith([message]);
+  });
+
+  it('reconciles a missed sibling hint on reconnect after a first upload, without scanning an empty catalogue', async () => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    service.auth.isFirstUseOfNewAccount = () => true;
+    service.syncScope();
+    service.queued.set(message.id, message);
+    await service.pump();
+    expect(api.get).not.toHaveBeenCalled();
+    const resume = spyOn(service, 'resume');
+    service.onRealtimeConnected();
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(service.remoteRestoreRequested).toBeTrue();
+    api.get.and.returnValue(of({messages:[{ messageId:'sibling_message' }], next:'2', hasMore:false}));
+    identity.openHistory.and.resolveTo({ ...message, id:'sibling_message' });
+    await service.pump();
+    expect(api.get).toHaveBeenCalledOnceWith('/account/history-sync?after=0&latest=true');
+    expect(service.uploaded.has('sibling_message')).toBeTrue();
+    expect(history.conversations).not.toHaveBeenCalled();
   });
 
   it('uploads a first message without scanning nonexistent older history, then enables catch-up normally', async () => {
@@ -531,6 +600,41 @@ describe('automatic account history recovery boundaries',()=>{
 
 describe('root archive shares the guarded history importer',()=>{
   const candidate:any={id:'msg_history',clientMessageId:'client_history',conversationId:'con_history',senderUserId:'alice',senderDeviceId:'apk1',at:'2026-11-15T10:00:00.000Z',mine:true,payload:{type:'text',text:'Privado'}};
+  it('rechecks an incomplete permission response without losing siblings or inferring read state', async () => {
+    const second = { ...candidate, id: 'msg_second', senderUserId:'bob', senderDeviceId:'bob_phone', mine:false };
+    const rows = new Map<string, any>();
+    const history = {
+      messageWriteGuard: () => () => true,
+      mergeArchiveMessages: async (_account: string, batch: any[]) => {
+        for (const row of batch) rows.set(row.conversationId + row.id, row);
+      },
+      messageById: async (_account: string, conversation: string, id: string) => rows.get(conversation + id),
+    };
+    const server = (row: any) => ({ ...row, serverReceivedAt:row.at, deleteAfterRead:false, receipts:[] });
+    const read = { userId:'alice', deviceId:'phone', readAt:candidate.at };
+    const api = { post: jasmine.createSpy().and.returnValues(
+      of({ messages:[server(candidate)], deletedMessages:[] }),
+      of({ messages:[{ ...server(second), receipts:[read] }], deletedMessages:[] }),
+      of({ messages:[], deletedMessages:[] }),
+    ) };
+    const importedMessages$ = new Subject<ImportedChatHistory>();
+    const published = jasmine.createSpy('published');
+    importedMessages$.subscribe(published);
+    const service: HistoryArchiveService = Object.assign(Object.create(HistoryArchiveService.prototype), {
+      auth:{ session:()=>({ user:{id:'alice'}, device:{id:'web'} }), sessionGeneration:()=>1 },
+      lock:{ isContentLocked:()=>false }, history, api, importedMessages$, imported$:new Subject<void>(),
+    });
+    expect(await service.importMessages([candidate,second])).toEqual([second.id]);
+    expect(rows.has(second.conversationId + second.id)).toBeFalse();
+    expect(published.calls.mostRecent().args[0].messages.map((item:any)=>item.id)).toEqual([candidate.id]);
+    expect(await service.importMessages([second])).toEqual([]);
+    expect(published.calls.mostRecent().args[0].messages[0]).toEqual(jasmine.objectContaining({
+      id:second.id, mine:false, receipts:[jasmine.objectContaining(read)],
+    }));
+    expect(await service.importMessages([second], 'device')).toEqual([]);
+    expect(published).toHaveBeenCalledTimes(2);
+  });
+
   it('cannot restore a server-deleted message or cross a local deletion fence',async()=>{
     const merge=jasmine.createSpy().and.resolveTo(),guard=jasmine.createSpy().and.returnValue(false);
     const history={messageWriteGuard:()=>guard,mergeArchiveMessages:merge,messageById:async()=>candidate};

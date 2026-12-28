@@ -61,6 +61,7 @@ app.UseNivraSecurityHeaders(); app.UseNivraAuth(); app.UseRateLimiter(); app.Map
 app.MapDeviceContinuityEndpoints();
 VaultViewCloseChecks.MapFixture(app);
 typeof(EndpointExtensions).GetMethod("MapAuthEndpoints",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static)!.Invoke(null,[app]);
+typeof(EndpointExtensions).GetMethod("MapProfileEndpoints",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static)!.Invoke(null,[app]);
 typeof(EndpointExtensions).GetMethod("MapDeviceAndKeyEndpoints",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static)!.Invoke(null,[app]);
 app.MapAccountHistorySyncEndpoints();
 app.MapHub<NivraHub>("/hubs/realtime");

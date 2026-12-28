@@ -20,6 +20,7 @@ import { TranslatePipe } from '../../core/pipes/translate.pipe';
 import { TranslateService } from '../../core/services/translate.service';
 import { authErrorMessage, type AuthAction } from '../../core/utils/auth-error';
 import { isLoginIdentifier } from '../../core/utils/nivra-number';
+import { suggestNivraAlias } from '../../core/utils/nivra-identity';
 
 @Component({
   selector: 'app-auth',
@@ -119,11 +120,14 @@ export class AuthPage implements OnDestroy {
   }
 
   async submitAlias(): Promise<void> {
+    if (this.submitting || this.auth.busy()) return;
     if (this.aliasMode !== 'private' && !(this.aliasMode === 'login' ? isLoginIdentifier(this.alias) : this.isAliasValid(this.alias))) {
-      this.error = this.translate.instant('LOGIN.IDENTIFIER_ERROR', 'Ingresa tu ID Nivra de 9 dígitos o tu alias.');
+      this.error = this.aliasMode === 'register'
+        ? this.translate.instant('LOGIN.ALIAS_ERROR', 'Usa entre 3 y 32 caracteres para el alias.')
+        : this.translate.instant('LOGIN.IDENTIFIER_ERROR', 'Ingresa tu ID Nivra de 9 dígitos o tu alias.');
       return;
     }
-    if (!this.password || (this.aliasMode !== 'login' && this.password.length < 10)) {
+    if (!this.password || (this.aliasMode !== 'login' && !this.passwordReady())) {
       this.error = this.translate.instant(
         this.password ? 'LOGIN.ERROR_PASSWORD_SHORT' : 'LOGIN.ERROR_PASSWORD_REQUIRED',
         this.password ? 'Usa una contraseña de al menos 10 caracteres.' : 'Ingresa tu contraseña para continuar.',
@@ -134,8 +138,19 @@ export class AuthPage implements OnDestroy {
       await this.run(() => this.auth.createPrivateAccount(this.password));
     } else {
       const mode = this.aliasMode;
-      await this.run(() => this.auth.loginWithAlias(this.alias, this.password, mode, this.displayName));
+      const alias = mode === 'register' ? this.alias.trim().replace(/^@/, '').toLowerCase() : this.alias;
+      await this.run(() => this.auth.loginWithAlias(alias, this.password, mode, this.displayName.trim()));
     }
+  }
+
+  passwordReady(): boolean {
+    return this.password.length >= 10 && !!this.password.trim();
+  }
+
+  inspireAlias(): void {
+    if (this.submitting || this.auth.busy() || this.aliasMode !== 'register') return;
+    this.alias = suggestNivraAlias(this.alias.trim().replace(/^@/, ''));
+    this.error = '';
   }
 
   async startQr(): Promise<void> {
@@ -199,7 +214,8 @@ export class AuthPage implements OnDestroy {
   }
 
   isAliasValid(value = this.alias): boolean {
-    return /^[a-zA-Z0-9_.-]{3,32}$/.test(value.trim());
+    const alias = this.aliasMode === 'register' ? value.trim().replace(/^@/, '') : value.trim();
+    return /^[a-zA-Z0-9_.-]{3,32}$/.test(alias);
   }
 
   validIdentifier(): boolean {

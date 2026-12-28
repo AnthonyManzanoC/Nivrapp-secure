@@ -64,11 +64,21 @@ export class AccountHistorySyncService implements OnDestroy {
     if (event.type === 'account.historyUpdated') this.requestRemoteRestore(event.payload);
     if (event.type === 'connected' || event.type === 'reconnected') this.onRealtimeConnected();
   });
-  private readonly subscription=this.history.messagesStored$.subscribe(event=>{
+  private readonly subscription=this.history.messagesStored$.subscribe(event => this.onMessagesStored(event));
+  private onMessagesStored(event: { accountKey: string; messages: ChatMessageVm[] }): void {
     const session=this.auth.session();
-    if(!session||this.lock.isContentLocked()||!(event.accountKey===session.user.id||event.accountKey.startsWith(session.user.id+':')))return;
+    if(this.destroyed||!session||this.lock.isContentLocked()||!(event.accountKey===session.user.id||event.accountKey.startsWith(session.user.id+':')))return;
     this.syncScope();
-    for(const message of event.messages){const normalized=this.normalized(message);if(normalized&&!this.uploaded.has(normalized.id))this.queued.set(normalized.id,normalized);}
+    let added = false;
+    for (const message of event.messages) {
+      const normalized = this.normalized(message);
+      // Saving a delivery/read receipt can write the same row repeatedly.
+      // Only a new immutable envelope needs to wake the uploader.
+      if (!normalized || this.uploaded.has(normalized.id) || this.queued.has(normalized.id)) continue;
+      this.queued.set(normalized.id, normalized);
+      added = true;
+    }
+    if (!added) return;
     while(this.queued.size>256){
       const oldest=this.queued.keys().next().value!;
       const evicted=this.queued.get(oldest)!;
@@ -84,7 +94,7 @@ export class AccountHistorySyncService implements OnDestroy {
       }
     }
     if(this.queued.size)void this.pump().catch(()=>undefined);
-  });
+  }
   private readonly timer=window.setInterval(()=>{void this.pump().catch(()=>undefined);},15000);
   private readonly wake = () => this.resume();
 
@@ -124,7 +134,10 @@ export class AccountHistorySyncService implements OnDestroy {
     this.syncScope();
     // A replacement hub emits "connected", even if the previous socket was
     // lost during sleep. A scan taken before the join cannot cover that gap.
-    if (this.lastRestoreAt) this.remoteRestoreRequested = true;
+    if (this.lastRestoreAt || this.uploaded.size) {
+      this.remoteRestoreRequested = true;
+      this.restoreLatestOnWake = true;
+    }
     this.resume();
   }
 
@@ -262,7 +275,7 @@ export class AccountHistorySyncService implements OnDestroy {
   private normalized(message:ChatMessageVm):ChatMessageVm|null{
     const delivery=['ratchet-delivery','ratchet-archive-delivery'].includes(message.payload?.type);
     const candidate=delivery?{...message,conversationId:message.conversationId.replace(/^ratchet-receipt:/,''),payload:message.payload['content'] as ChatPayload}:message;
-    if(!candidate||candidate.status==='sending'||/^local[-_]/.test(candidate.id)||candidate.payload?.['__nivraOutbox']!==undefined||candidate.decryptError||candidate.deleteAfterRead||!candidate.payload||typeof candidate.payload!=='object'||typeof candidate.payload.type!=='string'||candidate.payload.type==='view-once-opened'||
+    if(!candidate||candidate.status==='sending'||/^local[-_]/.test(candidate.id)||candidate.payload?.['__nivraOutbox']!==undefined||candidate.decryptError||candidate.deleteAfterRead||!candidate.payload||typeof candidate.payload!=='object'||typeof candidate.payload.type!=='string'||candidate.payload.type==='view-once-opened'||candidate.payload.type==='system'||
       !/^[a-zA-Z0-9_-]{1,64}$/.test(candidate.id)||!candidate.senderDeviceId||candidate.conversationId.includes(':')||candidate.expiresAt&&Date.parse(candidate.expiresAt)<=Date.now())return null;
     return candidate;
   }
@@ -303,10 +316,15 @@ export class AccountHistorySyncService implements OnDestroy {
           this.cancelRemoteRestoreTimer();
           this.lastRestoreAt = Date.now();
           let restored: boolean;
+          const includeLatest = this.restoreLatestOnWake;
+          // Consume the wake before the GET. A new connection during that
+          // request must retain its own look at the latest archive window.
+          this.restoreLatestOnWake = false;
           try {
-            restored = await this.restore(root, owner, this.restoreLatestOnWake);
+            restored = await this.restore(root, owner, includeLatest);
           } catch (error) {
             owner.assert();
+            this.restoreLatestOnWake ||= includeLatest;
             // A damaged download must not strand readable local copies,
             // including messages saved while this device was offline.
             // Never bypass an HTTP failure or a changed owner.
@@ -316,7 +334,6 @@ export class AccountHistorySyncService implements OnDestroy {
             throw error;
           }
           owner.assert();
-          this.restoreLatestOnWake = this.remoteRestoreRequested && !this.recentRemoteIds.size;
           this.restoreComplete = restored;
           this.nextRestoreAt = Date.now() + (restored ? MINUTE : REALTIME_RESTORE_INTERVAL);
           if (!restored || this.recentRemoteIds.size) this.remoteRestoreRequested = true;
@@ -355,17 +372,22 @@ export class AccountHistorySyncService implements OnDestroy {
     const checkpoint=saved?.state as {v?:number;root?:string;cursor?:string}|undefined;
     let cursor=checkpoint?.v===1&&checkpoint.root===root&&validCursor(checkpoint.cursor)?checkpoint.cursor:'0';
     let blockedAfter: string | undefined;
+    let latestPending = includeLatest;
     const attempted = new Set<string>();
     for(let turn=0;turn<MAX_PAGES_PER_TURN;turn++){
       // Cover every pending chat before spending a second turn on misses.
       const pending = [...this.recentRemoteIds].filter(id => !attempted.has(id));
-      const recentIds = pending.filter(id => !this.retriedRemoteIds.has(id)).slice(-PAGE_SIZE);
-      if (recentIds.length < PAGE_SIZE) {
+      // The endpoint accepts either specific IDs or the latest window. A
+      // targeted miss must not suppress all recent messages after a reconnect
+      // or when a new device starts at the beginning of a long archive.
+      const latest = latestPending && (turn > 0 || !pending.length);
+      if (latest) latestPending = false;
+      const recentIds = latest ? [] : pending.filter(id => !this.retriedRemoteIds.has(id)).slice(-PAGE_SIZE);
+      if (!latest && recentIds.length < PAGE_SIZE) {
         recentIds.push(...pending.filter(id => this.retriedRemoteIds.has(id)).slice(recentIds.length - PAGE_SIZE));
       }
       for (const id of recentIds) attempted.add(id);
       const parameters = new URLSearchParams({ after: cursor });
-      const latest = includeLatest && turn === 0 && recentIds.length === 0;
       if (recentIds.length) parameters.set('recent', recentIds.join(','));
       else if (latest) parameters.set('latest', 'true');
       const page = await firstValueFrom(this.api.get<HistoryPage>('/account/history-sync?' + parameters.toString())
