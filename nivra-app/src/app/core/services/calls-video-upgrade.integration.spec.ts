@@ -73,6 +73,7 @@ describe('direct video upgrade browser integration', () => {
       const captures: MediaStream[] = [];
       const call = { ...invitation, status: 'Active' };
       let establishingBaseline = true;
+      let pendingDescriptions = 0;
       let sequence = 0;
       const canvas = document.createElement('canvas');
       canvas.width = 32;
@@ -123,11 +124,14 @@ describe('direct video upgrade browser integration', () => {
               payload = { description: connection.localDescription?.toJSON() };
             }
             // Delivery is asynchronous like SignalR; a POST does not wait for the peer's SDP answer.
+            const negotiating = ['offer', 'answer', 'renegotiate-request'].includes(type);
+            if (negotiating) pendingDescriptions++;
             window.setTimeout(() => {
               void (endpoints[target] as any).handleCallSignal({
                 callId: current.id, fromUserId: userId, signalType: type,
                 signalId: String(sequence++), payloadCiphertext: JSON.stringify({ payload }),
-              }).catch((error: unknown) => failures.push(String(error)));
+              }).catch((error: unknown) => failures.push(String(error)))
+                .finally(() => { if (negotiating) pendingDescriptions--; });
             }, 0);
           });
           endpoint.activeCall.set(call);
@@ -180,6 +184,15 @@ describe('direct video upgrade browser integration', () => {
         await until('both videos receiving frames', () => Object.entries(endpoints).every(([userId, endpoint]) =>
           endpoint.remoteStreams()[userId === 'me' ? 'peer' : 'me']?.getVideoTracks()
             .some(track => track.readyState === 'live' && !track.muted)));
+        // A track can unmute while the camera upgrade's last answer is still
+        // being applied. Start the independent restart check only once both
+        // peers have committed that negotiation. The watchdog is off here.
+        await until('camera negotiation committed at both ends', () =>
+          pendingDescriptions === 0 && Object.entries(endpoints).every(([userId, endpoint]) => {
+            const peer = (endpoint as any).peers.get(userId === 'me' ? 'peer' : 'me');
+            return peer?.connection.signalingState === 'stable' && !peer.makingOffer &&
+              !peer.isSettingRemoteAnswerPending && !peer.negotiationQueued && !peer.negotiationPending;
+          }));
         const iceIds = () => baseline.map(({ connection }) =>
           connection.localDescription?.sdp.match(/^a=ice-ufrag:(\S+)/m)?.[1]);
         const previous = iceIds();
