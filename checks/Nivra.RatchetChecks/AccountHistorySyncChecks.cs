@@ -15,7 +15,14 @@ public static class AccountHistorySyncChecks
     public static async Task Run(WebApplication app,Dictionary<string,string> existingTokens)
     {
         const string userId="usr-history-fixture",chatId="con-history-fixture";
-        int checks=0;void Check(bool valid,string label){if(!valid)throw new InvalidOperationException(label);checks++;Console.WriteLine("PASS account history "+label);}
+        int checks = 0;
+        void Check(bool valid, string label)
+        {
+            if (!valid) throw new InvalidOperationException(label);
+            // Multiple linked clients can finish reading the same page concurrently.
+            Interlocked.Increment(ref checks);
+            Console.WriteLine("PASS account history " + label);
+        }
         using var root=ECDsa.Create(ECCurve.NamedCurves.nistP256);var q=root.ExportParameters(false).Q;
         string Coordinate(byte[] value)=>Convert.ToBase64String(value).TrimEnd('=').Replace('+','-').Replace('/','_');
         var rootKey=Coordinate(q.X!)+":"+Coordinate(q.Y!);
