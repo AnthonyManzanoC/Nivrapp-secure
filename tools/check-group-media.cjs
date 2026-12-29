@@ -1,6 +1,6 @@
 // Opt-in media smoke test. Run from the repository root with a local LiveKit executable:
 // node tools/check-group-media.cjs <path-to-livekit-server> <path-to-chrome>
-// Uses a loopback-only SFU, one isolated Chrome instance and three separate SDK clients.
+// Uses a direct pair of WebRTC peers, then a loopback-only SFU and three separate SDK clients.
 // No real account, TURN, microphone or camera. Key distribution is exercised separately.
 const { spawn } = require('node:child_process');
 const { createHmac, randomBytes } = require('node:crypto');
@@ -17,23 +17,101 @@ async function exercise(tokens) {
   const ids = Object.keys(tokens);
   const keys = ids.map(() => crypto.getRandomValues(new Uint8Array(32)));
   const errors = [];
-  const until = async (label, check) => {
-    for (let tries = 0; tries < 150; tries++) {
+  const until = async (label, check, timeout = 15000) => {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
       if (await check()) return;
       await new Promise(resolve => setTimeout(resolve, 100));
     }
     throw new Error(label + ' timed out ' + JSON.stringify(errors.slice(0, 3)));
   };
+  const createCamera = () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 320;
+    canvas.height = 180;
+    const context = canvas.getContext('2d');
+    const timer = setInterval(() => {
+      context.fillStyle = 'hsl(' + (Date.now() % 360) + ',80%,50%)';
+      context.fillRect(0, 0, 320, 180);
+    }, 80);
+    return { timer, track: canvas.captureStream(12).getVideoTracks()[0] };
+  };
+  const direct = async () => {
+    const pair = [new RTCPeerConnection({ iceServers: [] }), new RTCPeerConnection({ iceServers: [] })];
+    const [caller, callee] = pair;
+    const audio = new AudioContext();
+    const cameras = [];
+    const negotiate = async restart => {
+      const ufrag = () => caller.localDescription?.sdp.match(/a=ice-ufrag:(\S+)/)?.[1];
+      const old = ufrag();
+      await caller.setLocalDescription(await caller.createOffer({ iceRestart: restart }));
+      await until('caller candidates', () => caller.iceGatheringState === 'complete');
+      if (restart && (!old || old === ufrag())) throw Error('ICE credentials did not change');
+      await callee.setRemoteDescription(caller.localDescription);
+      await callee.setLocalDescription(await callee.createAnswer());
+      await until('callee candidates', () => callee.iceGatheringState === 'complete');
+      await caller.setRemoteDescription(callee.localDescription);
+      await until('direct connection', () => pair.every(peer => peer.connectionState === 'connected'));
+    };
+    const stats = async () => Promise.all(pair.map(async peer => {
+      const report = [...(await peer.getStats()).values()];
+      if (report.some(item => item.candidateType === 'relay')) throw Error('Unexpected relay');
+      const inbound = report.filter(item => item.type === 'inbound-rtp');
+      return {
+        voice: inbound.find(item => item.kind === 'audio')?.packetsReceived || 0,
+        frames: inbound.find(item => item.kind === 'video')?.framesDecoded || 0,
+      };
+    }));
+    const progress = async (label, video) => {
+      const before = await stats();
+      await until(label, async () => (await stats()).every((item, index) =>
+        item.voice > before[index].voice + 5 && (!video || item.frames > before[index].frames + 2)));
+    };
+    const camera = () => {
+      const camera = createCamera();
+      cameras.push(camera);
+      return camera.track;
+    };
+    try {
+      await audio.resume();
+      for (const peer of pair) {
+        const source = audio.createOscillator();
+        const output = audio.createMediaStreamDestination();
+        source.connect(output);
+        source.start();
+        peer.addTrack(output.stream.getAudioTracks()[0], output.stream);
+      }
+      await negotiate(false);
+      await progress('direct voice', false);
+      await negotiate(true);
+      await progress('voice after ICE restart', false);
+      const senders = pair.map(peer => peer.addTrack(camera()));
+      await negotiate(false);
+      await progress('direct video upgrade', true);
+      await senders[0].replaceTrack(null);
+      await progress('voice while camera is off', false);
+      await senders[0].replaceTrack(camera());
+      await negotiate(true);
+      await progress('new camera and video after ICE restart', true);
+      return { iceRestarts: 2, relay: false, received: await stats() };
+    } finally {
+      pair.forEach(peer => peer.close());
+      cameras.forEach(({ timer, track }) => { clearInterval(timer); track.stop(); });
+      await audio.close();
+    }
+  };
+  const directResult = await direct();
   const totals = async () => {
     const counts = [];
-    for (const { room } of clients) {
+    for (const { id, room } of clients) {
       for (const remote of room.remoteParticipants.values()) {
         for (const pub of remote.trackPublications.values()) {
           if (!pub.track) continue;
           const stats = await pub.track.getRTCStatsReport();
           stats?.forEach(item => {
             if (item.type === 'inbound-rtp' && item.kind && pub.isEncrypted) {
-              counts.push({ kind: item.kind, received: item.kind === 'audio' ? item.totalSamplesReceived : item.framesDecoded });
+              counts.push({ path: id + '<-' + remote.identity, kind: item.kind,
+                received: item.kind === 'audio' ? item.totalSamplesReceived : item.framesDecoded });
             }
           });
         }
@@ -41,14 +119,27 @@ async function exercise(tokens) {
     }
     return counts;
   };
+  const flowing = async label => {
+    // A previously decoded frame is not proof the track survived a rejoin.
+    const key = item => item.path + ':' + item.kind;
+    const baseline = new Map((await totals()).map(item => [key(item), item.received || 0]));
+    await until(label, async () => {
+      const current = new Map((await totals()).map(item => [key(item), item.received]));
+      return clients.every(receiver => clients.every(sender => receiver === sender ||
+        ['audio', 'video'].every(kind => {
+          const name = receiver.id + '<-' + sender.id + ':' + kind;
+          return current.get(name) > (baseline.get(name) || 0);
+        })));
+    });
+  };
   try {
-    for (const id of ids) {
+    const join = async id => {
       const worker = new Worker('/nivra-e2ee.worker.js');
       workers.push(worker);
       const keyProvider = new window.TestProvider();
       for (let i = 0; i < ids.length; i++) await keyProvider.install(ids[i], keys[i]);
       const room = new Room({ encryption: { keyProvider, worker }, adaptiveStream: false, dynacast: true });
-      clients.push({ id, room });
+      clients.push({ id, room, worker });
       room.on(RoomEvent.EncryptionError, error => errors.push(error.name));
       room.on(RoomEvent.TrackSubscribed, track => {
         const element = track.attach();
@@ -60,10 +151,13 @@ async function exercise(tokens) {
       await room.setE2EEEnabled(true);
       await room.connect('ws://127.0.0.1:57980', tokens[id], { rtcConfig: { iceServers: [] } });
       await room.setE2EEEnabled(true);
-      if (!room.isE2EEEnabled) throw new Error('E2EE disabled');
-    }
+      // Match GroupCallCryptoService. The SDK worker can acknowledge encryption
+      // after setE2EEEnabled resolves. Never publish before confirmation.
+      await until('room encryption confirmation', () => room.isE2EEEnabled, 5000);
+    };
+    for (const id of ids) await join(id);
     await until('roster', () => clients.every(({ room }) => room.remoteParticipants.size === 2));
-    for (const { room } of clients) {
+    const publishAudio = async ({ room }) => {
       const audio = new MediaStreamTrackGenerator({ kind: 'audio' });
       const writer = audio.writable.getWriter();
       let timestamp = 0;
@@ -76,25 +170,32 @@ async function exercise(tokens) {
         void writer.write(sample).finally(() => sample.close()).catch(() => {});
       }, 20));
       await room.localParticipant.publishTrack(audio, { source: Track.Source.Microphone });
-    }
+    };
+    for (const client of clients) await publishAudio(client);
     const all = async kind => (await totals()).filter(item => item.kind === kind && item.received > 0).length === 6;
     await until('six encrypted audio streams', () => all('audio'));
-    for (const { room } of clients) {
-      const canvas = document.createElement('canvas');
-      canvas.width = 320;
-      canvas.height = 180;
-      const context = canvas.getContext('2d');
-      timers.push(setInterval(() => {
-        context.fillStyle = 'hsl(' + (Date.now() % 360) + ',80%,50%)';
-        context.fillRect(0, 0, 320, 180);
-      }, 100));
-      const camera = canvas.captureStream(10).getVideoTracks()[0];
+    const publishVideo = async ({ room }) => {
+      const { timer, track: camera } = createCamera();
+      timers.push(timer);
       tracks.push(camera);
       await room.localParticipant.publishTrack(camera, { source: Track.Source.Camera, simulcast: false });
-    }
+    };
+    for (const client of clients) await publishVideo(client);
     await until('six encrypted video streams', () => all('video'));
+    await flowing('initial media');
+    const leaving = clients.pop();
+    await leaving.room.disconnect();
+    leaving.worker.terminate();
+    await until('departed participant removed', () => clients.every(({ room }) =>
+      room.remoteParticipants.size === 1 && !room.remoteParticipants.has(leaving.id)));
+    await flowing('media while one participant is absent');
+    await join(leaving.id);
+    await until('rejoined roster', () => clients.every(({ room }) => room.remoteParticipants.size === 2));
+    await publishAudio(clients.at(-1));
+    await publishVideo(clients.at(-1));
+    await flowing('all encrypted tracks after rejoin');
     if (!await all('audio') || errors.length || clients.some(({ room }) => !room.isE2EEEnabled)) throw new Error('media error');
-    return { clients: clients.length, encryptedTracks: await totals(), errors };
+    return { direct: directResult, clients: clients.length, rejoined: leaving.id, encryptedTracks: await totals(), errors };
   } finally {
     timers.forEach(clearInterval);
     tracks.forEach(track => track.stop());
