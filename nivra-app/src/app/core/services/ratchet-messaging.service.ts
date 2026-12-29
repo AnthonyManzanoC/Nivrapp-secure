@@ -129,25 +129,40 @@ export class RatchetMessagingService implements OnDestroy {
     });
   }
   async deviceContinuities(directory:PublicKeyDirectory):Promise<CheckedDeviceContinuity[]>{
-    if(!directory.accountIdentity&&!directory.devices.some(device=>device.continuity))return [];
+    return (await this.deliveryContinuities([directory])).get(directory.userId) ?? [];
+  }
+  async deliveryContinuities(directories: readonly PublicKeyDirectory[]): Promise<Map<string, CheckedDeviceContinuity[]>> {
+    const result = new Map<string, CheckedDeviceContinuity[]>();
+    const pending = directories.filter(directory => directory.accountIdentity || directory.devices.some(device => device.continuity));
+    if (!pending.length) return result;
     const owner=this.owner();
-    return this.run(async()=>{
-      let peers: ApplicationState['peers'] = {};
+    // Use one read-only snapshot of known peers per send, never a directory
+    // cached from an earlier message. Keep checks outside the write queue.
+    const peers = await this.run(async (): Promise<ApplicationState['peers']> => {
       try {
         owner.assert();
         const engine = await this.open(false);
         owner.assert();
-        peers = (await this.state(engine)).peers;
+        return (await this.state(engine)).peers;
       } catch {
         // Existing root pins can validate account certificates during local
         // ratchet recovery. No device can endorse a new root without its pin.
         owner.assert();
+        return {};
       }
-      const result = [...await checkedDeviceContinuities(directory, peers, verifyDeviceContinuity),
-        ...await checkedAccountDevices(directory, peers, verifyDeviceContinuity)];
+    });
+    for (let offset = 0; offset < pending.length; offset += 4) {
       owner.assert();
-      return result;
-    }).catch(()=>[]);
+      await Promise.all(pending.slice(offset, offset + 4).map(async directory => {
+        const checks = await Promise.all([
+          checkedDeviceContinuities(directory, peers, verifyDeviceContinuity),
+          checkedAccountDevices(directory, peers, verifyDeviceContinuity),
+        ]).catch(() => []);
+        result.set(directory.userId, checks.flat());
+      }));
+    }
+    owner.assert();
+    return result;
   }
   private async enabled(): Promise<boolean> {
     if (!environment.ratchetEnabled) return false;
@@ -502,18 +517,25 @@ export class RatchetMessagingService implements OnDestroy {
   async confirmed(conversationId: string, clientMessageId: string): Promise<MessageResponse | null> {
     if (!environment.ratchetEnabled) return null;
     const owner = this.owner();
-    return this.run(async () => {
+    const serverId = await this.run(async () => {
       owner.assert();
       if (!await this.history.readRatchetState(owner.userId, owner.deviceId)) return null;
       owner.assert();
       const engine = await this.open(false), entry = (await this.state(engine)).confirmed[clientMessageId]; owner.assert();
       if (!entry) return null;
       if (entry.conversationId !== conversationId) throw Error('Identificador de envío reutilizado.');
-      const response = await firstValueFrom(this.api.post<MessageHistoryRecoveryResponse>('/messages/history-recovery', { messageIds: [entry.serverId] }).pipe(timeout(15000))); owner.assert();
-      const message = response.messages.find(item => item.id === entry.serverId && item.clientMessageId === clientMessageId && item.conversationId === conversationId);
-      if (!message) throw Error('El mensaje ya se envió y se retiró del historial. No se enviará otra vez.');
-      return message;
+      return entry.serverId;
     });
+    if (serverId === null) return null;
+    // Recovery only reads a committed message. A slow HTTP response must not
+    // stall other chats or close a healthy runtime on a network error.
+    owner.assert();
+    const response = await firstValueFrom(this.api.post<MessageHistoryRecoveryResponse>('/messages/history-recovery', { messageIds: [serverId] }).pipe(timeout(15000)));
+    owner.assert();
+    const message = response.messages.find(item => item.id === serverId && item.clientMessageId === clientMessageId &&
+      item.conversationId === conversationId && item.senderUserId === owner.userId && item.senderDeviceId === owner.deviceId);
+    if (!message) throw Error('El mensaje ya se envió y se retiró del historial. No se enviará otra vez.');
+    return message;
   }
   async confirmSent(message: MessageResponse, payload: ChatPayload, isCurrent: () => boolean = () => true): Promise<void> {
     if (!message.recipients.some(recipient => this.isEnvelope(recipient.header))) return;

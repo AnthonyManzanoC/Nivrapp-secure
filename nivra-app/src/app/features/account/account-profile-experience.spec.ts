@@ -39,6 +39,20 @@ describe('Account profile editing experience', () => {
   });
   afterEach(() => page.ngOnDestroy());
 
+  it('shows the alias once when the name is absent, cleared or repeats the alias', () => {
+    expect(page.profileTitle()).toBe('María');
+    expect(page.profileSubtitle()).toBe('@maria');
+    page.displayName = '  ';
+    expect(page.profileTitle()).toBe('maria');
+    expect(page.profileSubtitle()).toBe('');
+    page.displayName = '@MARIA';
+    expect(page.profileSubtitle()).toBe('');
+    page.displayName = '';
+    page.alias = 'sol-cosmico-9699';
+    expect(page.profileTitle()).toBe('sol-cosmico-9699');
+    expect(page.profileSubtitle()).toBe('');
+  });
+
   it('saves an inspired alias on a nameless ID account, preserving simultaneous changes on another session', async () => {
     const user = { ...owner().user, alias: 'sombra-magica-4577', displayName: null, isPrivateAccount: true, nivraNumber: '619622786' };
     session.set({ ...owner(), user });
@@ -96,6 +110,7 @@ describe('Account profile editing experience', () => {
     page.alias = session().user.alias;
     page.displayName = '';
     expect(page.profileTitle()).toBe('Nivra 619 622 786');
+    expect(page.profileSubtitle()).toBe('');
     expect(page.legacyIdentityAlias()).toBeTrue();
     page.suggestAlias();
     expect(page.alias).toMatch(/^[a-z]+\.[a-z]+\d{2}$/);

@@ -466,7 +466,14 @@ export class AccountPage implements OnInit, AfterViewInit, OnDestroy {
 
   profileTitle(): string {
     const user = this.auth.session()?.user;
-    return identityDisplayName({ ...user, alias: this.alias || user?.alias, displayName: this.displayName || user?.displayName }, this.t('ACCOUNT.PROFILE', 'Perfil'));
+    const displayName = this.profileBaseline ? this.displayName : this.displayName || user?.displayName;
+    return identityDisplayName({ ...user, alias: this.alias || user?.alias, displayName }, this.t('ACCOUNT.PROFILE', 'Perfil'));
+  }
+
+  profileSubtitle(): string {
+    const alias = (this.alias || this.auth.session()?.user?.alias || '').trim().replace(/^@/, '');
+    if (!alias || isLegacyPrivateAlias(alias) || this.profileTitle().replace(/^@/, '').toLowerCase() === alias.toLowerCase()) return '';
+    return '@' + alias;
   }
 
   photoVisibilityHelp(): string {

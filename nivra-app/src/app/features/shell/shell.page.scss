@@ -97,6 +97,8 @@
 
 .rail-toggle { display: none; }
 
+.nav-selection-track { display: none; }
+
 .nav-btn {
   position: relative;
   isolation: isolate;
@@ -671,6 +673,7 @@
     margin: 0 auto;
     flex-direction: row;
     justify-content: space-around;
+    gap: 0;
     border: 0;
     border-top: 1px solid var(--nivra-line);
     border-radius: 0;
@@ -691,13 +694,50 @@
     display: none;
   }
 
+  .nav-selection-track:not([hidden]) {
+    display: block;
+    position: absolute;
+    inset: 4px max(8px, env(safe-area-inset-right)) calc(4px + env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+    pointer-events: none;
+    > div {
+      position: relative;
+      top: calc(50% - 24px);
+      width: 20%;
+      transform: translate3d(calc(var(--tab-index) * 100%), 0, 0);
+      transition: transform 220ms cubic-bezier(.22,.8,.26,1);
+      &::before {
+        content: '';
+        display: block;
+        margin-inline: auto;
+        width: min(46px, 92%);
+        height: 30px;
+        background: color-mix(in srgb, var(--nivra-brand) 16%, transparent);
+        border-radius: 18px;
+      }
+    }
+    &:dir(rtl) > div { transform: translate3d(calc(var(--tab-index) * -100%), 0, 0); }
+  }
+
   .nav-btn {
-    width: 64px;
+    width: 20%;
     max-width: 20%;
     height: 54px;
     min-height: 54px;
+    min-width: 0;
+    grid-template-rows: 26px 14px;
+    grid-template-columns: minmax(0, 1fr);
     border-radius: 12px;
     gap: 4px;
+    -webkit-tap-highlight-color: transparent;
+    > ion-icon, > .nav-profile-avatar {
+      display: block;
+      width: 22px;
+      height: 22px;
+      transition: transform 120ms ease-out;
+    }
+    > .nav-profile-avatar { width: 24px; height: 24px; border-width: 1px; }
+    &:active > :is(ion-icon, .nav-profile-avatar) { transform: scale(.91); }
+    &:focus-visible { outline-offset: -3px; }
   }
 
   .nav-btn > span:not(.nav-unread-badge) {
@@ -715,9 +755,15 @@
     background: transparent;
     border-color: transparent;
     font-weight: 650;
+    box-shadow: none;
+    > ion-icon, > .nav-profile-avatar { animation: nav-select 230ms ease-out; }
   }
 
-  .nav-btn.active::before { content: ''; position: absolute; width: 44px; height: 27px; top: 1px; left: calc(50% - 22px); z-index: -1; border-radius: 18px; background: color-mix(in srgb, var(--nivra-brand) 16%, transparent); }
+  @keyframes nav-select {
+    0% { transform: translateY(1px); }
+    50% { transform: translateY(-2px); }
+    100% { transform: translateY(0); }
+  }
 
   .call-pill {
     right: max(12px, env(safe-area-inset-right));
@@ -764,6 +810,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .nav-selection-track > div, .rail .nav-btn > :is(ion-icon, .nav-profile-avatar) { transition: none !important; animation: none !important; }
   .nav-btn { transition: none; }
   .incoming-avatar { animation: none; }
 }

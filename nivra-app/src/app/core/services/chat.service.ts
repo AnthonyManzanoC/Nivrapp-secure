@@ -5416,10 +5416,18 @@ export class ChatService implements OnDestroy {
         throw new Error(`No se pudieron comprobar las llaves de ${label}. Pídele que actualice Nivra e inicie sesión de nuevo; el mensaje no se ha enviado.`);
       }
       const deliveryDirectory = { ...directory!, devices: publishedDevices };
-      const trustedDirectory = participant.userId === current.user.id ? deliveryDirectory :
-        await this.identityTrust.forDelivery(JSON.stringify([current.user.id,current.device.id]), deliveryDirectory, () => this.isSendContextCurrent(sendContext),
-          await this.ratchet?.deviceContinuities?.(deliveryDirectory) ?? []);
-      directories.set(participant.userId, trustedDirectory);
+      directories.set(participant.userId, deliveryDirectory);
+    }
+    const otherDirectories = activeParticipants.filter(p => p.userId !== current.user.id).map(p => directories.get(p.userId)!);
+    const proofs = otherDirectories.length > 1 ? await this.ratchet?.deliveryContinuities?.(otherDirectories) : undefined;
+    this.assertSendContext(sendContext);
+    for (const deliveryDirectory of otherDirectories) {
+      const checked = proofs ? proofs.get(deliveryDirectory.userId) ?? [] :
+        await this.ratchet?.deviceContinuities?.(deliveryDirectory) ?? [];
+      this.assertSendContext(sendContext);
+      const trustedDirectory = await this.identityTrust.forDelivery(JSON.stringify([current.user.id,current.device.id]), deliveryDirectory,
+        () => this.isSendContextCurrent(sendContext), checked);
+      directories.set(deliveryDirectory.userId, trustedDirectory);
       this.assertSendContext(sendContext);
     }
 

@@ -8,6 +8,18 @@ describe('ephemeral tab preview redaction', () => {
     document.body.appendChild(page);
   });
   afterEach(() => page.remove());
+  it('keeps the painted outline of a shadow icon when switching tabs without retaining SVG links', () => {
+    const icon = document.createElement('preview-test-icon');
+    icon.attachShadow({mode:'open'}).innerHTML = '<style>svg{color:rgb(124, 232, 214)}path{stroke:currentColor;stroke-width:2px;fill:none}</style><svg width="24" height="24" viewBox="0 0 24 24"><path d="M1 1L8 8" fill="url(#privatePaint)"/></svg>';
+    page.replaceChildren(icon);
+    const snapshot = tabSwipeSnapshot(page, page.getBoundingClientRect());
+    const line = snapshot.querySelector('path')!;
+    expect(line.style.fill).toBe('none');
+    expect(line.style.stroke).toBe('rgb(124, 232, 214)');
+    expect(line.style.strokeWidth).toBe('2px');
+    expect(snapshot.outerHTML).not.toContain('privatePaint');
+    expect(snapshot.style.getPropertyValue('scrollbar-width')).toBe('none');
+  });
   it('copies visible content into plain inert nodes without secrets, live controls, capabilities or duplicate IDs', () => {
     const snapshot = tabSwipeSnapshot(page, page.getBoundingClientRect());
     expect(snapshot.inert).toBeTrue(); expect(snapshot.getAttribute('aria-hidden')).toBe('true');

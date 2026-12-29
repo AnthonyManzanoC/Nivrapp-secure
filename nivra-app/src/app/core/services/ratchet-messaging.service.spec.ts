@@ -297,6 +297,29 @@ describe('actual application Double Ratchet delivery', () => {
     expect(await linked.service.decrypt(message,recipients[1])).toEqual(payload);
   },30000);
 
+  it('lets a second chat proceed while the first waits for a receipt and rejects a different source device', async () => {
+    const alice = await client('alice');
+    await alice.service.pump();
+    const payload = {type:'text', text:'first'}, id = 'slow-confirmation';
+    const packets = await alice.service.encrypt('chat-test', id, payload, [alice.target], null);
+    const message = response(alice, packets, id);
+    await alice.service.confirmSent(message, payload);
+    const pending = new Subject<any>();
+    let start!: () => void;
+    const started = new Promise<void>(resolve => { start = resolve; });
+    alice.service.api.post = () => { start(); return pending; };
+    const engine = alice.service.runtime;
+    const confirmation = alice.service.confirmed('chat-test', id);
+    await started;
+    const independent = alice.service.confirmed('chat-two', 'unrelated');
+    expect(await independent).toBeNull();
+    pending.next({ messages: [{...message, senderDeviceId:'other-device'}] });
+    await expectAsync(confirmation).toBeRejectedWithError(/retiró/);
+    expect(alice.service.runtime).toBe(engine);
+    alice.service.api.post = () => of({ messages: [message] });
+    expect(await alice.service.confirmed('chat-test', id)).toEqual(message);
+  }, 10000);
+
   it('keeps a private note available locally when an old browser of the same account has no hybrid registration', async () => {
     const alice=await client('alice'),retired=await client('alice-retired','alice');await alice.service.pump();
     const payload={type:'text',text:'Do not block my own note'},id='own-note-ready';

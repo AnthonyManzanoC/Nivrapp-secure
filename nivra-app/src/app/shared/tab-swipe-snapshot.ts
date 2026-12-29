@@ -13,17 +13,28 @@ export function tabSwipeSnapshot(page: HTMLElement, viewport: DOMRect): HTMLElem
   const copy = (source: Node): Node | null => {
     if (--budget < 0) return null;
     if (source.nodeType === Node.TEXT_NODE) return document.createTextNode(source.textContent ?? '');
-    if (!(source instanceof Element) || source.matches(FORBIDDEN)) return null;
+    if (!(source instanceof Element)) return null;
+    // Decorative Ionic icons are visible even when excluded from the accessibility tree.
+    if (source.matches(FORBIDDEN) && !source.matches('ion-icon[aria-hidden="true"]:not([inert],[data-snapshot-private])')) return null;
     const rect = source.getBoundingClientRect(), style = getComputedStyle(source);
     if (style.display === 'none' || style.visibility === 'hidden' || source.hasAttribute('hidden')) return null;
     const svg = source.namespaceURI === 'http://www.w3.org/2000/svg';
     const clone = svg ? document.createElementNS(source.namespaceURI!, source.localName)
       : document.createElement(source.localName === 'img' ? 'img' : 'div');
     for (const attr of Array.from(source.attributes)) {
-      if (attr.name === 'class' || attr.name.startsWith('_ngcontent-') || (svg && SVG_ATTRIBUTES.has(attr.name))) clone.setAttribute(attr.name, attr.value);
+      if (attr.name === 'class' || attr.name.startsWith('_ngcontent-') || (svg && SVG_ATTRIBUTES.has(attr.name) && !/url\s*\(/i.test(attr.value))) clone.setAttribute(attr.name, attr.value);
     }
     const element = clone as HTMLElement;
     for (const name of VISUAL_PROPERTIES) element.style.setProperty(name, style.getPropertyValue(name));
+    // Shadow-root stylesheet rules disappear when the inert SVG is flattened.
+    // Inline the resolved paint, including fill:none and the original stroke.
+    if (svg) {
+      for (const name of ['fill','stroke','stroke-width','stroke-linecap','stroke-linejoin','stroke-miterlimit','fill-rule','clip-rule','fill-opacity','stroke-opacity','vector-effect']) {
+        const value = style.getPropertyValue(name);
+        element.style.setProperty(name, /url\s*\(/i.test(value) ? 'none' : value);
+      }
+    }
+    element.style.setProperty('scrollbar-width', 'none');
     element.style.setProperty('animation', 'none', 'important'); element.style.setProperty('transition', 'none', 'important');
     element.style.setProperty('pointer-events', 'none', 'important'); element.style.setProperty('user-select', 'none', 'important');
     // Retain the box of clipped/off-screen rows without retaining their private descendants.

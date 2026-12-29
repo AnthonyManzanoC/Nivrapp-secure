@@ -83,7 +83,7 @@
           <div class="profile-photo-actions">
             <div class="profile-hero-copy">
               <h2>{{ profileTitle() }}</h2>
-              @if (!legacyIdentityAlias()) { <p dir="ltr">@{{ alias || auth.session()?.user?.alias }}</p> }
+              @if (profileSubtitle(); as subtitle) { <p dir="ltr">{{ subtitle }}</p> }
               @if (privateIdentity()) {
                 <span class="nivra-id-profile-tag"><ion-icon name="finger-print-outline" aria-hidden="true"></ion-icon>Nivra ID</span>
               }

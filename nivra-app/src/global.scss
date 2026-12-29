@@ -876,6 +876,16 @@ body.nivra-light-theme *::-webkit-scrollbar-thumb {
   background: linear-gradient(180deg, rgba(24, 214, 162, .48), rgba(52, 120, 246, .36)) border-box;
 }
 
+/* Mobile tab views stay scrollable without painting a vertical strip at the
+   page seam. Keep the visible desktop scrollbars and editable fields. */
+@media (max-width: 768px) {
+  .workspace .app-stage, .workspace .app-stage :not(input, textarea, select),
+  .workspace .app-stage ion-content::part(scroll) {
+    scrollbar-width: none;
+    &::-webkit-scrollbar { width: 0; height: 0; display: none; }
+  }
+}
+
 body.nivra-light-theme .surface {
   background:
     linear-gradient(180deg, rgba(255, 255, 255, .6), transparent 22%),

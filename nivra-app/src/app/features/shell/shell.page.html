@@ -2,6 +2,9 @@
   <main class="workspace" [class.mobile-nav-hidden]="hideMobileNav() || (onCallsPage() && !!calls.activeCall())"
     [class.collapsible-rail]="collapsibleRail" [class.rail-expanded]="railExpanded()">
     <nav class="rail" aria-label="Nivra" [attr.inert]="calls.phase() === 'ringing' && calls.activeCall() ? '' : null">
+      <div class="nav-selection-track" aria-hidden="true" [hidden]="!tabPaths.includes(currentTab())">
+        <div [style.--tab-index]="tabPaths.indexOf(currentTab())"></div>
+      </div>
       <a class="rail-brand" routerLink="/app/chats" aria-label="Nivra" title="Nivra">
         <img class="rail-logo" src="assets/brand/nivra-mark.svg" alt="">
         <span>nivra</span>
