@@ -75,7 +75,11 @@ public sealed class CallPushOutboxWorker(IServiceScopeFactory scopes, TimeProvid
         var result = await CallPushOutbox.DispatchAsync(call, job, clock.GetUtcNow(), (expires, token) => job.AnsweredDeviceId is { } answeredDevice
             ? pushes.DispatchCallAnsweredElsewhereAsync(job.RecipientUserId, job.CallId, call?.ParticipantSessions.GetValueOrDefault(job.RecipientUserId)?.DeviceId ?? answeredDevice, expires, token, destinationOffset)
             : pushes.DispatchIncomingCallAsync(job.RecipientUserId, call!.ConversationId, call.Id, call.InitiatorUserId,
-                caller?.DisplayName ?? caller?.Alias ?? "Nivra", call.Type, expires, token, destinationOffset), ct);
+                caller?.DisplayName ?? caller?.Alias ?? "Nivra", call.Type, expires, token, destinationOffset,
+                next => CallPushOutbox.PendingRecipient(db, job.CallId, job.RecipientUserId).AnyAsync(item =>
+                    item.LeaseId == lease && item.AnsweredDeviceId == null && db.Calls.Any(current =>
+                        current.Id == item.CallId && current.EndedAt == null &&
+                        (current.Status == CallStatus.Ringing || current.Status == CallStatus.Active)), next)), ct);
         now = clock.GetUtcNow();
         var owned = db.CallPushOutbox.Where(item => item.CallId == job.CallId && item.RecipientUserId == job.RecipientUserId && item.LeaseId == lease);
         if (result != CallPushDelivery.Retry || now >= job.ExpiresAt)

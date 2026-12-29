@@ -537,6 +537,7 @@
   "LOGIN.ALIAS_ERROR": "Der Alias muss aus 3 bis 32 Zeichen bestehen: Buchstaben, Zahlen, Bindestrich, Punkt oder Unterstrich.",
   "LOGIN.ALIAS_HINT": "USA 3-32 Zeichen: Buchstaben, Zahlen, Punto, Guion oder Guion Bajo.",
   "LOGIN.CODE": "Code",
+  "LOGIN.SLOW_ACCESS": "Die Verbindung dauert etwas länger. Deine Anfrage wird noch bearbeitet. Du musst sie nicht erneut senden.",
   "LOGIN.CODE_SENT": "Code gesendet.",
   "LOGIN.COPY": "Verbinden Sie sich privat von Ihrem Telefon oder Computer aus. Melden Sie sich mit Ihrer Nivra-ID oder Ihrem Alias ​​an.",
   "LOGIN.CREATE": "Erstellen",

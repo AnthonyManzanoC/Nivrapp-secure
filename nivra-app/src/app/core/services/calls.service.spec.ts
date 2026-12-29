@@ -246,6 +246,52 @@ describe('call session isolation', () => {
     expect(retryRoom).not.toHaveBeenCalled();
   }));
 
+  it('retries only the exact encrypted room grant once after a radio handover', fakeAsync(() => {
+    const call = ownedGroup();
+    service.activeCall.set(call);
+    const grant = { token: 'test-grant', serverUrl: 'wss://room.invalid' };
+    api.get.and.returnValues(throwError(() => ({ status: 503 })), of(grant));
+    let received: unknown;
+    void (service as any).liveKitCredentialsForCall(call, false).then((result: unknown) => received = result);
+    tick(749);
+    expect(api.get).toHaveBeenCalledTimes(1);
+    tick(1);
+    expect(received).toEqual(grant);
+    expect(api.get.calls.allArgs()).toEqual(Array(2).fill([
+      '/calls/incoming/room-token?clientSessionId=' + encodeURIComponent((service as any).callSignalSessionId),
+    ]));
+    expect(api.post).not.toHaveBeenCalled();
+  }));
+
+  it('bounds room retries and never falls back after a second failure', fakeAsync(() => {
+    const call = ownedGroup();
+    service.activeCall.set(call);
+    api.get.and.returnValue(throwError(() => ({ status: 0 })));
+    let failed = false;
+    void (service as any).liveKitCredentialsForCall(call, false).catch(() => failed = true);
+    tick(2_000);
+    expect(failed).toBeTrue();
+    expect(api.get).toHaveBeenCalledTimes(2);
+  }));
+
+  for (const change of ['hangup', 'account', 'ownership']) {
+    it('cancels the pending room grant retry after a change of ' + change, fakeAsync(() => {
+      const call = ownedGroup();
+      service.activeCall.set(call);
+      api.get.and.returnValue(throwError(() => ({ status: 502 })));
+      let failed = false;
+      void (service as any).liveKitCredentialsForCall(call, false).catch(() => failed = true);
+      if (change === 'hangup') service.releaseLocalResources();
+      if (change === 'account') (TestBed.inject(AuthService).session as any).set({ user: { id: 'other' }, device: { id: 'shared-device' } });
+      if (change === 'ownership') service.activeCall.set({ ...call, participantSessions: {
+        me: { deviceId: 'shared-device', clientSessionId: 'another-tab' },
+      } });
+      tick(800);
+      expect(failed).toBeTrue();
+      expect(api.get).toHaveBeenCalledTimes(1);
+    }));
+  }
+
   it('never recovers via an unrelated active room if the exact call grant disappeared', async () => {
     spyOn<any>(service, 'isGroupConversationId').and.returnValue(true);
     api.get.and.returnValue(throwError(() => ({ status: 404 })));
@@ -748,6 +794,23 @@ describe('call session isolation', () => {
     finish(); await retry;
     expect(restart).not.toHaveBeenCalled(); expect(connected.connection.close).not.toHaveBeenCalled();
     expect(service.phase()).toBe('connected'); expect(service.error()).toBe('');
+  });
+
+  it('releases a pending direct retry without capturing media after a same-ID room migration', async () => {
+    service.activeCall.set({ ...invitation, status: 'Active' });
+    service.phase.set('connecting');
+    let finish!: () => void;
+    spyOn<any>(service, 'loadIceConfiguration').and.returnValue(new Promise<void>(resolve => finish = resolve));
+    const capture = spyOn<any>(service, 'prepareMedia');
+    const signal = spyOn<any>(service, 'sendCallSignal');
+    const pending = service.retryConnection(false);
+    service.activeCall.set(ownedGroup());
+    finish();
+    await pending;
+    expect(capture).not.toHaveBeenCalled();
+    expect(signal).not.toHaveBeenCalled();
+    expect((service as any).networkRecoveryInFlight).toBeFalse();
+    expect(service.phase()).toBe('connecting');
   });
 
   it('replaces an unanswered local offer with a fresh ICE offer when retrying the same call', async () => {

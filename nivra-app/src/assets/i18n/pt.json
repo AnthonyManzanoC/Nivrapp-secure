@@ -537,6 +537,7 @@
   "LOGIN.ALIAS_ERROR": "O alias deve ter de 3 a 32 caracteres: letras, números, hífen, ponto final ou sublinhado.",
   "LOGIN.ALIAS_HINT": "Usa 3-32 caracteres: letras, números, ponto, guião ou guião baixo.",
   "LOGIN.CODE": "Código",
+  "LOGIN.SLOW_ACCESS": "A conexão está demorando. Sua solicitação continua em andamento. Não é preciso tentar de novo.",
   "LOGIN.CODE_SENT": "Código enviado.",
   "LOGIN.COPY": "Criptografia no cliente, chamadas em tempo real e a mesma conta na web, PC e celular.",
   "LOGIN.CREATE": "Criar",

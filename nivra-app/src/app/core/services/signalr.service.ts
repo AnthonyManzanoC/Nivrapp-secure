@@ -29,6 +29,9 @@ export class SignalrService implements OnDestroy {
   private lastWakeAt = 0;
   private wakeProbe: { connection: HubConnection; timer: number } | null = null;
   private readonly wake = () => this.scheduleNetworkWake();
+  private readonly restored = (event: PageTransitionEvent) => {
+    if (event.persisted) this.scheduleNetworkWake();
+  };
   private readonly visible = () => {
     if (document.visibilityState !== 'hidden') this.scheduleNetworkWake();
     else this.cancelWakeProbe();
@@ -40,12 +43,14 @@ export class SignalrService implements OnDestroy {
 
   constructor() {
     window.addEventListener('online', this.wake);
+    window.addEventListener('pageshow', this.restored);
     document.addEventListener('visibilitychange', this.visible);
   }
 
   ngOnDestroy(): void {
     this.endpointChanges.unsubscribe();
     window.removeEventListener('online', this.wake);
+    window.removeEventListener('pageshow', this.restored);
     document.removeEventListener('visibilitychange', this.visible);
     if (this.wakeTimer !== null) window.clearTimeout(this.wakeTimer);
     void this.disconnect();
@@ -497,13 +502,16 @@ export class SignalrService implements OnDestroy {
 
   private scheduleNetworkWake(): void {
     if (this.wakeTimer !== null || !this.auth.accessToken() || !this.network.onlineHint()) return;
-    if (Date.now() - this.lastWakeAt < 2000) return;
+    // A fast second resume can follow a radio change or a cancelled probe.
+    // Keep its trailing edge instead of losing the only online notification.
+    const age = Date.now() - this.lastWakeAt;
+    const delay = this.lastWakeAt && age >= 0 ? Math.max(400, 2000 - age) : 400;
     const scope = this.activeScope();
     this.wakeTimer = window.setTimeout(() => {
       this.wakeTimer = null;
       if (!scope || scope !== this.activeScope()) return;
-      this.lastWakeAt = Date.now();
       if (!this.auth.accessToken() || !this.network.onlineHint()) return;
+      this.lastWakeAt = Date.now();
       this.clearReconnectTimer();
       const connection = this.connection;
       if (connection?.state === HubConnectionState.Connected && this.connectionScope === scope) {
@@ -511,7 +519,7 @@ export class SignalrService implements OnDestroy {
       } else {
         void this.connect().catch(() => undefined);
       }
-    }, 400);
+    }, delay);
   }
 
   private cancelWakeProbe(connection?: HubConnection): void {

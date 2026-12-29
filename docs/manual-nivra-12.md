@@ -1,6 +1,6 @@
 # Manual de Nivra 12
 
-**Versión 12.0.2 · Android 82 · Windows x64 · Web** · [Estado y pruebas](#estado-y-pruebas) · [Descargas](https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/tag/v12.0.2)
+**Versión 12.0.3 · Android 83 · Windows x64 · Web** · [Estado y pruebas](#estado-y-pruebas) · [Descargas](https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/tag/v12.0.3)
 
 Esta guía cubre la [web de Nivra](https://nivrapp-secure.vercel.app/), Android y Windows. Los nombres pueden variar con el idioma. En el teléfono, toca la barra inferior o desliza la pantalla entre pestañas. El indicador sigue la sección activa. En una pantalla grande, usa la barra lateral y el panel de conversaciones.
 
@@ -14,7 +14,7 @@ Esta guía cubre la [web de Nivra](https://nivrapp-secure.vercel.app/), Android 
 
 - **Web.** Abre el sitio en un navegador actualizado. Usa un perfil normal en tu equipo de confianza. Las ventanas privadas y la limpieza de datos del sitio pueden eliminar la sesión y copias locales.
 - **Android.** Descarga el APK desde [las publicaciones oficiales](https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/latest). Si Android lo solicita, permite instalar desde esa fuente solo durante la instalación. El APK firmado de la serie 12 puede conservar el sufijo histórico `-debug.apk`. Comprueba la versión y la suma SHA-256. Si el sistema rechaza una actualización por firma incompatible, conserva la instalación anterior y consulta al operador.
-- **Windows x64.** Usa el archivo terminado en `-Setup.exe` o el ZIP de la misma publicación. El instalador de la versión 12.0.2 carece de firma Authenticode. Si Windows muestra una advertencia, comprueba el origen y la suma antes de continuar. Con PowerShell, ejecuta `Get-FileHash -Algorithm SHA256 -LiteralPath "C:\ruta\al\instalador.exe"` y compara el resultado completo con el archivo de sumas de la publicación.
+- **Windows x64.** Usa el archivo terminado en `-Setup.exe` o el ZIP de la misma publicación. El instalador de la versión 12.0.3 carece de firma Authenticode. Si Windows muestra una advertencia, comprueba el origen y la suma antes de continuar. Con PowerShell, ejecuta `Get-FileHash -Algorithm SHA256 -LiteralPath "C:\ruta\al\instalador.exe"` y compara el resultado completo con el archivo de sumas de la publicación.
 - **Actualizaciones.** Revisa **Cuenta** para ver las opciones de tu plataforma. Antes de cambiar de equipo, comprueba tu recuperación, los envíos pendientes y las notas locales. Este proyecto no incluye instalador nativo para iOS.
 
 ### Crear una cuenta o volver a entrar
@@ -187,19 +187,19 @@ Los mensajes privados usan cifrado de extremo a extremo con Double Ratchet y un 
 
 ## Estado y pruebas
 
-Revisión del 28 de diciembre de 2026 para la versión 12.0.2. Hay clientes para web, Android y Windows. iOS sigue pendiente. Para utilizar los nuevos avisos de sincronización y la comprobación del estado de envío, actualiza las dos API y los clientes. Esta revisión no añade migraciones de base de datos.
+Revisión del 29 de diciembre de 2026 para la versión 12.0.3. Hay clientes para web, Android y Windows. iOS sigue pendiente. Para activar la comprobación de avisos entre lotes, actualiza las API. Los clientes incluyen las mejoras de reconexión y consulta de envíos pendientes. Esta revisión no añade migraciones de base de datos.
 
 | Área evaluada | Resultado reproducido en un entorno aislado |
 | --- | --- |
-| Interfaz y lógica del cliente | Pasaron 2.117 pruebas en Chrome sin interfaz gráfica. El paquete inicial web mide 2,02 MB y supera en 18,75 kB el objetivo de compilación. |
+| Interfaz y lógica del cliente | Pasaron 2.128 pruebas en Chrome sin interfaz gráfica. El paquete inicial web mide 2,02 MB y supera en 18,96 kB el objetivo de compilación. |
 | Registro y perfil | Se probaron altas por ID y alias, cambio de alias con el nombre vacío, conflictos, edición parcial y reingreso por ID o alias. |
 | Teléfono conectado | Con tres sesiones de una misma cuenta y otra de un contacto, las cuatro recibieron la conversación completa de 28 textos y cuatro fotos. Se comparó cada foto descifrada byte por byte. Al leer desde web, teléfono o escritorio, las tres sesiones actualizaron únicamente los mensajes marcados. El siguiente mensaje siguió sin leer. |
 | Teléfono desconectado | En otra conversación de prueba con historial previo, las cuatro sesiones terminaron con los 38 mensajes previstos. Tras dos interrupciones, la web recuperó 29 mensajes y la sesión móvil recuperó 37 sin duplicarlos. |
 | Android y Windows | Pasaron 108 pruebas de Android para la compilación de distribución. Electron abrió el módulo de cifrado, recuperó el historial y repitió un envío con el mismo identificador en un perfil aislado. |
 | Entrega y lectura | Pasaron 35 comprobaciones de envío, reintento y confirmaciones con PostgreSQL y 34 de historial de cuenta. Se simularon cuatro sesiones con direcciones independientes. |
-| Carga | 480 solicitudes para 240 mensajes distintos, con hasta 16 solicitudes simultáneas, tardaron 3,186 segundos. Hubo cero errores, pérdidas y duplicados en esta ejecución. |
-| Sincronización | Con 4.098 sobres cifrados que compartían fecha, la mediana de 15 consultas fue de 11,9 ms. Las 32 lecturas con concurrencia de ocho terminaron sin errores. |
-| Avisos | Pasaron 27 controles de privacidad y entrega. Se simuló una sesión válida tras seis días de inactividad, además de sesiones caducadas y cerradas. |
+| Carga | 480 solicitudes para 240 mensajes distintos, con hasta 16 solicitudes simultáneas, tardaron 4,125 segundos. Hubo cero errores, pérdidas y duplicados en esta ejecución. |
+| Sincronización | Con 4.098 sobres cifrados que compartían fecha, la mediana de 15 consultas fue de 15,1 ms. Las 32 lecturas con concurrencia de ocho terminaron sin errores. |
+| Avisos | Pasaron 29 controles de privacidad y entrega. Se simuló una sesión válida tras seis días de inactividad, además de sesiones caducadas y cerradas. Se comprobó que leer o contestar durante el primer lote impide enviar avisos a los destinos de los lotes siguientes. |
 | Llamadas | En tres rondas en Chrome sin TURN se probaron voz, paso a video, apagado y sustitución de cámara y dos reinicios ICE por ronda. En cada grupal, dos clientes mantuvieron el audio y el video al salir el tercero. Al volver, los tres recibieron las 12 pistas cifradas. Las fuentes de audio y video eran simuladas. |
 | Cifrado | Se comprobó la interoperabilidad entre el cliente y .NET con PostgreSQL durante ocho turnos de intercambio híbrido, incluida la retirada de claves de un solo uso. |
 

@@ -1054,7 +1054,7 @@ export class CallsService implements OnDestroy {
       return;
     }
     if (this.reconcileHealthyConnection(call)) return;
-    const isCurrent = this.currentCallGuard(call);
+    const sameCall = this.currentCallGuard(call);
     if (this.isGroupCall(call)) {
       this.cancelRoomRecovery();
       this.networkRecoveryInFlight = true;
@@ -1063,13 +1063,16 @@ export class CallsService implements OnDestroy {
       try {
         await this.connectLiveKitRoom(call, true);
       } catch (error) {
-        if (!isCurrent() || this.reconcileHealthyConnection(call)) return;
+        if (!sameCall() || this.reconcileHealthyConnection(call)) return;
         this.phase.set('failed');
         this.setConnectionError(error instanceof Error ? error.message : 'No se pudo reconectar la sala.');
-      } finally { if (isCurrent()) this.networkRecoveryInFlight = false; }
+      } finally { if (sameCall()) this.networkRecoveryInFlight = false; }
       return;
     }
 
+    // Migration preserves the call ID. A late direct retry must not restart
+    // capture, send an acceptance or fail the newly connected encrypted room.
+    const isCurrent = () => sameCall() && !this.isGroupCall(this.activeCall());
     this.networkRecoveryInFlight = true;
     this.error.set('');
     this.setConnectingPhase(true);
@@ -1103,6 +1106,7 @@ export class CallsService implements OnDestroy {
         });
         await this.restartIceForPeer(userId);
       }
+      if (!isCurrent()) return;
       await this.pollPersistedSignals(call.id);
       if (!isCurrent()) return;
       this.scheduleConnectedUiReconcile(call.id);
@@ -1111,7 +1115,7 @@ export class CallsService implements OnDestroy {
       this.phase.set('failed');
       this.setConnectionError(error instanceof Error ? error.message : 'No se pudo reintentar la conexión.');
     } finally {
-      if (isCurrent()) {
+      if (sameCall()) {
         this.networkRecoveryInFlight = false;
         const changed = this.directPathChangedDuringRetry;
         this.directPathChangedDuringRetry = false;
@@ -1712,8 +1716,13 @@ export class CallsService implements OnDestroy {
 
   private async liveKitCredentialsForCall(call: CallSession, allowGroupLookup = true): Promise<LiveKitRoomTokenResponse> {
     const query = `?clientSessionId=${encodeURIComponent(this.callSignalSessionId)}`;
-    const callCredentials = await firstValueFrom(
-      this.api.get<LiveKitRoomTokenResponse>(`/calls/${encodeURIComponent(call.id)}/room-token${query}`).pipe(timeout(CALL_READ_BUDGET_MS)),
+    const current = this.currentCallGuard(call);
+    const callCredentials = await this.readCallSetup<LiveKitRoomTokenResponse>(
+      `/calls/${encodeURIComponent(call.id)}/room-token${query}`,
+      () => {
+        const active = this.activeCall();
+        return current() && !!active && this.ownsEncryptedRoom(active);
+      },
     ).catch((error) => {
       if (allowGroupLookup && (error as { status?: number })?.status === 404) return null;
       throw new Error('No se pudo obtener el acceso a la sala. Intenta de nuevo.');
@@ -1723,7 +1732,7 @@ export class CallsService implements OnDestroy {
     }
 
     const groupId = call.groupId || call.conversationId;
-    if (!allowGroupLookup || !groupId || !this.isGroupConversationId(groupId)) {
+    if (!current() || !allowGroupLookup || !groupId || !this.isGroupConversationId(groupId)) {
       throw new Error('No se pudo resolver la sala segura para esta llamada.');
     }
 
@@ -2605,6 +2614,24 @@ export class CallsService implements OnDestroy {
     return stream;
   }
 
+  // A radio handover can interrupt either setup read after endpoint failover.
+  // Re-resolve the endpoint once, inside the original deadline, and only if
+  // the same session still owns the operation. Never retry a claim or denial.
+  private readCallSetup<T>(path: string, canRetry: () => boolean): Promise<T> {
+    let attempted = false;
+    return firstValueFrom(defer(() => {
+      if (attempted && (navigator.onLine === false || !canRetry())) {
+        return throwError(() => new Error('La conexión o la llamada cambió.'));
+      }
+      attempted = true;
+      return this.api.get<T>(path);
+    }).pipe(
+      retry({ count: 1, delay: error => navigator.onLine !== false && [0, 408, 502, 503, 504].includes(error?.status)
+        ? timer(750) : throwError(() => error) }),
+      timeout(CALL_READ_BUDGET_MS),
+    ));
+  }
+
   private loadIceConfiguration(force = false): Promise<void> {
     const scope = this.callAccountScope();
     if (this.iceConfigScope === scope && this.iceConfigInFlight && this.iceConfigPromise) return this.iceConfigPromise;
@@ -2615,16 +2642,8 @@ export class CallsService implements OnDestroy {
     this.iceConfigScope = scope;
     this.iceConfigInFlight = true;
     const generation = this.callGeneration;
-    // A radio handover may interrupt the ICE read even after API failover.
-    // Retry only this idempotent read once, never a call start/claim or a denial.
-    const operation = firstValueFrom(defer(() => {
-      if (this.callAccountScope() !== scope || generation !== this.callGeneration) return throwError(() => new Error('La llamada cambió.'));
-      return this.api.get<WebRtcIceConfigResponse>('/calls/ice-config');
-    }).pipe(
-      retry({ count: 1, delay: error => navigator.onLine !== false && [0, 408, 502, 503, 504].includes(error?.status)
-        ? timer(750) : throwError(() => error) }),
-      timeout(CALL_READ_BUDGET_MS),
-    ))
+    const operation = this.readCallSetup<WebRtcIceConfigResponse>('/calls/ice-config',
+      () => this.callAccountScope() === scope && generation === this.callGeneration)
       .then((response) => {
         if (this.callAccountScope() !== scope || this.iceConfigPromise !== operation) return;
         if (typeof response?.relayOnly !== 'boolean') throw new Error('No se pudo verificar la conexión de la llamada.');

@@ -537,6 +537,7 @@
   "LOGIN.ALIAS_ERROR": "L'alias doit comporter de 3 à 32 caractères : lettres, chiffres, trait d'union, point ou trait de soulignement.",
   "LOGIN.ALIAS_HINT": "Usa 3-32 caractères : letras, numeros, punto, guion ou guion bajo.",
   "LOGIN.CODE": "Code",
+  "LOGIN.SLOW_ACCESS": "La connexion prend du temps. Votre demande est en cours. Inutile de la renvoyer.",
   "LOGIN.CODE_SENT": "Code envoye.",
   "LOGIN.COPY": "Chiffrement cote client, appels en temps reel et meme compte sur web, PC et mobile.",
   "LOGIN.CREATE": "Creer",

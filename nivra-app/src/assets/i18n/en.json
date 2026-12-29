@@ -725,6 +725,7 @@
   "LOGIN.ALIAS_PRIVATE": "Your account, without a phone number. Sign in or register with your alias.",
   "LOGIN.CHOOSE_ALIAS": "I'd rather choose an alias when signing up",
   "LOGIN.CODE": "Code",
+  "LOGIN.SLOW_ACCESS": "Connecting is taking longer than usual. Your request is still in progress. No need to try again.",
   "LOGIN.CODE_SENT": "Code sent.",
   "LOGIN.COPY": "Connect privately from your phone or computer. Sign in with your Nivra ID or alias.",
   "LOGIN.CREATE": "Create",

@@ -66,7 +66,12 @@ public sealed class MessagePushOutboxWorker(IServiceScopeFactory scopes, TimePro
         var messages = db.Messages.AsNoTracking().Where(message => db.Conversations.Any(conversation =>
             conversation.Id == message.ConversationId && conversation.Participants.Any(participant =>
                 participant.UserId == job.RecipientUserId && participant.RemovedAt == null)));
-        var message = await MessagePushOutbox.RoutesFor(messages, job).SingleOrDefaultAsync(ct);
+        // Check the lease on the entity query before projecting Route. This
+        // lets PostgreSQL re-evaluate membership, reads and ownership together.
+        var routes = MessagePushOutbox.RoutesFor(messages.Where(message => db.MessagePushOutbox.Any(row =>
+            row.MessageId == message.Id && row.RecipientUserId == job.RecipientUserId &&
+            row.LeaseId == lease && row.CompletedAt == null)), job);
+        var message = await routes.SingleOrDefaultAsync(ct);
         var pushes = scope.ServiceProvider.GetRequiredService<PushNotificationService>();
         var completed = MessagePushOutbox.CompletedDestinations(job);
         using var progressLock = new SemaphoreSlim(1, 1);
@@ -91,7 +96,8 @@ public sealed class MessagePushOutboxWorker(IServiceScopeFactory scopes, TimePro
             ? await MessagePushOutbox.DispatchAsync(message, job, clock.GetUtcNow(), token =>
                 pushes.DispatchMessageAsync(job.RecipientUserId, message.ConversationId, message.MessageId, message.SenderUserId, token,
                     completed, CompleteDestination, (job.Attempts - 1) * PushNotificationService.ParallelBatchSize,
-                    message.ExpiresAt is { } ttl && ttl < job.ExpiresAt ? ttl : job.ExpiresAt, job.CreatedAt), ct)
+                    message.ExpiresAt is { } ttl && ttl < job.ExpiresAt ? ttl : job.ExpiresAt, job.CreatedAt,
+                    next => routes.AnyAsync(next)), ct)
             : MessagePushDelivery.Discard;
         var now = clock.GetUtcNow();
         var owned = db.MessagePushOutbox.Where(row => row.MessageId == job.MessageId && row.RecipientUserId == job.RecipientUserId && row.LeaseId == lease);

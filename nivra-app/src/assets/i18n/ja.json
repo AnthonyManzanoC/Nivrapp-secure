@@ -537,6 +537,7 @@
   "LOGIN.ALIAS_ERROR": "エイリアスは 3 ～ 32 文字である必要があります: 文字、数字、ハイフン、ピリオド、またはアンダースコア。",
   "LOGIN.ALIAS_HINT": "アメリカ 3-32 文字: letras、numeros、punto、guion o guion bajo。",
   "LOGIN.CODE": "コディゴ",
+  "LOGIN.SLOW_ACCESS": "接続に時間がかかっています。処理中のため、もう一度送信する必要はありません。",
   "LOGIN.CODE_SENT": "コディゴ・エンビアド。",
   "LOGIN.COPY": "携帯電話またはコンピュータからプライベートに接続します。 Nivra ID またはエイリアスを使用してサインインします。",
   "LOGIN.CREATE": "クレア",

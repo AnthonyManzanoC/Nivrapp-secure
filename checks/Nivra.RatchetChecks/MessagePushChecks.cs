@@ -117,6 +117,61 @@ public static class MessagePushChecks
         await worker.RunOnceAsync(CancellationToken.None);
         Check((await ReadJob(privateRead)).CompletedAt is not null&&transport.Attempts.IsEmpty,
             "marking read with public receipts disabled suppresses delayed delivery on every linked device");
+        const string readDuringDelivery = "msg-push-read-while-sending";
+        await Mutate(db =>
+        {
+            var message = Message(readDuringDelivery);
+            db.Messages.Add(message);
+            MessagePushOutbox.Enqueue(db, message);
+            return Task.CompletedTask;
+        });
+        transport.RejectAsync = async id =>
+        {
+            if (id == "push-token-00") await Mutate(async db =>
+            {
+                var message = await db.Messages.SingleAsync(row => row.Id == readDuringDelivery);
+                message.Receipts.Add(new() { UserId = recipient, DeviceId = "dev-push-00", AccountReadAt = DateTimeOffset.UtcNow });
+            });
+            return false;
+        };
+        await worker.RunOnceAsync(CancellationToken.None);
+        Check((await ReadJob(readDuringDelivery)).CompletedAt is not null && transport.Attempts.Count == 4 &&
+            !transport.Attempts.ContainsKey("push-token-04"),
+            "a private read during the first batch cancels remaining message wake-ups");
+        transport.Attempts.Clear(); transport.Succeeded.Clear();
+        const string answeredDuringDelivery = "cal-push-answered-while-sending";
+        await Mutate(db =>
+        {
+            var call = new CallSession
+            {
+                Id = answeredDuringDelivery, ConversationId = chatId, InitiatorUserId = sender, InitiatorDeviceId = "dev-push-sender",
+                InitiatorSessionId = "push-caller", Type = CallType.Video, Status = CallStatus.Ringing,
+                StartedAt = DateTimeOffset.UtcNow, ParticipantUserIds = [sender, recipient]
+            };
+            db.Calls.Add(call);
+            CallPushOutbox.Enqueue(db, call);
+            return Task.CompletedTask;
+        });
+        transport.RejectAsync = async id =>
+        {
+            if (id == "push-token-00") await Mutate(async db =>
+            {
+                await CallPushOutbox.AcknowledgeAsync(db, answeredDuringDelivery, recipient, "dev-push-00",
+                    DateTimeOffset.UtcNow, CancellationToken.None);
+            });
+            return false;
+        };
+        var callWorker = new CallPushOutboxWorker(scopes, TimeProvider.System, NullLogger<CallPushOutboxWorker>.Instance);
+        await callWorker.RunOnceAsync(CancellationToken.None);
+        await Mutate(async db =>
+        {
+            var wake = await db.CallPushOutbox.SingleAsync(row => row.CallId == answeredDuringDelivery);
+            Check(wake.AnsweredDeviceId == "dev-push-00" && wake.DismissedAt is null &&
+                transport.Attempts.Count == 4 && !transport.Attempts.ContainsKey("push-token-04"),
+                "an answer during the first batch stops later ringing alerts and preserves the silent dismissal");
+        });
+        transport.RejectAsync = null;
+        transport.Attempts.Clear(); transport.Succeeded.Clear();
         const string racingMessage="msg-push-racing";
         await Mutate(db=>{var message=Message(racingMessage);db.Messages.Add(message);MessagePushOutbox.Enqueue(db,message);return Task.CompletedTask;});
         var otherWorker=new MessagePushOutboxWorker(scopes,TimeProvider.System,NullLogger<MessagePushOutboxWorker>.Instance);

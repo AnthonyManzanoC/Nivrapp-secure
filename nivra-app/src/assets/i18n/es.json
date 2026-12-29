@@ -725,6 +725,7 @@
   "LOGIN.ALIAS_PRIVATE": "Tu cuenta, sin número de teléfono. Entra o regístrate con tu alias.",
   "LOGIN.CHOOSE_ALIAS": "Prefiero elegir un alias al registrarme",
   "LOGIN.CODE": "Codigo",
+  "LOGIN.SLOW_ACCESS": "La conexión está tardando. Tu solicitud sigue en curso. No hace falta repetirla.",
   "LOGIN.CODE_SENT": "Codigo enviado.",
   "LOGIN.COPY": "Usa tu cuenta para conversar y llamar desde el móvil, la computadora o la web.",
   "LOGIN.CREATE": "Crear",

@@ -120,6 +120,9 @@
             @if (submitting || auth.busy()) { <ion-spinner slot="start" name="crescent" aria-hidden="true"></ion-spinner> } @else { <ion-icon slot="start" name="log-in-outline" aria-hidden="true"></ion-icon> }
             {{ submitting || auth.busy() ? ('COMMON.LOADING' | translate:'Cargando') : aliasMode === 'private' ? ('LOGIN.CREATE_PRIVATE' | translate:'Crear cuenta privada') : aliasMode === 'register' ? ('LOGIN.CREATE_ACCOUNT' | translate:'Crear cuenta') : ('LOGIN.ENTER' | translate:'Entrar') }}
           </ion-button>
+          @if (slowAccess()) {
+            <p role="status" class="access-wait">{{ 'LOGIN.SLOW_ACCESS' | translate:'La conexión está tardando. Tu solicitud sigue en curso. No hace falta repetirla.' }}</p>
+          }
           @if (aliasMode === 'login') {
             <a class="alias-registration" routerLink="/recover">{{ 'LOGIN.FORGOT_PASSWORD' | translate:'¿Olvidaste tu contraseña?' }}</a>
           }

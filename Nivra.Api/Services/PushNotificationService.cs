@@ -160,7 +160,7 @@ public sealed class PushNotificationService(
     public Task<bool> DispatchMessageAsync(string userId, string conversationId, string messageId,
         string senderUserId, CancellationToken cancellationToken, IReadOnlySet<string>? completedPushTokenIds = null,
         Func<string, Task>? completePushToken = null, int destinationOffset = 0, DateTimeOffset? expiresAt = null,
-        DateTimeOffset? queuedAt = null) => SendToUserAsync(
+        DateTimeOffset? queuedAt = null, Func<CancellationToken, Task<bool>>? canContinue = null) => SendToUserAsync(
             userId,
             "Nivra",
             "Nuevo mensaje privado",
@@ -174,7 +174,7 @@ public sealed class PushNotificationService(
                 ["tag"] = $"nivra-message-{conversationId}"
             },
             cancellationToken, parallelDelivery: true, completedPushTokenIds: completedPushTokenIds, completePushToken: completePushToken,
-            destinationOffset: destinationOffset, messageQueuedAt: queuedAt);
+            destinationOffset: destinationOffset, messageQueuedAt: queuedAt, canContinue: canContinue);
 
     public async Task SendIncomingCallAsync(
         string userId,
@@ -209,7 +209,7 @@ public sealed class PushNotificationService(
 
     public Task<bool> DispatchIncomingCallAsync(string userId, string? conversationId, string callId,
         string callerUserId, string callerName, CallType callType, DateTimeOffset expiresAt, CancellationToken cancellationToken,
-        int destinationOffset = 0) =>
+        int destinationOffset = 0, Func<CancellationToken, Task<bool>>? canContinue = null) =>
         SendToUserAsync(userId, "Nivra", callType == CallType.Video ? $"{callerName} te llama por video" : $"{callerName} te llama",
             new Dictionary<string, string>
             {
@@ -218,7 +218,7 @@ public sealed class PushNotificationService(
                 ["expiresAt"] = expiresAt.ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture),
                 ["conversationId"] = conversationId ?? "", ["pushIntent"] = "wake_call", ["silent"] = "1",
                 ["tag"] = $"nivra-call-{callId}"
-            }, cancellationToken, silentDataOnly: true, parallelDelivery: true, destinationOffset: destinationOffset);
+            }, cancellationToken, silentDataOnly: true, parallelDelivery: true, destinationOffset: destinationOffset, canContinue: canContinue);
 
     public Task<bool> DispatchCallAnsweredElsewhereAsync(string userId,string callId,string answeredDeviceId,DateTimeOffset expiresAt,CancellationToken ct,
         int destinationOffset = 0) =>
@@ -357,7 +357,8 @@ public sealed class PushNotificationService(
         IReadOnlySet<string>? completedPushTokenIds = null,
         Func<string, Task>? completePushToken = null,
         int destinationOffset = 0,
-        DateTimeOffset? messageQueuedAt = null)
+        DateTimeOffset? messageQueuedAt = null,
+        Func<CancellationToken, Task<bool>>? canContinue = null)
     {
         var pushOptions = options.CurrentValue;
         FcmRuntimeConfig? fcmConfig = null;
@@ -505,9 +506,23 @@ public sealed class PushNotificationService(
                 await completePushToken(token.Id);
         }
 
+        var superseded = false;
         if (parallelDelivery)
         {
-            foreach (var batch in tokens.Chunk(ParallelBatchSize)) await Task.WhenAll(batch.Select(DeliverAsync));
+            // A slow provider can hold up the next devices for several seconds.
+            // Recheck reads and answers after the previous batch has settled,
+            // when its per-destination progress writes have also finished.
+            var firstBatch = true;
+            foreach (var batch in tokens.Chunk(ParallelBatchSize))
+            {
+                if (!firstBatch && canContinue is not null && !await canContinue(cancellationToken))
+                {
+                    superseded = true;
+                    break;
+                }
+                firstBatch = false;
+                await Task.WhenAll(batch.Select(DeliverAsync));
+            }
         }
         else foreach (var token in tokens) await DeliverAsync(token);
 
@@ -538,6 +553,7 @@ public sealed class PushNotificationService(
                 unreadableCount,
                 skippedCount);
         }
+        if (superseded) return true;
         // Keep an undelivered wake-up eligible while Android rotates its token.
         // Messages can also recheck partial failures without repeating accepted
         // destinations because their outbox persists per-destination progress.

@@ -1,5 +1,5 @@
 import { signal } from '@angular/core';
-import { TestBed } from '@angular/core/testing';
+import { TestBed, fakeAsync, flushMicrotasks, tick } from '@angular/core/testing';
 import { AuthService } from '../../core/services/auth.service';
 import { TranslateService } from '../../core/services/translate.service';
 import { AuthPage } from './auth.page';
@@ -35,6 +35,24 @@ describe('AuthPage access safeguards', () => {
   });
 
   afterEach(() => page.ngOnDestroy());
+
+  it('explains a slow sign-in without sending another request and clears the hint on completion', fakeAsync(() => {
+    let finish!: () => void;
+    auth.loginWithAlias.and.returnValue(new Promise<void>(resolve => finish = resolve));
+    page.alias = 'rio.azul57';
+    page.password = 'valid password';
+    void page.submitAlias();
+    tick(4999);
+    expect(page.slowAccess()).toBeFalse();
+    tick(1);
+    expect(page.slowAccess()).toBeTrue();
+    void page.submitAlias();
+    expect(auth.loginWithAlias).toHaveBeenCalledTimes(1);
+    finish();
+    flushMicrotasks();
+    expect(page.slowAccess()).toBeFalse();
+    expect(page.submitting).toBeFalse();
+  }));
 
   it('preserves drafts between the two signup modes and only submits the chosen identity', async () => {
     page.setAliasMode('register');

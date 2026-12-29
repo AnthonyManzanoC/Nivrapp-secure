@@ -537,6 +537,7 @@
   "LOGIN.ALIAS_ERROR": "别名必须为 3 到 32 个字符：字母、数字、连字符、句点或下划线。",
   "LOGIN.ALIAS_HINT": "Usa 3-32 字符：letras、numeros、punto、guion o guion bajo。",
   "LOGIN.CODE": "验证码",
+  "LOGIN.SLOW_ACCESS": "连接需要一些时间。正在处理你的请求，请勿重复提交。",
   "LOGIN.CODE_SENT": "验证码已发送。",
   "LOGIN.COPY": "通过您的手机或计算机进行私密连接。使用您的 Nivra ID 或别名登录。",
   "LOGIN.CREATE": "创建",

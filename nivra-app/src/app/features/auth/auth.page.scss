@@ -139,6 +139,7 @@ ion-button ion-spinner { width: 19px; height: 19px; }
 .qr-card ion-button { width: 100%; }
 .auth-feedback { display: block; margin-top: 18px; padding: 12px 15px; border: 1px solid var(--access-line); border-radius: 13px; font-size: 13px; line-height: 1.6; }
 .auth-feedback p { margin: 0; }
+.access-wait { color: var(--access-muted); margin: 0; text-align: center; font-size: 13px; line-height: 1.5; }
 .auth-feedback.success { color: #245c3b; background: #e9f4e3; }
 .auth-feedback.failure { color: #913b32; border-color: #e8c3b9; background: #fcf0e9; }
 .recaptcha-slot { width: 1px; height: 1px; overflow: hidden; }

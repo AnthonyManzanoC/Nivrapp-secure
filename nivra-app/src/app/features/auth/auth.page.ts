@@ -71,6 +71,8 @@ export class AuthPage implements OnDestroy {
   notice = '';
   error = '';
   submitting = false;
+  readonly slowAccess = signal(false);
+  private slowAccessTimer?: number;
   private destroyed = false;
   private readonly now = signal(Date.now());
   private readonly countdownTimer = window.setInterval(() => this.now.set(Date.now()), 1000);
@@ -81,6 +83,7 @@ export class AuthPage implements OnDestroy {
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    this.clearSlowAccess();
     this.password = '';
     this.concealPassword();
     window.clearInterval(this.countdownTimer);
@@ -236,11 +239,20 @@ export class AuthPage implements OnDestroy {
     this.capsLockOn = false;
   }
 
+  private clearSlowAccess(): void {
+    window.clearTimeout(this.slowAccessTimer);
+    this.slowAccessTimer = undefined;
+    this.slowAccess.set(false);
+  }
+
   private async run(action: () => Promise<void>): Promise<void> {
     if (this.submitting || this.auth.busy()) {
       return;
     }
     this.submitting = true;
+    if (this.mode === 'alias') {
+      this.slowAccessTimer = window.setTimeout(() => this.slowAccess.set(true), 5000);
+    }
     const context: AuthAction = this.mode === 'alias' ? (this.aliasMode === 'login' ? 'alias-login' : 'alias-register') : this.mode;
     this.error = '';
     this.notice = '';
@@ -251,6 +263,7 @@ export class AuthPage implements OnDestroy {
         this.error = this.describeError(error, context);
       }
     } finally {
+      this.clearSlowAccess();
       this.submitting = false;
     }
   }

@@ -290,7 +290,9 @@ export class TextOutboxService {
       case 'identity': return 'El código de seguridad cambió. Revisa la identidad de tu contacto para continuar.';
       case 'network': return 'Esperando conexión. Nivra volverá a intentar el envío automáticamente.';
       case 'server': return 'El servidor aún no pudo aceptar el mensaje. Nivra volverá a intentarlo automáticamente.';
-      case 'rate-limit': return 'El servidor pidió esperar. El envío continuará automáticamente.';
+      case 'rate-limit': return queued.blocked
+        ? queued.retryAt > Date.now() ? 'El servidor pidió esperar. Nivra comprobará si recibió este mensaje.' : 'No se pudo confirmar el envío. Revisa el mensaje y vuelve a intentarlo.'
+        : 'El servidor pidió esperar. El envío continuará automáticamente.';
       case 'authorization': return 'No se autorizó el envío. Comprueba la sesión y los permisos de este chat.';
       default: return queued.blocked ? 'No se pudo completar el envío. Revisa el mensaje y vuelve a intentarlo.' : 'El mensaje sigue guardado en este equipo y se volverá a intentar.';
     }
@@ -323,7 +325,7 @@ export class TextOutboxService {
       const waiting = entry.retryAt > now && (!retiring || entry.lastFailure === 'cleanup');
       // A previous build may have classified a failed local commit as permanent.
       // A lookup may clear that row, but must never resend a blocked message.
-      const checkOnly = this.recoverAccepted && !entry.deleteAfterRead && entry.lastFailure === 'unknown'
+      const checkOnly = this.recoverAccepted && !entry.deleteAfterRead && (entry.lastFailure === 'unknown' || entry.lastFailure === 'rate-limit')
         && entry.lastStatus === 0 && !this.checkedBlocked.has(entry.id);
       if (this.running.has(key) || this.paused.has(key) || waiting || (!retiring && (!online || (entry.blocked && !checkOnly) || !this.allowed(entry)))) continue;
       this.running.set(key, entry.id);
@@ -353,7 +355,9 @@ export class TextOutboxService {
     try {
       const restored = this.probeAfterRestore.delete(entry.id);
       if (this.recoverAccepted && !entry.deleteAfterRead && (!entry.scheduledFor || entry.scheduleStartedAt)
-          && (restored || entry.attempts > 0 && (!entry.lastFailure || ['unknown', 'network', 'server', 'storage', 'confirmation'].includes(entry.lastFailure)))) {
+          // A rate limit may have interrupted the status lookup after the server
+          // accepted the original POST. Check the same ID again before any replay.
+          && (restored || entry.attempts > 0 && (!entry.lastFailure || ['unknown', 'network', 'server', 'storage', 'confirmation', 'rate-limit'].includes(entry.lastFailure)))) {
         if (entry.blocked) this.checkedBlocked.add(entry.id);
         const accepted = await this.recoverAccepted(structuredClone(entry));
         if (accepted) return await this.acknowledge(entry, scope, epoch);
@@ -369,11 +373,24 @@ export class TextOutboxService {
         // A lookup failure is not evidence to change the original rejection or
         // resend. Retry only this metadata probe, with a bounded background rate.
         const status = Number((error as { status?: number })?.status);
-        if (epoch === this.epoch && (status === 0 || status >= 500 || (error as Error)?.name === 'TimeoutError'
+        if (epoch === this.epoch && ([0, 408, 425, 429].includes(status) || status >= 500
+            || !Number.isFinite(status) && ['NetworkError', 'AbortError', 'TimeoutError'].includes((error as Error)?.name)
             || (error as { code?: string })?.code === 'send_confirmation_pending')) {
-          this.checkedBlocked.delete(entry.id);
-          this.entries.update(rows => rows.map(row => row.id === entry.id && row.blocked
-            ? { ...row, retryAt: Date.now() + 60000 } : row));
+          const wait = this.retryAfterMs(error);
+          const retryAt = Date.now() + Math.max(60_000, wait);
+          await this.mutate(async () => {
+            if (epoch !== this.epoch || this.acknowledged.has(entry.id)) return;
+            const current = this.entries().find(row => row.id === entry.id);
+            if (!current?.blocked || this.isRetiring(current)) return;
+            const next = { ...current, retryAt };
+            if (status === 429 || wait > 0) {
+              next.lastFailure = 'rate-limit';
+              try { await this.persist(scope, next); } catch { /* Keep the wait in memory if storage is unavailable. */ }
+              if (epoch !== this.epoch || this.acknowledged.has(entry.id)) return;
+            }
+            this.checkedBlocked.delete(entry.id);
+            this.entries.update(rows => rows.map(row => row.id === entry.id ? next : row));
+          });
         }
         return;
       }
@@ -383,6 +400,11 @@ export class TextOutboxService {
       this.wakeHints.delete(entry.id);
     }
     await this.acknowledge(entry, scope, epoch);
+  }
+  private retryAfterMs(error: unknown): number {
+    const value = (error as { headers?: { get?(name: string): string | null } })?.headers?.get?.('Retry-After')?.trim();
+    const delay = value ? (/^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now()) : 0;
+    return Number.isSafeInteger(delay) && delay > 0 ? delay : 0;
   }
   private async recordFailure(id: string, scope: string, epoch: number, error: unknown): Promise<void> {
     if (epoch !== this.epoch || this.acknowledged.has(id)) return;
@@ -399,9 +421,7 @@ export class TextOutboxService {
     const transient = code !== 'identity_changed' && (deviceChanged || status === 0 || [408, 425, 429, 500, 502, 503, 504].includes(status)
       || !Number.isFinite(status) && ['NetworkError', 'AbortError'].includes((error as Error)?.name)
       || (error as Error)?.name === 'TimeoutError' || (error as { retryable?: boolean })?.retryable === true);
-    const retryAfter = (error as { headers?: { get?(name: string): string | null } })?.headers?.get?.('Retry-After')?.trim();
-    const hintedDelay = retryAfter ? (/^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now()) : 0;
-    const serverWait = transient && Number.isSafeInteger(hintedDelay) && hintedDelay > 0 ? hintedDelay : 0;
+    const serverWait = transient ? this.retryAfterMs(error) : 0;
     const next = { ...entry, attempts: entry.attempts + 1, blocked: !transient,
       failureSchema: 1,
       lastFailure: serverWait ? 'rate-limit' as const : deviceChanged ? 'recipient-keys' as const : this.failureKind(error, status),

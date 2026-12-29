@@ -545,6 +545,51 @@ describe('durable text outbox', () => {
     expect(disk.size).toBe(0);
   });
 
+  it('rechecks the committed ID after a throttled lookup and restart without posting the text a second time', async () => {
+    let now = Date.now(); spyOn(Date, 'now').and.callFake(() => now);
+    let service = open();
+    const send = jasmine.createSpy().and.rejectWith({ status: 0 });
+    const probe = jasmine.createSpy().and.rejectWith({ status: 503, headers: { get: () => '90' } });
+    service.configure(send, () => true, undefined, undefined, probe); await settle();
+    const first = await service.enqueue({ id: 'chat' } as any, 'Aceptado sin respuesta'); await settle();
+    window.dispatchEvent(new Event('online')); await settle();
+    expect(probe).toHaveBeenCalledTimes(1);
+    TestBed.resetTestingModule(); service = open();
+    probe.and.resolveTo(true);
+    service.configure(send, () => true, undefined, undefined, probe); await settle();
+    now += 89_999; window.dispatchEvent(new Event('online')); await settle();
+    expect(probe).toHaveBeenCalledTimes(1);
+    now++; service.wake(); await settle();
+    expect(probe.calls.allArgs().map(([entry]) => entry.clientMessageId)).toEqual([first.clientMessageId, first.clientMessageId]);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(disk.size).toBe(0);
+  });
+
+  it('retries only the status check after a blocked legacy send encounters 429 and 408', async () => {
+    let now = Date.now(); spyOn(Date, 'now').and.callFake(() => now);
+    let service = open();
+    const send = jasmine.createSpy().and.rejectWith(Error('legacy error'));
+    const probe = jasmine.createSpy().and.rejectWith({ status: 429, headers: { get: () => '120' } });
+    service.configure(send, () => true, undefined, undefined, probe); await settle();
+    const first = await service.enqueue({ id: 'chat' } as any, 'Texto en revisión'); await settle();
+    now += 10_000; service.wake(); await settle();
+    expect(probe).toHaveBeenCalledTimes(1);
+    TestBed.resetTestingModule(); service = open();
+    service.configure(send, () => true, undefined, undefined, probe); await settle();
+    now += 119_999; await service.retry(first.id); await settle();
+    expect(service.entries()[0].blocked).toBeTrue();
+    expect(probe).toHaveBeenCalledTimes(1);
+    probe.and.rejectWith({ status: 408 });
+    now++; service.wake(); await settle();
+    expect(probe).toHaveBeenCalledTimes(2);
+    expect(service.entries()[0].blocked).toBeTrue();
+    probe.and.resolveTo(true);
+    now += 60_000; service.wake(); await settle();
+    expect(probe).toHaveBeenCalledTimes(3);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(disk.size).toBe(0);
+  });
+
   it('can clear a blocked unknown legacy failure by positive evidence alone and never resends it automatically', async () => {
     let now = Date.now(); spyOn(Date, 'now').and.callFake(() => now);
     const service = open(), send = jasmine.createSpy().and.rejectWith(Error('legacy error'));

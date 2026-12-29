@@ -256,6 +256,40 @@ describe('realtime failover and authenticated event scope', () => {
     tick(2000); window.dispatchEvent(new Event('online')); tick(401); flushMicrotasks();
     expect(connection.start).toHaveBeenCalledTimes(1);
   }));
+  it('checks a restored tab and retains a fast second wake after the first probe was cancelled', fakeAsync(() => {
+    const visible = spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    connection.invoke.and.returnValues(new Promise(() => undefined), Promise.resolve([]));
+    void service.connect(); flushMicrotasks();
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: false }));
+    tick(401);
+    expect(connection.invoke).not.toHaveBeenCalled();
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+    tick(400);
+    expect(connection.invoke).toHaveBeenCalledTimes(1);
+    visible.and.returnValue('hidden');
+    document.dispatchEvent(new Event('visibilitychange'));
+    visible.and.returnValue('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('online'));
+    tick(1999);
+    expect(connection.invoke).toHaveBeenCalledTimes(1);
+    tick(1);
+    expect(connection.invoke).toHaveBeenCalledTimes(2);
+    tick(10001);
+    expect(connection.stop).not.toHaveBeenCalled();
+  }));
+
+  it('never probes the previous account after a queued second wake', fakeAsync(() => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    void service.connect(); flushMicrotasks();
+    window.dispatchEvent(new Event('online')); tick(400);
+    window.dispatchEvent(new Event('online'));
+    session.set({ user: { id: 'bob' }, device: { id: 'other' } });
+    tick(2500);
+    expect(connection.invoke).toHaveBeenCalledTimes(1);
+    expect(connection.start).toHaveBeenCalledTimes(1);
+  }));
+
   it('replaces a silent socket after wake without waiting for the full SignalR idle timeout', fakeAsync(() => {
     spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
     connection.invoke.and.returnValue(new Promise(() => undefined));
