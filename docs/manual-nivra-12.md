@@ -161,6 +161,13 @@ Anota la plataforma, versión, hora con zona horaria, red, si la pantalla estaba
 
 El cliente web, los instaladores y los servicios de la API se distribuyen por separado. Actualizar el cliente no actualiza los dos servicios. El despliegue manual corresponde al operador.
 
+La revisión de la API posterior a `v12.0.3` mantiene los clientes publicados. Respalda PostgreSQL antes de iniciar el primer servicio actualizado. Al arrancar, la API aplica `20261229010000_PushDestinationProgress`. Esta migración añade dos columnas sin modificar mensajes, claves o sesiones.
+
+- `call_push_outbox.CompletedPushTokenIdsJson` guarda los identificadores de los destinos que el proveedor ya aceptó para una invitación. Empieza con una lista vacía.
+- `push_tokens.ProviderRejectedAt` registra cuándo el proveedor rechazó una dirección. Empieza sin valor. Durante dos minutos tras el rechazo, los avisos nuevos pueden esperar a que se registre la nueva dirección. Las invitaciones siguen venciendo a los 45 segundos y las confirmaciones de lectura o de respuesta detienen los reintentos correspondientes.
+
+Comprueba que ambos servicios ejecutan el mismo commit de `main`. Si un servicio antiguo procesa un aviso durante la transición, aún puede aplicar la lógica anterior. La aceptación por parte del proveedor indica que recibió la solicitud de envío. Para confirmar la recepción en el teléfono usa la [prueba de entrega](#notificaciones).
+
 ### Antes del despliegue
 
 1. Identifica el commit de `main` que corresponde a la entrega y lee sus notas. Comprueba la compatibilidad de clientes anteriores, revisa migraciones y prepara una copia recuperable de PostgreSQL. La API puede aplicar migraciones al arrancar.
@@ -187,7 +194,7 @@ Los mensajes privados usan cifrado de extremo a extremo con Double Ratchet y un 
 
 ## Estado y pruebas
 
-Revisión del 29 de diciembre de 2026 para la versión 12.0.3. Hay clientes para web, Android y Windows. iOS sigue pendiente. Para activar la comprobación de avisos entre lotes, actualiza las API. Los clientes incluyen las mejoras de reconexión y consulta de envíos pendientes. Esta revisión no añade migraciones de base de datos.
+La tabla reúne las pruebas de los clientes 12.0.3 para web, Android y Windows y las de la actualización posterior de la API en `main`. iOS sigue pendiente. Para aplicar las correcciones de avisos, lecturas e historial, sigue las [instrucciones de despliegue](#para-quien-administra-las-api).
 
 | Área evaluada | Resultado reproducido en un entorno aislado |
 | --- | --- |
@@ -196,10 +203,10 @@ Revisión del 29 de diciembre de 2026 para la versión 12.0.3. Hay clientes para
 | Teléfono conectado | Con tres sesiones de una misma cuenta y otra de un contacto, las cuatro recibieron la conversación completa de 28 textos y cuatro fotos. Se comparó cada foto descifrada byte por byte. Al leer desde web, teléfono o escritorio, las tres sesiones actualizaron únicamente los mensajes marcados. El siguiente mensaje siguió sin leer. |
 | Teléfono desconectado | En otra conversación de prueba con historial previo, las cuatro sesiones terminaron con los 38 mensajes previstos. Tras dos interrupciones, la web recuperó 29 mensajes y la sesión móvil recuperó 37 sin duplicarlos. |
 | Android y Windows | Pasaron 108 pruebas de Android para la compilación de distribución. Electron abrió el módulo de cifrado, recuperó el historial y repitió un envío con el mismo identificador en un perfil aislado. |
-| Entrega y lectura | Pasaron 35 comprobaciones de envío, reintento y confirmaciones con PostgreSQL y 34 de historial de cuenta. Se simularon cuatro sesiones con direcciones independientes. |
-| Carga | 480 solicitudes para 240 mensajes distintos, con hasta 16 solicitudes simultáneas, tardaron 4,125 segundos. Hubo cero errores, pérdidas y duplicados en esta ejecución. |
-| Sincronización | Con 4.098 sobres cifrados que compartían fecha, la mediana de 15 consultas fue de 15,1 ms. Las 32 lecturas con concurrencia de ocho terminaron sin errores. |
-| Avisos | Pasaron 29 controles de privacidad y entrega. Se simuló una sesión válida tras seis días de inactividad, además de sesiones caducadas y cerradas. Se comprobó que leer o contestar durante el primer lote impide enviar avisos a los destinos de los lotes siguientes. |
+| Entrega y lectura | Pasaron 38 comprobaciones de envío, reintento y confirmaciones con PostgreSQL y 36 de historial. Dos sesiones confirmaron simultáneamente los mismos 96 mensajes en 24 ms. Una tercera recuperó el conjunto exacto. El mensaje siguiente siguió sin leer. |
+| Carga | 480 solicitudes para 240 mensajes distintos, con hasta 16 solicitudes simultáneas, tardaron 2,529 segundos. Hubo cero errores, pérdidas y duplicados en esta ejecución. |
+| Sincronización | Con 4.098 sobres cifrados que compartían fecha, la mediana de 15 consultas fue de 12,3 ms. Las 32 lecturas con concurrencia de ocho terminaron sin errores. Se recuperó también una copia anterior al último punto de sincronización. |
+| Avisos | Pasaron 37 controles de privacidad y entrega con un proveedor simulado. Tras seis días de inactividad simulada, el proveedor rechazó una dirección durante una llamada. Al renovar el registro, aceptó la invitación y dos mensajes una sola vez en la dirección nueva, sin repetir avisos en los otros ocho destinos. También se probaron bajas voluntarias, sesiones caducadas y cerradas, lecturas y respuestas durante la entrega. |
 | Llamadas | En tres rondas en Chrome sin TURN se probaron voz, paso a video, apagado y sustitución de cámara y dos reinicios ICE por ronda. En cada grupal, dos clientes mantuvieron el audio y el video al salir el tercero. Al volver, los tres recibieron las 12 pistas cifradas. Las fuentes de audio y video eran simuladas. |
 | Cifrado | Se comprobó la interoperabilidad entre el cliente y .NET con PostgreSQL durante ocho turnos de intercambio híbrido, incluida la retirada de claves de un solo uso. |
 

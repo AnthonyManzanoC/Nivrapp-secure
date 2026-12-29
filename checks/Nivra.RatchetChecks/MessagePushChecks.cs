@@ -43,7 +43,7 @@ public static class MessagePushChecks
             return JsonSerializer.Serialize(new {endpoint="https://push-fixture.invalid/"+id,keys=new {p256dh=B64([4,..point.X!,..point.Y!]),auth=B64(RandomNumberGenerator.GetBytes(16))}});
         }
         DeviceRecord Device(string id,string user,bool revoked=false)=>new() {Id=id,UserId=user,Name="Synthetic push destination",IsTrusted=true,CreatedAt=now,RevokedAt=revoked?now:null};
-        MessageEnvelope Message(string id)=>new() {Id=id,ClientMessageId=id,ConversationId=chatId,SenderUserId=sender,SenderDeviceId="dev-push-sender",ServerReceivedAt=now,
+        MessageEnvelope Message(string id, DateTimeOffset? received = null)=>new() {Id=id,ClientMessageId=id,ConversationId=chatId,SenderUserId=sender,SenderDeviceId="dev-push-sender",ServerReceivedAt=received ?? now,
             Recipients=[new() {UserId=sender,DeviceId="dev-push-sender",Ciphertext="opaque"},new() {UserId=recipient,DeviceId="dev-push-00",Ciphertext="opaque"}]};
         await Mutate(db=>
         {
@@ -105,6 +105,17 @@ public static class MessagePushChecks
         first=await ReadJob(firstMessage);
         Check(first.CompletedAt is not null && MessagePushOutbox.CompletedDestinations(first).Count==9 && transport.Succeeded["push-token-08"]==1,
             "a replacement worker resumes persisted per-destination progress without notifying an already acknowledged device again");
+        const string voluntary = "msg-after-voluntary-unregister";
+        await Mutate(db =>
+        {
+            var message = Message(voluntary, DateTimeOffset.UtcNow);
+            db.Messages.Add(message);
+            MessagePushOutbox.Enqueue(db, message);
+            return Task.CompletedTask;
+        });
+        await worker.RunOnceAsync(CancellationToken.None);
+        Check((await ReadJob(voluntary)).CompletedAt is not null && !transport.Attempts.ContainsKey("push-token-10"),
+            "a recently disabled address neither receives nor holds subsequent alerts");
         transport.Attempts.Clear();transport.Succeeded.Clear();
         const string privateRead="msg-push-account-read";
         await Mutate(db=>
@@ -171,6 +182,11 @@ public static class MessagePushChecks
                 "an answer during the first batch stops later ringing alerts and preserves the silent dismissal");
         });
         transport.RejectAsync = null;
+        transport.Attempts.Clear(); transport.Succeeded.Clear();
+        await callWorker.RunOnceAsync(CancellationToken.None);
+        Check(transport.Succeeded.Count == 8 && !transport.Attempts.ContainsKey("push-token-00") &&
+            transport.Succeeded.Values.All(count => count == 1),
+            "a silent answer reaches each sibling even when its ringing notification was already acknowledged");
         transport.Attempts.Clear(); transport.Succeeded.Clear();
         const string racingMessage="msg-push-racing";
         await Mutate(db=>{var message=Message(racingMessage);db.Messages.Add(message);MessagePushOutbox.Enqueue(db,message);return Task.CompletedTask;});
@@ -276,6 +292,62 @@ public static class MessagePushChecks
             transport.Succeeded.Count==9 && transport.Succeeded.Values.All(count=>count==1),
             "replacement mobile address receives the pending message once without replaying other sessions");
 
+        // The recipient last opened the phone six days ago. A provider can
+        // reject that route during a call before the message worker even starts.
+        const string rotatingCall = "cal-rotate-with-pc", duringCall = "msg-rotate-with-pc";
+        await Mutate(db =>
+        {
+            var call = new CallSession { Id=rotatingCall, ConversationId=chatId, InitiatorUserId=sender,
+                ParticipantUserIds=[sender,recipient], StartedAt=DateTimeOffset.UtcNow, Status=CallStatus.Ringing, Type=CallType.Video };
+            db.Calls.Add(call);
+            CallPushOutbox.Enqueue(db, call);
+            var message = Message(duringCall);
+            db.Messages.Add(message);
+            MessagePushOutbox.Enqueue(db, message);
+            return Task.CompletedTask;
+        });
+        transport.Attempts.Clear(); transport.Succeeded.Clear();
+        transport.RejectAsync = id => Task.FromResult(id == "refreshed-phone");
+        await callWorker.RunOnceAsync(CancellationToken.None);
+        transport.RejectAsync = null;
+        await Mutate(async db =>
+        {
+            var row = await db.CallPushOutbox.SingleAsync(item => item.CallId == rotatingCall);
+            Check(row.CompletedAt is null && JsonSerializer.Deserialize<string[]>(row.CompletedPushTokenIdsJson)!.Length == 8
+                && transport.Succeeded.Count == 8, "a PC accepting a video call cannot mask a rejected phone address");
+            row.NextAttemptAt = DateTimeOffset.UtcNow.AddSeconds(-1);
+        });
+        var restarted = new CallPushOutboxWorker(scopes, TimeProvider.System, NullLogger<CallPushOutboxWorker>.Instance);
+        await restarted.RunOnceAsync(CancellationToken.None);
+        Check(transport.Succeeded.Count == 8 && transport.Succeeded.Values.All(n => n == 1),
+            "a replacement worker preserves accepted rings while the phone has no route");
+        await worker.RunOnceAsync(CancellationToken.None);
+        Check((await ReadJob(duringCall)).CompletedAt is null && transport.Succeeded.Values.All(n => n == 2),
+            "a first message attempt notices the phone address rejected by a concurrent call");
+        const string afterRejection = "msg-after-invalid-address";
+        await Mutate(db =>
+        {
+            var message = Message(afterRejection, DateTimeOffset.UtcNow);
+            db.Messages.Add(message);
+            MessagePushOutbox.Enqueue(db, message);
+            return Task.CompletedTask;
+        });
+        await worker.RunOnceAsync(CancellationToken.None);
+        Check((await ReadJob(afterRejection)).CompletedAt is null && transport.Succeeded.Values.All(n => n == 3),
+            "a message arriving just after the rejection also waits for the phone to renew");
+        Check(await RenewPhone("recovered-route", Subscription("recovered-route")), "the sleeping phone registers a fresh address");
+        await restarted.RunOnceAsync(CancellationToken.None);
+        await worker.RunOnceAsync(CancellationToken.None);
+        await Mutate(async db =>
+        {
+            var row = await db.CallPushOutbox.SingleAsync(item => item.CallId == rotatingCall);
+            Check(row.CompletedAt is not null && (await ReadJob(duringCall)).CompletedAt is not null &&
+                (await ReadJob(afterRejection)).CompletedAt is not null &&
+                transport.Succeeded.GetValueOrDefault("recovered-route") == 3 &&
+                transport.Succeeded.Count == 9 && transport.Succeeded.Values.All(n => n == 3),
+                "the replacement route receives the call and both messages once without repeating other devices");
+        });
+
         // Simulate an installation whose only remaining address just expired.
         await Mutate(async db=>
         {
@@ -283,11 +355,11 @@ public static class MessagePushChecks
                 token.RevokedAt=now;
         });
         transport.Attempts.Clear();transport.Succeeded.Clear();
-        transport.RejectAsync=id=>Task.FromResult(id=="refreshed-phone");
+        transport.RejectAsync=id=>Task.FromResult(id=="recovered-route");
         var callExpiry=DateTimeOffset.UtcNow.AddSeconds(60);
         async Task<bool> RingPhone()=>await pushes.DispatchIncomingCallAsync(recipient,chatId,"call-push-renewed",sender,
             "Synthetic",CallType.Voice,callExpiry,CancellationToken.None);
-        Check(!await RingPhone() && transport.Attempts.GetValueOrDefault("refreshed-phone")==1 && transport.Succeeded.IsEmpty,
+        Check(!await RingPhone() && transport.Attempts.GetValueOrDefault("recovered-route")==1 && transport.Succeeded.IsEmpty,
             "an invitation with only a retired destination stays retryable until its original deadline");
         transport.RejectAsync=null;
         const string awaitingAddress="msg-push-waiting-address", pendingCall="call-awaiting-address";

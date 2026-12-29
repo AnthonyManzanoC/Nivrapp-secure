@@ -482,6 +482,7 @@ public sealed class PushTokenRecord
     public string? TokenCiphertext { get; set; }
     public DateTimeOffset CreatedAt { get; init; }
     public DateTimeOffset? RevokedAt { get; set; }
+    public DateTimeOffset? ProviderRejectedAt { get; set; }
 }
 
 public sealed class AdCampaign

@@ -14,4 +14,6 @@ public sealed class CallPushOutboxItem
     public DateTimeOffset? CompletedAt { get; set; }
     public string? AnsweredDeviceId { get; set; }
     public DateTimeOffset? DismissedAt { get; set; }
+    // Routing record IDs only. Silent dismissals are a separate delivery phase.
+    public string CompletedPushTokenIdsJson { get; set; } = "[]";
 }

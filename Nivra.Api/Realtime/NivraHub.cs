@@ -314,15 +314,16 @@ public sealed class NivraHub(
         }
 
         if (ids.Count == 0) return;
-        await Clients.Group(GroupsFor.User(currentUser.UserId)).SendAsync("sync_read_receipts", new
-        {
-            conversationId,
-            messageIds = ids,
-            openedMessageIds = openedIds,
-            userId = currentUser.UserId,
-            sourceDeviceId = currentUser.DeviceId,
-            at = now
-        }, Context.ConnectionAborted);
+        await AccountMessageReads.NotifyCommittedAsync(token =>
+            Clients.Group(GroupsFor.User(currentUser.UserId)).SendAsync("sync_read_receipts", new
+            {
+                conversationId,
+                messageIds = ids,
+                openedMessageIds = openedIds,
+                userId = currentUser.UserId,
+                sourceDeviceId = currentUser.DeviceId,
+                at = now
+            }, token), logger);
     }
 
     public async Task CallAnsweredElsewhere(string callId)

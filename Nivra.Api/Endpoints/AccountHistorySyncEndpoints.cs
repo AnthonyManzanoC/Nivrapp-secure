@@ -72,8 +72,14 @@ public static partial class EndpointExtensions
                 }
                 if(additions.Count>0){
                     var budget=Math.Clamp(configuration.GetValue<long?>("HistorySync:MaxBytesPerAccount")??134217728,1048576,1073741824);
-                    var used=await db.AccountHistorySync.Where(item=>item.UserId==current.UserId).SumAsync(item=>(long?)item.EnvelopeJson.Length,ct)??0;
-                    if(used+additions.Sum(item=>(long)item.EnvelopeJson.Length)>budget)return Results.Json(new{code="history_archive_storage_limit"},statusCode:507);
+                    // octet_length reads the stored size without inflating every
+                    // large ciphertext just to count characters on each upload.
+                    var used = await db.Database.SqlQuery<long>($"""
+                        SELECT COALESCE(SUM(octet_length("EnvelopeJson")), 0) AS "Value"
+                        FROM public.account_history_sync WHERE "UserId" = {current.UserId}
+                        """).SingleAsync(ct);
+                    if (used + additions.Sum(item => (long)System.Text.Encoding.UTF8.GetByteCount(item.EnvelopeJson)) > budget)
+                        return Results.Json(new{code="history_archive_storage_limit"},statusCode:507);
                     db.AccountHistorySync.AddRange(additions);
                     await db.SaveChangesAsync(ct);
                 }
@@ -110,37 +116,49 @@ public static partial class EndpointExtensions
             if(root is null)return Results.Conflict(new{code="account_identity_required"});
             var accountArchive = db.Set<AccountHistorySyncItem>().AsNoTracking()
                 .Where(row => row.UserId == current.UserId && row.RootKey == root.RootKey);
-            var rows = await accountArchive.Where(row => row.Id > cursor).OrderBy(row => row.Id).Take(AccountHistoryPageSize + 1).ToListAsync(ct);
+            // Page using metadata only. The look-ahead row and ineligible
+            // entries can each contain a large encrypted attachment envelope.
+            var rows = await accountArchive.Where(row => row.Id > cursor).OrderBy(row => row.Id)
+                .Select(row => new { row.Id, row.MessageId }).Take(AccountHistoryPageSize + 1).ToListAsync(ct);
             var page = rows.Take(AccountHistoryPageSize).ToList();
             var pageIds = page.Select(row => row.MessageId).ToList();
             var missingHints = hintedIds.Except(pageIds, StringComparer.Ordinal).ToArray();
             // A newly committed row can be delivered ahead of a large backlog;
             // only the ordinary ascending page advances the durable cursor.
-            List<AccountHistorySyncItem> priority = [];
+            List<string> priority = [];
             if (hintedIds.Length == 0 && latest == true)
             {
                 // A device that was asleep may have missed the hint. Read one
                 // bounded recent window while the contiguous scan catches up.
-                priority = await accountArchive.Where(row => !pageIds.Contains(row.MessageId))
-                    .OrderByDescending(row => row.Id).Take(AccountHistoryPageSize).ToListAsync(ct);
+                // Bound the latest window before removing overlaps. A nearly
+                // caught-up session should not re-open a second page of old
+                // messages just because the first page contains the newest IDs.
+                priority = await accountArchive.OrderByDescending(row => row.Id)
+                    .Take(AccountHistoryPageSize).Where(row => !pageIds.Contains(row.MessageId))
+                    .Select(row => row.MessageId).ToListAsync(ct);
             }
             else if (missingHints.Length > 0)
             {
-                priority = await accountArchive.Where(row => missingHints.Contains(row.MessageId)).OrderBy(row => row.Id).ToListAsync(ct);
+                priority = await accountArchive.Where(row => missingHints.Contains(row.MessageId))
+                    .OrderBy(row => row.Id).Select(row => row.MessageId).ToListAsync(ct);
             }
-            var ids = pageIds.Concat(priority.Select(row => row.MessageId)).ToList();
+            var ids = pageIds.Concat(priority).ToList();
             var now=clock.GetUtcNow();
-            var permitted=await ArchivableHistory(db,current.UserId,ids,now).Select(row=>row.Id).ToHashSetAsync(StringComparer.Ordinal,ct);
+            var permitted = ArchivableHistory(db, current.UserId, ids, now).Select(message => message.Id);
+            var envelopes = ids.Count == 0 ? new Dictionary<string, string>(StringComparer.Ordinal)
+                : await accountArchive.Where(row => permitted.Contains(row.MessageId))
+                    .Select(row => new { row.MessageId, row.EnvelopeJson })
+                    .ToDictionaryAsync(row => row.MessageId, row => row.EnvelopeJson, StringComparer.Ordinal, ct);
             // Bounded pruning of expired/deleted content, including rows already behind this device's cursor.
             var stale=await db.Set<AccountHistorySyncItem>().Where(row=>row.UserId==current.UserId&&db.Messages.Any(message=>message.Id==row.MessageId&&
                 (message.DeleteAfterRead||message.ExpiresAt!=null&&message.ExpiresAt<=now||message.Receipts.Any(receipt=>receipt.UserId==current.UserId&&receipt.DeletedAt!=null))))
                 .OrderBy(row=>row.Id).Select(row=>row.Id).Take(64).ToListAsync(ct);
             if(stale.Count>0)await db.Set<AccountHistorySyncItem>().Where(row=>row.UserId==current.UserId&&stale.Contains(row.Id)).ExecuteDeleteAsync(ct);
-            IEnumerable<AccountHistoryEnvelope?> PermittedRows(IEnumerable<AccountHistorySyncItem> batch) =>
-                batch.Where(row => permitted.Contains(row.MessageId)).Select(row => JsonSerializer.Deserialize<AccountHistoryEnvelope>(row.EnvelopeJson, AccountIdentityPolicy.Json));
+            IEnumerable<AccountHistoryEnvelope?> PermittedRows(IEnumerable<string> batch) =>
+                batch.Where(envelopes.ContainsKey).Select(id => JsonSerializer.Deserialize<AccountHistoryEnvelope>(envelopes[id], AccountIdentityPolicy.Json));
             return Results.Ok(new
             {
-                messages = PermittedRows(page),
+                messages = PermittedRows(pageIds),
                 recent = PermittedRows(priority),
                 next = (page.Count == 0 ? cursor : page[^1].Id).ToString(CultureInfo.InvariantCulture),
                 hasMore = rows.Count > AccountHistoryPageSize

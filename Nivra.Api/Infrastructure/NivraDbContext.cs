@@ -715,6 +715,7 @@ public sealed class NivraDbContext(DbContextOptions<NivraDbContext> options) : D
             entity.Property(item => item.RecipientUserId).HasMaxLength(64);
             entity.Property(item => item.LeaseId).HasMaxLength(32);
             entity.Property(item => item.AnsweredDeviceId).HasMaxLength(64);
+            entity.Property(item => item.CompletedPushTokenIdsJson).HasDefaultValue("[]").IsRequired();
             entity.HasIndex(item => new { item.CompletedAt, item.NextAttemptAt, item.LeaseUntil });
             entity.HasIndex(item => item.ExpiresAt);
             entity.HasOne<CallSession>().WithMany().HasForeignKey(item => item.CallId).OnDelete(DeleteBehavior.Cascade);

@@ -217,6 +217,28 @@ public static class MessageDeliveryChecks
             Check(await db.Messages.CountAsync(row=>received.Contains(row.Id)&&row.Receipts.Any(receipt=>receipt.UserId==peerUser&&receipt.DeviceId==peerDevice&&receipt.DeliveredAt!=null))==24,
                 "recipient acknowledgements persist correctly after the concurrent load burst");
         }
+        var batch = persistedIds.Skip(32).Take(96).ToList();
+        var readTime = System.Diagnostics.Stopwatch.StartNew();
+        var receivedCounts = await Task.WhenAll(new[] { "bob-hybrid", "bob-client-two" }.Select(async account =>
+        {
+            using var response = await Post(account, "/messages/sync/read",
+                new AccountMessageReadRequest(chatId, [..batch, batch[0], privateReadId]));
+            return (await response.Content.ReadFromJsonAsync<MessageSyncAckResponse>(json))?.Acknowledged;
+        }));
+        readTime.Stop();
+        Check(receivedCounts.All(count => count == batch.Count),
+            "two sessions acknowledge the same batch without duplicates or reviving a deleted message");
+        using (var state = await Post("bob-client", "/messages/sync/read-state",
+            new MessageSyncAckRequest([..batch, privateReadId, persistedIds[128]])))
+        {
+            var rows = await state.Content.ReadFromJsonAsync<List<AccountMessageReadState>>(json);
+            Check(rows?.Count == batch.Count && batch.ToHashSet().SetEquals(rows.Select(row => row.MessageId)),
+                "a third session sees the exact batch while the next message stays unread");
+        }
+        using (var state = await Post("alice-hybrid", "/messages/sync/read-state", new MessageSyncAckRequest(batch)))
+            Check((await state.Content.ReadFromJsonAsync<List<AccountMessageReadState>>(json))?.Count == 0,
+                "concurrent account reads never expose a private acknowledgment to the sender");
+        Console.WriteLine($"READ_LOAD sessions=2 messages={batch.Count} elapsedMs={readTime.ElapsedMilliseconds}");
         Console.WriteLine($"LOAD messages={loadMessages} httpSends={loadMessages*2} maxConcurrentRequests={concurrentPairs*2} elapsedMs={elapsed.ElapsedMilliseconds} errors=0 duplicates=0 lost=0; isolated PostgreSQL synthetic frames, not a production capacity estimate");
         await Mutate(async db=>(await db.Devices.SingleAsync(row=>row.Id==peerDevice)).RevokedAt=DateTimeOffset.UtcNow);
         try

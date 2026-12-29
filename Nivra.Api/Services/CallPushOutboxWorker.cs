@@ -72,6 +72,13 @@ public sealed class CallPushOutboxWorker(IServiceScopeFactory scopes, TimeProvid
         var caller = call is null || job.AnsweredDeviceId != null ? null : await db.Users.AsNoTracking().FirstOrDefaultAsync(user => user.Id == call.InitiatorUserId, ct);
         var pushes = scope.ServiceProvider.GetRequiredService<PushNotificationService>();
         var destinationOffset = (job.Attempts - 1) * PushNotificationService.ParallelBatchSize;
+        var owned = db.CallPushOutbox.Where(item => item.CallId == job.CallId &&
+            item.RecipientUserId == job.RecipientUserId && item.LeaseId == lease);
+        // Only deduplicate the invitation. Once someone answers, every other
+        // device still needs the separate silent dismissal, even if it rang.
+        using var progress = new PushDeliveryProgress(job.CompletedPushTokenIdsJson, json =>
+            owned.Where(item => item.CompletedAt == null && item.AnsweredDeviceId == null)
+                .ExecuteUpdateAsync(update => update.SetProperty(item => item.CompletedPushTokenIdsJson, json), ct));
         var result = await CallPushOutbox.DispatchAsync(call, job, clock.GetUtcNow(), (expires, token) => job.AnsweredDeviceId is { } answeredDevice
             ? pushes.DispatchCallAnsweredElsewhereAsync(job.RecipientUserId, job.CallId, call?.ParticipantSessions.GetValueOrDefault(job.RecipientUserId)?.DeviceId ?? answeredDevice, expires, token, destinationOffset)
             : pushes.DispatchIncomingCallAsync(job.RecipientUserId, call!.ConversationId, call.Id, call.InitiatorUserId,
@@ -79,9 +86,9 @@ public sealed class CallPushOutboxWorker(IServiceScopeFactory scopes, TimeProvid
                 next => CallPushOutbox.PendingRecipient(db, job.CallId, job.RecipientUserId).AnyAsync(item =>
                     item.LeaseId == lease && item.AnsweredDeviceId == null && db.Calls.Any(current =>
                         current.Id == item.CallId && current.EndedAt == null &&
-                        (current.Status == CallStatus.Ringing || current.Status == CallStatus.Active)), next)), ct);
+                        (current.Status == CallStatus.Ringing || current.Status == CallStatus.Active)), next),
+                progress.Completed, id => progress.RecordAsync(id, ct), job.CreatedAt), ct);
         now = clock.GetUtcNow();
-        var owned = db.CallPushOutbox.Where(item => item.CallId == job.CallId && item.RecipientUserId == job.RecipientUserId && item.LeaseId == lease);
         if (result != CallPushDelivery.Retry || now >= job.ExpiresAt)
             await owned.ExecuteUpdateAsync(update => update.SetProperty(item => item.CompletedAt, now)
                 .SetProperty(item => item.DismissedAt, job.AnsweredDeviceId == null ? (DateTimeOffset?)null : now)

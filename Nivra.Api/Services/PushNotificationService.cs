@@ -174,7 +174,7 @@ public sealed class PushNotificationService(
                 ["tag"] = $"nivra-message-{conversationId}"
             },
             cancellationToken, parallelDelivery: true, completedPushTokenIds: completedPushTokenIds, completePushToken: completePushToken,
-            destinationOffset: destinationOffset, messageQueuedAt: queuedAt, canContinue: canContinue);
+            destinationOffset: destinationOffset, queuedAt: queuedAt, canContinue: canContinue);
 
     public async Task SendIncomingCallAsync(
         string userId,
@@ -209,7 +209,9 @@ public sealed class PushNotificationService(
 
     public Task<bool> DispatchIncomingCallAsync(string userId, string? conversationId, string callId,
         string callerUserId, string callerName, CallType callType, DateTimeOffset expiresAt, CancellationToken cancellationToken,
-        int destinationOffset = 0, Func<CancellationToken, Task<bool>>? canContinue = null) =>
+        int destinationOffset = 0, Func<CancellationToken, Task<bool>>? canContinue = null,
+        IReadOnlySet<string>? completedPushTokenIds = null, Func<string, Task>? completePushToken = null,
+        DateTimeOffset? queuedAt = null) =>
         SendToUserAsync(userId, "Nivra", callType == CallType.Video ? $"{callerName} te llama por video" : $"{callerName} te llama",
             new Dictionary<string, string>
             {
@@ -218,7 +220,8 @@ public sealed class PushNotificationService(
                 ["expiresAt"] = expiresAt.ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture),
                 ["conversationId"] = conversationId ?? "", ["pushIntent"] = "wake_call", ["silent"] = "1",
                 ["tag"] = $"nivra-call-{callId}"
-            }, cancellationToken, silentDataOnly: true, parallelDelivery: true, destinationOffset: destinationOffset, canContinue: canContinue);
+            }, cancellationToken, silentDataOnly: true, parallelDelivery: true, destinationOffset: destinationOffset,
+            canContinue: canContinue, completedPushTokenIds: completedPushTokenIds, completePushToken: completePushToken, queuedAt: queuedAt);
 
     public Task<bool> DispatchCallAnsweredElsewhereAsync(string userId,string callId,string answeredDeviceId,DateTimeOffset expiresAt,CancellationToken ct,
         int destinationOffset = 0) =>
@@ -357,7 +360,7 @@ public sealed class PushNotificationService(
         IReadOnlySet<string>? completedPushTokenIds = null,
         Func<string, Task>? completePushToken = null,
         int destinationOffset = 0,
-        DateTimeOffset? messageQueuedAt = null,
+        DateTimeOffset? queuedAt = null,
         Func<CancellationToken, Task<bool>>? canContinue = null)
     {
         var pushOptions = options.CurrentValue;
@@ -415,25 +418,31 @@ public sealed class PushNotificationService(
         {
             return excludeDeviceId != null; // No other linked device needs to stop ringing.
         }
-        // On a partial retry a phone whose old address was rejected can disappear
+        // A phone whose old address was rejected by another job can disappear
         // from the query while another session is already acknowledged. Keep the
         // original job available for its replacement, without resending to the PC.
         // Use the actual snapshot above so a concurrent registration cannot be
         // mistaken for a destination that we already tried.
         var waitingForRotation = false;
-        if (pushType == "message" && messageQueuedAt is { } queued && completedPushTokenIds is { Count: > 0 })
+        if (pushType is "message" or "incoming_call" && queuedAt is { } queued && completedPushTokenIds is not null)
         {
+            // A second alert can be created between a provider rejection and
+            // native renewal. Cover that burst without holding future alerts
+            // indefinitely for a retired installation or an explicit opt-out.
+            var recentRejection = now.AddMinutes(-2);
             var activeDevices = tokens.Select(token => token.DeviceId).Distinct().ToArray();
             var acknowledged = completedPushTokenIds.ToArray();
             waitingForRotation = await db.PushTokens.AsNoTracking().AnyAsync(old =>
-                old.UserId == userId && old.RevokedAt > queued && !acknowledged.Contains(old.Id) &&
+                old.UserId == userId && (old.RevokedAt > queued ||
+                    (old.ProviderRejectedAt > recentRejection && old.ProviderRejectedAt == old.RevokedAt)) &&
+                !acknowledged.Contains(old.Id) &&
                 !activeDevices.Contains(old.DeviceId) &&
                 db.Devices.Any(device => device.UserId == userId && device.Id == old.DeviceId &&
                     device.IsTrusted && device.RevokedAt == null) &&
                 db.Sessions.Any(session => session.UserId == userId && session.DeviceId == old.DeviceId &&
                     session.RevokedAt == null && session.ExpiresAt > now), cancellationToken);
         }
-        // Keep a bounded send batch. The durable message dispatcher also records progress.
+        // Keep a bounded send batch. Both durable dispatchers record progress.
         if (completedPushTokenIds is not null) tokens.RemoveAll(token => completedPushTokenIds.Contains(token.Id));
         if (tokens.Count == 0) return !waitingForRotation;
         // Advance the starting batch on durable retries too: permanently slow
@@ -537,7 +546,8 @@ public sealed class PushNotificationService(
                     current.Id == rejected.Id && current.UserId == userId && current.DeviceId == rejected.DeviceId &&
                     current.RevokedAt == null && current.Provider == rejected.Provider &&
                     current.TokenHash == rejected.TokenHash && current.TokenCiphertext == rejected.TokenCiphertext)
-                .ExecuteUpdateAsync(update => update.SetProperty(current => current.RevokedAt, retiredAt), cancellationToken);
+                .ExecuteUpdateAsync(update => update.SetProperty(current => current.RevokedAt, retiredAt)
+                    .SetProperty(current => current.ProviderRejectedAt, retiredAt), cancellationToken);
             if (retired == 0) obsoleteRejection = true;
         }
 
@@ -555,8 +565,7 @@ public sealed class PushNotificationService(
         }
         if (superseded) return true;
         // Keep an undelivered wake-up eligible while Android rotates its token.
-        // Messages can also recheck partial failures without repeating accepted
-        // destinations because their outbox persists per-destination progress.
+        // Durable jobs can recheck partial failures without ringing accepted destinations again.
         if (!invalid.IsEmpty && (sentCount == 0 || obsoleteRejection || completePushToken is not null)) return false;
         return !waitingForRotation && transientCount == 0 && unreadableCount == 0 && skippedCount == 0;
     }

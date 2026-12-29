@@ -2169,14 +2169,15 @@ public static partial class EndpointExtensions
             var ids = await AccountMessageReads.RecordAsync(db, request.ConversationId, AccountReadMessageIds(request.MessageIds), current.UserId, now, cancellationToken);
             if (ids.Count > 0)
             {
-                await hub.Clients.Group(GroupsFor.User(current.UserId)).SendAsync("sync_read_receipts", new
-                {
-                    conversationId = request.ConversationId,
-                    messageIds = ids,
-                    userId = current.UserId,
-                    sourceDeviceId = current.DeviceId,
-                    at = now
-                }, cancellationToken);
+                await AccountMessageReads.NotifyCommittedAsync(token =>
+                    hub.Clients.Group(GroupsFor.User(current.UserId)).SendAsync("sync_read_receipts", new
+                    {
+                        conversationId = request.ConversationId,
+                        messageIds = ids,
+                        userId = current.UserId,
+                        sourceDeviceId = current.DeviceId,
+                        at = now
+                    }, token), http.RequestServices.GetRequiredService<ILogger<NivraHub>>());
             }
             return Results.Ok(new MessageSyncAckResponse(ids.Count, now));
         });
@@ -2327,15 +2328,16 @@ public static partial class EndpointExtensions
             await store.SaveChangesAsync(cancellationToken);
             if (request.Kind == ReceiptKind.Read)
             {
-                await hub.Clients.Group(GroupsFor.User(current.UserId)).SendAsync("sync_read_receipts", new
-                {
-                    conversationId = message.ConversationId,
-                    messageIds = new[] { messageId },
-                    openedMessageIds = openedViewOnce ? new[] { messageId } : Array.Empty<string>(),
-                    userId = current.UserId,
-                    sourceDeviceId = current.DeviceId,
-                    at = now
-                }, cancellationToken);
+                await AccountMessageReads.NotifyCommittedAsync(token =>
+                    hub.Clients.Group(GroupsFor.User(current.UserId)).SendAsync("sync_read_receipts", new
+                    {
+                        conversationId = message.ConversationId,
+                        messageIds = new[] { messageId },
+                        openedMessageIds = openedViewOnce ? new[] { messageId } : Array.Empty<string>(),
+                        userId = current.UserId,
+                        sourceDeviceId = current.DeviceId,
+                        at = now
+                    }, token), http.RequestServices.GetRequiredService<ILogger<NivraHub>>());
             }
             await hub.Clients.Group(GroupsFor.User(message.SenderUserId)).SendAsync("message.receipt", new
             {

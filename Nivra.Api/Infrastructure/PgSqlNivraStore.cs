@@ -433,6 +433,7 @@ public sealed class PgSqlNivraStore(NivraDbContext db) : INivraStore
                 existing.Provider = pushToken.Provider;
                 existing.TokenCiphertext = pushToken.TokenCiphertext;
                 existing.RevokedAt = null;
+                existing.ProviderRejectedAt = null;
             }
             await db.SaveChangesAsync(cancellationToken);
             if (newDestination && pushToken.Provider.ToLowerInvariant() is "fcm" or "fcm-fid" or "fcmfid" or "webpush")

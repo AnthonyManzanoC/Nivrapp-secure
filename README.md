@@ -2,6 +2,8 @@
 
 Código actual **12.0.3**, Android **build 83**. Revisión del 29 de diciembre de 2026.
 
+**API posterior a v12.0.3 en `main`**. La corrección de avisos e historial funciona con los clientes publicados. Antes de actualizar ambos servicios, respalda PostgreSQL y revisa la [migración y las pruebas](docs/manual-nivra-12.md#estado-y-pruebas).
+
 Nivra es un mensajero con chats privados y grupales, contactos, comunidades, historias, listas de difusión, bóveda y llamadas. Comparte una interfaz Angular/Ionic entre Web, Android (Capacitor) y Windows (Electron); la API .NET usa PostgreSQL y SignalR.
 
 La [revisión de estabilidad del 14 de noviembre](docs/reliability-review-2026-11-14.md) registra fallos reproducidos, correcciones locales, comprobaciones del servicio público y un recorrido de aceptación por función y dispositivo.

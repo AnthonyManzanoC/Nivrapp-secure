@@ -1,5 +1,4 @@
 using System.Linq.Expressions;
-using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Nivra.Api.Domain;
 using Nivra.Api.Infrastructure;
@@ -50,12 +49,8 @@ public static class MessagePushOutbox
 
     public static TimeSpan RetryDelay(int attempts) => TimeSpan.FromSeconds(Math.Min(300, Math.Pow(2, Math.Clamp(attempts, 1, 9))));
 
-    public static HashSet<string> CompletedDestinations(MessagePushOutboxItem row)
-    {
-        try { return (JsonSerializer.Deserialize<string[]>(row.CompletedPushTokenIdsJson) ?? [])
-            .Where(id => !string.IsNullOrWhiteSpace(id) && id.Length <= 64).ToHashSet(StringComparer.Ordinal); }
-        catch (JsonException) { return new(StringComparer.Ordinal); }
-    }
+    public static HashSet<string> CompletedDestinations(MessagePushOutboxItem row) =>
+        PushDeliveryProgress.Read(row.CompletedPushTokenIdsJson);
 
     public static Task<int> TryLeaseAsync(NivraDbContext db, string messageId, string userId, string leaseId, DateTimeOffset now, CancellationToken ct) =>
         db.MessagePushOutbox.Where(Ready(now)).Where(row => row.MessageId == messageId && row.RecipientUserId == userId)

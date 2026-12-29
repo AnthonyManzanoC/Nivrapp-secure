@@ -1,5 +1,4 @@
 using Microsoft.EntityFrameworkCore;
-using System.Text.Json;
 using Nivra.Api.Domain;
 using Nivra.Api.Infrastructure;
 
@@ -73,34 +72,19 @@ public sealed class MessagePushOutboxWorker(IServiceScopeFactory scopes, TimePro
             row.LeaseId == lease && row.CompletedAt == null)), job);
         var message = await routes.SingleOrDefaultAsync(ct);
         var pushes = scope.ServiceProvider.GetRequiredService<PushNotificationService>();
-        var completed = MessagePushOutbox.CompletedDestinations(job);
-        using var progressLock = new SemaphoreSlim(1, 1);
-        async Task CompleteDestination(string tokenId)
-        {
-            // A provider acknowledgement may arrive just as its send budget
-            // expires. Persist it using the worker lifetime, not that deadline.
-            await progressLock.WaitAsync(ct);
-            try
-            {
-                if (completed.Contains(tokenId)) return;
-                var progress = JsonSerializer.Serialize(completed.Append(tokenId));
-                var changed = await db.MessagePushOutbox.Where(row => row.MessageId == job.MessageId &&
-                        row.RecipientUserId == job.RecipientUserId && row.LeaseId == lease)
-                    .ExecuteUpdateAsync(update => update.SetProperty(row => row.CompletedPushTokenIdsJson, progress), ct);
-                if (changed != 1) throw new InvalidOperationException("The message push lease is no longer owned.");
-                completed.Add(tokenId);
-            }
-            finally { progressLock.Release(); }
-        }
+        var owned = db.MessagePushOutbox.Where(row => row.MessageId == job.MessageId &&
+            row.RecipientUserId == job.RecipientUserId && row.LeaseId == lease);
+        using var progress = new PushDeliveryProgress(job.CompletedPushTokenIdsJson, json =>
+            owned.Where(row => row.CompletedAt == null)
+                .ExecuteUpdateAsync(update => update.SetProperty(row => row.CompletedPushTokenIdsJson, json), ct));
         var result = message is not null
             ? await MessagePushOutbox.DispatchAsync(message, job, clock.GetUtcNow(), token =>
                 pushes.DispatchMessageAsync(job.RecipientUserId, message.ConversationId, message.MessageId, message.SenderUserId, token,
-                    completed, CompleteDestination, (job.Attempts - 1) * PushNotificationService.ParallelBatchSize,
+                    progress.Completed, id => progress.RecordAsync(id, ct), (job.Attempts - 1) * PushNotificationService.ParallelBatchSize,
                     message.ExpiresAt is { } ttl && ttl < job.ExpiresAt ? ttl : job.ExpiresAt, job.CreatedAt,
                     next => routes.AnyAsync(next)), ct)
             : MessagePushDelivery.Discard;
         var now = clock.GetUtcNow();
-        var owned = db.MessagePushOutbox.Where(row => row.MessageId == job.MessageId && row.RecipientUserId == job.RecipientUserId && row.LeaseId == lease);
         if (result != MessagePushDelivery.Retry || now >= job.ExpiresAt)
             await owned.ExecuteUpdateAsync(update => update.SetProperty(row => row.CompletedAt, now)
                 .SetProperty(row => row.LeaseUntil, (DateTimeOffset?)null).SetProperty(row => row.LeaseId, (string?)null), ct);

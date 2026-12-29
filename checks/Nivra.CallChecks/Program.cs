@@ -324,6 +324,11 @@ var ackSql = CallPushOutbox.PendingRecipient(db, "cal-fixture", "callee-fixture"
 Check(ackSql.Contains("callee-fixture") && ackSql.Contains("cal-fixture") && ackSql.Contains("CompletedAt"), "answer acknowledgement is restricted to the exact call and callee account");
 Check(!db.Database.HasPendingModelChanges(), "the committed migration snapshot includes the complete call outbox and expiry index model");
 var latestMigration = db.Database.GetMigrations().Last();
+var progressSql = db.GetService<IMigrator>().GenerateScript("20261215010000_ConversationInboxState", "20261229010000_PushDestinationProgress");
+Check(progressSql.Contains("ALTER TABLE public.call_push_outbox ADD \"CompletedPushTokenIdsJson\" text NOT NULL DEFAULT '[]'") &&
+      progressSql.Contains("ALTER TABLE public.push_tokens ADD \"ProviderRejectedAt\" timestamp with time zone") &&
+      !progressSql.Contains("DROP ") && !progressSql.Contains("DELETE FROM"),
+    "existing call invitations keep an empty progress list and registrations have no implied provider rejection");
 var outboxMigration = db.GetService<IMigrator>().GenerateScript("20261026060301_StoryMusicFragment", latestMigration);
 Check(outboxMigration.Contains("CREATE TABLE public.call_push_outbox") && outboxMigration.Contains("IX_calls_Status_StartedAt") && !outboxMigration.Contains("DROP TABLE") && !outboxMigration.Contains("DELETE FROM"), "the new migration adds queue and expiry index while preserving histories");
 var invalidIce = new WebRtcOptions { IceServers = [new() { Urls = ["https://wrong.example", " turn:relay.example.test:3478 ", "turn:relay.example.test:3478"], Username = " user ", Credential = " secret " }] };

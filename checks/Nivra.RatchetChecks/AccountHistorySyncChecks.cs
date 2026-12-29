@@ -103,6 +103,21 @@ public static class AccountHistorySyncChecks
             using var next = JsonDocument.Parse(await resumed.Content.ReadAsStringAsync());
             Check(next.RootElement.GetProperty("messages").EnumerateArray().Any(row => row.GetProperty("messageId").GetString() == newest),
                 "priority delivery preserves the ordinary cursor and does not skip the rest of history");
+            var cursor = page.GetProperty("next").GetString();
+            using var wake = await Request(reentered, HttpMethod.Get, "/account/history-sync?after=" + cursor + "&latest=true");
+            using var window = JsonDocument.Parse(await wake.Content.ReadAsStringAsync());
+            var visible = new[] { "messages", "recent" }.SelectMany(key => window.RootElement.GetProperty(key).EnumerateArray())
+                .Select(row => row.GetProperty("messageId").GetString()).ToList();
+            Check(visible.Count == 8 && visible.Distinct().Count() == 8 && visible.Contains(newest)
+                && window.RootElement.GetProperty("next").GetString() == next.RootElement.GetProperty("next").GetString(),
+                "waking near the archive tail returns only eight distinct recent rows without displacing the cursor");
+            await Enroll("history-reentered-phone");
+            using var behind = await Request(tokens["history-reentered-phone"], HttpMethod.Get,
+                "/account/history-sync?after=" + next.RootElement.GetProperty("next").GetString() + "&recent=" + priorityRows[0].MessageId);
+            using var restored = JsonDocument.Parse(await behind.Content.ReadAsStringAsync());
+            Check(restored.RootElement.GetProperty("messages").GetArrayLength() == 0 &&
+                restored.RootElement.GetProperty("recent").EnumerateArray().Single().GetProperty("messageId").GetString() == priorityRows[0].MessageId,
+                "a linked device can still request a specific missing encrypted copy behind the last checkpoint");
         }
         using (var response = await Request(reentered, HttpMethod.Get, "/account/history-sync?recent=" + string.Join(',', priorityRows.Select(row => row.MessageId))))
             Check(response.StatusCode == HttpStatusCode.BadRequest, "priority lookups reject an unbounded request");
