@@ -16,6 +16,7 @@ import androidx.work.ExistingWorkPolicy;
 import androidx.work.ExistingPeriodicWorkPolicy;
 import androidx.work.NetworkType;
 import androidx.work.OneTimeWorkRequest;
+import androidx.work.Operation;
 import androidx.work.PeriodicWorkRequest;
 import androidx.work.WorkManager;
 import com.getcapacitor.JSObject;
@@ -440,8 +441,18 @@ final class NivraNativePushRegistration {
             .putExtra("scopeAll", true).putExtra("recipientUserId", user).putExtra("recipientDeviceId", device));
     }
 
-    static synchronized void tokenChanged(Context context, String token) {
-        observeToken(context, token, beginTokenLookup());
+    static void tokenChanged(Context context, String token) {
+        // FCM can stop our process as soon as its callback returns. Wait only
+        // for WorkManager's local commit, outside the registry monitor.
+        try {
+            Reconciliation result = reconcileObservedToken(context, token, beginTokenLookup(), false);
+            result.awaitEnqueue();
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+        } catch (Exception unavailable) {
+            try { queueTokenRepair(context); }
+            catch (IllegalStateException ignored) { /* Periodic maintenance will resume. */ }
+        }
     }
 
     static synchronized long beginTokenLookup() { return tokenOrder.begin(); }
@@ -451,19 +462,25 @@ final class NivraNativePushRegistration {
         catch (Exception unavailable) { queueTokenRepair(context); }
     }
 
-    static synchronized FcmTokenOrder.Decision reconcileObservedToken(Context context, String token, long observation, boolean forceRenewal) throws Exception {
+    record Reconciliation(FcmTokenOrder.Decision decision, Operation enqueue) {
+        void awaitEnqueue() throws Exception {
+            if (enqueue != null) enqueue.getResult().get(2, TimeUnit.SECONDS);
+        }
+    }
+
+    static synchronized Reconciliation reconcileObservedToken(Context context, String token, long observation, boolean forceRenewal) throws Exception {
         if (token == null || token.trim().isEmpty()) throw new IllegalStateException("FCM token unavailable.");
         FcmTokenOrder.Decision decision = tokenOrder.decide(observation, forceRenewal);
-        if (decision == FcmTokenOrder.Decision.APPLY) reconcileToken(context, token, forceRenewal);
-        return decision;
+        return new Reconciliation(decision, decision == FcmTokenOrder.Decision.APPLY
+            ? reconcileToken(context, token, forceRenewal) : null);
     }
 
     static synchronized void reconcileToken(Context context, String token) throws Exception {
         reconcileToken(context, token, false);
     }
 
-    private static void reconcileToken(Context context, String token, boolean forceRenewal) throws Exception {
-        if (token == null || token.trim().isEmpty()) return;
+    private static Operation reconcileToken(Context context, String token, boolean forceRenewal) throws Exception {
+        if (token == null || token.trim().isEmpty()) return null;
         JSONObject root = registry(context);
         boolean replaced = !token.equals(root.optString("routingToken"));
         boolean addedPending = false, pending = false;
@@ -481,16 +498,22 @@ final class NivraNativePushRegistration {
                 addedPending = true;
             }
         }
-        if (replaced || addedPending) write(context, root);
-        if (pending) enqueueRegistration(context, renewalPolicy(replaced, addedPending));
+        long lastRepair = root.optLong("lastRepairAt");
+        boolean expedite = pending && forceRenewal && repairDue(lastRepair, now);
+        if (expedite) root.put("lastRepairAt", now);
+        if (replaced || addedPending || expedite) write(context, root);
+        return pending ? enqueueRegistration(context, renewalPolicy(replaced || expedite, addedPending)) : null;
     }
 
-    static ExistingWorkPolicy renewalPolicy(boolean tokenReplaced, boolean addedPending) {
-        if (tokenReplaced) return ExistingWorkPolicy.REPLACE;
-        // A running worker already took its account snapshot. If another account
-        // just became due, queue one pass after it, preserving its retry backoff.
-        // Repeated observations of the same pending set need no extra pass.
-        return addedPending ? ExistingWorkPolicy.APPEND_OR_REPLACE : ExistingWorkPolicy.KEEP;
+    static boolean repairDue(long lastRepair, long now) {
+        return lastRepair <= 0 || now < lastRepair || now - lastRepair >= TimeUnit.MINUTES.toMillis(5);
+    }
+
+    static ExistingWorkPolicy renewalPolicy(boolean restart, boolean addedPending) {
+        // A dependent worker cannot start while its parent keeps retrying.
+        // A new snapshot includes *all* pending accounts in the encrypted
+        // registry. Only replace on a real change or a rate-limited repair.
+        return restart || addedPending ? ExistingWorkPolicy.REPLACE : ExistingWorkPolicy.KEEP;
     }
 
     static boolean registrationFresh(String token, String registeredToken, long registeredAt, long now, boolean fcmReady) {
@@ -555,11 +578,11 @@ final class NivraNativePushRegistration {
         WorkManager.getInstance(context).enqueueUniquePeriodicWork(MAINTENANCE_WORK_NAME, ExistingPeriodicWorkPolicy.KEEP, maintenance);
     }
 
-    private static void enqueueRegistration(Context context, ExistingWorkPolicy policy) {
+    private static Operation enqueueRegistration(Context context, ExistingWorkPolicy policy) {
         OneTimeWorkRequest work = new OneTimeWorkRequest.Builder(NivraPushRegistrationWorker.class)
             .setConstraints(new Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS).build();
-        WorkManager.getInstance(context).enqueueUniqueWork(WORK_NAME, policy, work);
+        return WorkManager.getInstance(context).enqueueUniqueWork(WORK_NAME, policy, work);
     }
     static synchronized androidx.work.Operation queueTokenRepair(Context context) {
         // The worker checks for a saved session before contacting Firebase. The

@@ -122,6 +122,9 @@ export class AccountHistorySyncService implements OnDestroy {
     if (idle >= FOREGROUND_LATEST_INTERVAL) {
       this.restoreLatestOnWake = true;
       this.nextRestoreAt = 0;
+      // A pre-sleep request may still own the lock and set its next poll
+      // a minute ahead. Keep this wake until that older response settles.
+      if (this.running?.scope === this.currentScope() && this.lastRestoreAt) this.remoteRestoreRequested = true;
     } else if (this.restoreComplete && idle >= REALTIME_RESTORE_INTERVAL) {
       this.nextRestoreAt = 0;
     }
@@ -430,7 +433,10 @@ export class AccountHistorySyncService implements OnDestroy {
         const revision=await this.history.commitRatchetState(owner.userId,key,saved?.revision??0,{v:1,root,cursor:page.next});owner.assert();
         saved={revision,state:{v:1,root,cursor:page.next}};cursor=page.next;
       }
-      if(!page.hasMore)return true;
+      // A targeted lookup can be the only page after a saved checkpoint.
+      // It cannot substitute for the latest window behind that checkpoint
+      // on a reconnect. A new installation starting at zero has no such gap.
+      if (!page.hasMore && !(latestPending && checkpoint?.root === root && checkpoint.cursor !== '0')) return true;
     }
     if (blockedAfter !== undefined) throw new UnreadableArchiveRows('Hay mensajes del historial pendientes de verificar.');
     return false;

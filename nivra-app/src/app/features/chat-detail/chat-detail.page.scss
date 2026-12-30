@@ -929,25 +929,37 @@ ion-popover.attachment-popover::part(content) {
   text-align: center;
 }
 
+/* Ionic measures a non-zero sentinel to trigger the previous page. */
+.history-sentinel { height: 1px; min-height: 1px; overflow: hidden; }
+.chat-header.syncing-copies::before {
+  content: ''; position: absolute; z-index: 2; inset: auto 0 0; height: 2px;
+  background: linear-gradient(90deg, transparent, var(--nivra-brand-2), transparent) no-repeat;
+  background-size: 38% 100%; animation: history-scan 1.8s ease-in-out infinite alternate;
+}
+@keyframes history-scan { from { background-position: 0 0; } to { background-position: 100% 0; } }
+@media (prefers-reduced-motion: reduce) { .chat-header.syncing-copies::before { animation: none; background-position: center; } }
+
 .history-repair {
   align-self: center;
   display: flex;
   align-items: center;
   gap: 8px;
   max-width: min(96%, 480px);
-  padding: 4px 12px;
+  padding: 6px 12px;
   min-height: 44px;
-  margin-block: 6px;
-  border-radius: 16px;
+  margin-block: 0;
+  border-radius: 14px;
   color: var(--nivra-muted);
-  background: var(--ion-background-color);
-  border: 1px solid currentColor;
-  border-color: color-mix(in srgb, currentColor 18%, transparent);
-  font-size: 13px;
+  background: color-mix(in srgb, var(--nivra-panel-solid) 92%, transparent);
+  border: 0;
+  font: inherit;
+  font-size: 12px;
   line-height: 1.35;
-  ion-icon, ion-spinner { flex: 0 0 18px; height: 18px; width: 18px; }
+  ion-icon { flex: 0 0 14px; height: 14px; width: 14px; }
   span { min-width: 0; overflow-wrap: anywhere; }
-  button { flex: none; background: transparent; min-height: 44px; color: var(--ion-color-primary); font-weight: 650; }
+  strong { flex: none; color: var(--nivra-brand-2); font-weight: 650; }
+  &:disabled { opacity: 1; }
+  &:focus-visible { outline: 2px solid var(--nivra-brand); }
 }
 
 .call-log-message {

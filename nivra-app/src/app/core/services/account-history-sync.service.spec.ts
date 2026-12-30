@@ -52,6 +52,7 @@ describe('automatic account history recovery boundaries',()=>{
     spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
     service.syncScope();
     service.scanPrepared = true;
+    service.restoreLatestOnWake = false; // ordinary targeted lookup while connected
     service.scanAt = Date.now();
     history.readRatchetState.and.resolveTo({ revision: 3, state: { v:1, root:'root', cursor:'801' } });
     api.get.and.returnValue(of({messages:[], recent:[{messageId:message.id}], next:'801',hasMore:false}));
@@ -65,6 +66,35 @@ describe('automatic account history recovery boundaries',()=>{
     expect(history.commitRatchetState).not.toHaveBeenCalled();
     service.requestMissingCopy('alice','web',message.id);
     expect(service.recentRemoteIds.size).toBe(0);
+  });
+
+  it('also fetches the recent window when a targeted wake lands at the last checkpoint', async () => {
+    service.syncScope();
+    service.prioritizeCopy('older');
+    history.readRatchetState.and.resolveTo({revision: 2, state: {v:1, root:'root', cursor:'801'}});
+    api.get.and.returnValues(
+      of({messages: [], recent:[{messageId:'older'}], next:'801', hasMore:false}),
+      of({messages: [], recent:[{messageId:'missed_photo'}], next:'801', hasMore:false}),
+    );
+    identity.openHistory.and.callFake(async (row: AccountHistoryEnvelope) => ({ ...message, id:row.messageId }));
+    expect(await service.restore('root', service.owner(), true)).toBeTrue();
+    expect(api.get.calls.allArgs().map(([path]:string[]) => path)).toEqual([
+      '/account/history-sync?after=801&recent=older', '/account/history-sync?after=801&latest=true',
+    ]);
+    expect([...service.uploaded]).toEqual(['older', 'missed_photo']);
+    expect(history.commitRatchetState).not.toHaveBeenCalled();
+  });
+
+  it('keeps a foreground wake while an older request is still running', () => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    service.syncScope();
+    service.running = { scope: service.scope };
+    service.lastRestoreAt = Date.now() - 90_000;
+    service.restoreLatestOnWake = false;
+    service.resume();
+    expect(service.remoteRestoreRequested).toBeTrue();
+    expect(service.restoreLatestOnWake).toBeTrue();
+    expect(api.get).not.toHaveBeenCalled();
   });
 
   it('lets a manual retry refresh only the selected ID after five seconds and still honors HTTP backoff', fakeAsync(() => {

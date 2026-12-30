@@ -2,6 +2,14 @@ import { ChatDetailPage } from './chat-detail.page';
 import { ChatMessageVm } from '../../core/models/nivra.models';
 
 describe('Chat composer boundaries', () => {
+  it('never quotes the local decryption error as the words of a contact', () => {
+    Object.assign(page, { senderName: () => 'Alba', tr: (_key: string, text: string) => text });
+    const missing = message({decryptError:true, payload:{type:'system', text:'local error'}});
+    const quote = (page as any).replyQuoteFromMessage(missing, null);
+    expect(quote.found).toBeFalse();
+    expect(quote.snippet).toBe('Mensaje original no disponible');
+    expect(quote.thumbnailUrl).toBeNull();
+  });
   let page: ChatDetailPage;
   let scope: { user: { id: string }; device: { id: string } };
   let sendFile: jasmine.Spy;

@@ -27,16 +27,18 @@ public final class NivraPushMaintenanceWorker extends Worker {
             }
             long observation = NivraNativePushRegistration.beginTokenLookup();
             String token = Tasks.await(FirebaseMessaging.getInstance().getToken(), 20, TimeUnit.SECONDS);
+            NivraNativePushRegistration.Reconciliation result;
             synchronized (NivraNativePushRegistration.class) {
                 // Never revive an account that logged out or changed while
                 // Google Play services was returning the routing token.
                 if (isStopped() || NivraNativePushRegistration.readAll(context).isEmpty()) {
                     return Result.success();
                 }
-                FcmTokenOrder.Decision decision = NivraNativePushRegistration.reconcileObservedToken(context, token, observation,
+                result = NivraNativePushRegistration.reconcileObservedToken(context, token, observation,
                     getInputData().getBoolean(FORCE_RENEWAL, false));
-                if (decision == FcmTokenOrder.Decision.RETRY) return Result.retry();
             }
+            if (result.decision() == FcmTokenOrder.Decision.RETRY) return Result.retry();
+            result.awaitEnqueue();
             return Result.success();
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();

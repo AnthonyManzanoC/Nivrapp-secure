@@ -1,6 +1,6 @@
 # Nivra Private Messenger
 
-Código actual **12.0.3**, Android **build 83**. Revisión del 29 de diciembre de 2026.
+Código actual **12.0.4**, Android **build 84**. Revisión del 29 de diciembre de 2026.
 
 **API posterior a v12.0.3 en `main`**. La corrección de avisos e historial funciona con los clientes publicados. Antes de actualizar ambos servicios, respalda PostgreSQL y revisa la [migración y las pruebas](docs/manual-nivra-12.md#estado-y-pruebas).
 
@@ -18,7 +18,7 @@ La guía incluye dieciséis áreas funcionales con accesos directos, buscador y 
 
 ## Matriz del estado real
 
-El [manual de Nivra 12](docs/manual-nivra-12.md) reúne las instrucciones para usuarios, la recuperación del historial, las pruebas y el despliegue de las API. Consulta también la [nota de la versión 12.0.3](docs/release-12.0.3.md).
+El [manual de Nivra 12](docs/manual-nivra-12.md) reúne las instrucciones para usuarios, la recuperación del historial, las pruebas y el despliegue de las API. Consulta también la [nota de la versión 12.0.4](docs/release-12.0.4.md).
 
 | Área | Estado en código | Dependencias y límites |
 | --- | --- | --- |

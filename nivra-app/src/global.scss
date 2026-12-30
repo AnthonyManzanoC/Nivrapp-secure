@@ -194,7 +194,8 @@ ion-app {
   background: transparent;
 }
 
-ion-header {
+/* Ionic already applies the top inset to the first toolbar. */
+ion-header:not(:has(ion-toolbar)) {
   padding-top: var(--ion-safe-area-top, 0px);
 }
 

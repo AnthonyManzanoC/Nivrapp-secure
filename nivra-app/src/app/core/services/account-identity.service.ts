@@ -4,6 +4,7 @@ import { AuthService } from './auth.service';
 import { AppLockService } from './app-lock.service';
 import { LocalHistoryService } from './local-history.service';
 import { NivraApiService } from './nivra-api.service';
+import { isRecoverableSyncError } from './foreground-sync-recovery';
 import { ChatMessageVm } from '../models/nivra.models';
 import { AccountHistoryEnvelope, HistoryRootApproval, HistoryRootApprovalContext, historyRootApprovalStatement, openAccountHistory, sealAccountHistory } from '../utils/account-history-sync';
 import { continuityCoordinates } from '../utils/device-continuity';
@@ -43,7 +44,21 @@ export class AccountIdentityService {
     const revision=await this.history.commitRatchetState(owner.userId,this.storageId(owner.deviceId),saved?.revision??0,local);owner.check();
     this.cache={scope:owner.scope,local,revision};this.certified='';this.status.set({scope:owner.scope,state:'ready',error:''});
   }
-  private remote():Promise<AccountIdentityBackup|null>{return firstValueFrom(this.api.get<AccountIdentityBackup|null>('/account/identity').pipe(timeout(20000)));}
+  private async remote(): Promise<AccountIdentityBackup | null> {
+    const owner = this.owner();
+    const cycle = this.appLock.lockCycle?.();
+    const read = () => firstValueFrom(this.api.get<AccountIdentityBackup | null>('/account/identity').pipe(timeout(20000)));
+    try { return await read(); }
+    catch (error) {
+      // A cold node can disappear during either password or QR sign-in.
+      // Retry only the read, without replaying authentication or changing keys.
+      if (!isRecoverableSyncError(error) || (error as { status?: number })?.status === 429) throw error;
+      await new Promise(resolve => window.setTimeout(resolve, 1200));
+      owner.check();
+      if (cycle !== this.appLock.lockCycle?.()) throw error;
+      return read();
+    }
+  }
   private async upload(secret:AccountIdentitySecret,backup:AccountIdentityBackup):Promise<AccountIdentityBackup>{
     const signature=await signAccountIdentity(secret,accountBackupStatement(secret.userId,backup));
     return firstValueFrom(this.api.post<AccountIdentityBackup>('/account/identity',{...backup,signature}).pipe(timeout(20000)));
@@ -59,9 +74,12 @@ export class AccountIdentityService {
         else if(retained?.secret.rootKey===backup.identity.rootKey)secret=retained.secret;
         else secret=await openAccountBackup(owner.userId,backup.identity.rootKey,backup.passwordBackup,password,'password');
         owner.check();
-        // Rewrap after a verified password change, keeping the established root and phrase.
-        try{await openAccountBackup(owner.userId,backup.identity.rootKey,backup.passwordBackup,password,'password');}
-        catch{backup={...backup,passwordBackup:await sealAccountBackup(secret,password,'password')};owner.check();backup=await this.upload(secret,backup);}
+        // A new browser just opened the password backup above. Only a
+        // retained key or recovery phrase needs the password-change check.
+        if (recoveryPhrase || retained?.secret.rootKey === backup.identity.rootKey) {
+          try{await openAccountBackup(owner.userId,backup.identity.rootKey,backup.passwordBackup,password,'password');}
+          catch{backup={...backup,passwordBackup:await sealAccountBackup(secret,password,'password')};owner.check();backup=await this.upload(secret,backup);}
+        }
       }else{
         if(recoveryPhrase)throw Error('Esta cuenta aún no tiene una copia de identidad que recuperar.');
         secret=await createAccountIdentity(owner.userId);owner.check();

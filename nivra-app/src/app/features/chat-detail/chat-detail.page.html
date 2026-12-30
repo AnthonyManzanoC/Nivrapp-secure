@@ -3,7 +3,7 @@
     <ion-header class="chat-header"><ion-toolbar><ion-buttons slot="start" class="chat-back-controls"><ion-button mode="ios" fill="clear" class="mobile-back" (click)="back()" [attr.aria-label]="'COMMON.BACK' | translate:'Volver'"><ion-icon name="arrow-back-outline" /></ion-button></ion-buttons></ion-toolbar></ion-header>
     <ion-content><app-private-chat-lock [conversationId]="privateConversationId()" (completed)="privateChatOpened()" (cancelled)="back()" /></ion-content>
   } @else {
-  <ion-header class="chat-header">
+  <ion-header class="chat-header" [class.syncing-copies]="checkingCopies() || loadingOlderHistory">
     <ion-toolbar>
       <ion-buttons slot="start" class="chat-back-controls">
         <ion-button mode="ios" fill="clear" class="mobile-back" (click)="back()" [attr.aria-label]="'COMMON.BACK' | translate:'Volver'">
@@ -67,9 +67,6 @@
       @if (selectionError) { <small [appTransientNotice]="selectionError" [appNoticeDuration]="15000" class="selection-error" role="alert">{{ selectionError }}</small> } @else if (selectedMessages().length && !canForwardSelection()) { <small>{{ 'CHAT.SELECTION_FORWARD_RESTRICTED' | translate:'Algunos mensajes no permiten reenvío.' }}</small> }
     </section>
   }
-  @if (hasPendingMessages() && !threadHistory().deferred && !auth.deviceIdentityError() && !auth.deviceIdentityNeedsRelink()) {
-    <app-history-local-check [state]="chat.localHistoryCheckState()" [compact]="true" (retry)="chat.checkLocalHistory()" />
-  }
   <app-history-sync-notice [showApprovals]="false" [compact]="true" [deferredTimeline]="threadHistory().deferred" [showWaiting]="showThreadHistoryNotice()" [identityError]="!!auth.deviceIdentityError()" [needsRelink]="auth.deviceIdentityNeedsRelink()" (relinkRequested)="auth.relinkDevice()" (linkRequested)="openHistoryLink()" />
   @if (searchOpen) {
     <section class="thread-search" role="search" (keydown.escape)="closeSearch()" [attr.aria-label]="'CHAT.SEARCH_CHAT' | translate:'Buscar en este chat'">
@@ -117,14 +114,15 @@
     [style.--nivra-chat-background-size]="appSettings.chatBackgroundSizeCss()"
     [style.--nivra-chat-background-repeat]="appSettings.chatBackgroundRepeatCss()">
     <ion-infinite-scroll
+      class="history-sentinel"
+      aria-hidden="true"
       position="top"
       threshold="120px"
       [disabled]="olderHistoryError || loadingOlderHistory || !canLoadOlderHistory()"
       (ionInfinite)="loadOlderMessages($event)">
-      <ion-infinite-scroll-content loadingSpinner="crescent"></ion-infinite-scroll-content>
     </ion-infinite-scroll>
     <div #threadTimeline class="messages" [attr.aria-busy]="threadLoading()">
-      @if (threadLoading() && !messages().length) { <app-chat-loading mode="messages" /> }
+      @if (threadLoading() && !messages().length) { <app-chat-loading mode="messages" [compact]="true" /> }
       @if (canLoadOlderHistory() || loadingOlderHistory || olderHistoryError) {
         <div class="thread-history-control">
           @if (olderHistoryError) {
@@ -132,7 +130,7 @@
           }
           <button type="button" [disabled]="loadingOlderHistory" (click)="loadOlderMessages()">
             @if (loadingOlderHistory) {
-              <ion-spinner name="crescent" aria-hidden="true" /> {{ 'COMMON.LOADING' | translate:'Cargando' }}
+              <ion-icon name="chevron-up-outline" aria-hidden="true" /> {{ 'COMMON.LOADING' | translate:'Cargando' }}
             } @else if (olderHistoryError) {
               {{ 'COMMON.RETRY' | translate:'Reintentar' }}
             } @else {
@@ -171,19 +169,13 @@
           </div>
         } @else if (message.decryptError) {
           @if (!messages()[messageIndex - 1]?.decryptError || showMessageDay(messageIndex)) {
-            <div class="history-repair" role="status" [attr.id]="messageElementId(message.id)">
-              @if (historyOffline()) {
-                <ion-icon name="time-outline" aria-hidden="true" />
-                <span>{{ 'HISTORY_LOCAL.OFFLINE_ROW' | translate:'Sin conexión. Se comprobará al volver.' }}</span>
-              } @else if (chat.selectedMessagesLoading() || chat.localHistoryCheckState() === 'checking') {
-                <ion-spinner name="crescent" aria-hidden="true" />
-                <span>{{ 'HISTORY_LOCAL.CHECKING_ROW' | translate:'Buscando la copia cifrada…' }}</span>
-              } @else {
-                <ion-icon name="lock-closed-outline" aria-hidden="true" />
-                <span>{{ 'HISTORY_LOCAL.PENDING_ROW' | translate:'Mensaje pendiente de descifrar' }}</span>
-                <button type="button" (click)="chat.checkLocalHistory(message.id)">{{ 'COMMON.RETRY' | translate:'Reintentar' }}</button>
-              }
-            </div>
+            <button type="button" class="history-repair" [attr.id]="messageElementId(message.id)"
+              [disabled]="historyOffline() || checkingCopies()" [attr.aria-busy]="checkingCopies()"
+              (click)="chat.checkLocalHistory(message.id)">
+              <ion-icon [name]="historyOffline() ? 'time-outline' : 'lock-closed-outline'" aria-hidden="true" />
+              <span>{{ (historyOffline() ? 'HISTORY_LOCAL.OFFLINE_ROW' : 'HISTORY_LOCAL.PENDING_ROW') | translate:(historyOffline() ? 'Sin conexión. Se comprobará al volver.' : 'Mensaje pendiente de descifrar') }}</span>
+              @if (!historyOffline() && !checkingCopies()) { <strong>{{ 'COMMON.RETRY' | translate:'Reintentar' }}</strong> }
+            </button>
           }
         } @else if (message.payload.type === 'system') {
           <div class="system-message" [attr.id]="messageElementId(message.id)" [attr.data-message-id]="message.id">

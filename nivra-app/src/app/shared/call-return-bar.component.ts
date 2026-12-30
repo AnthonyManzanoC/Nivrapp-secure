@@ -43,7 +43,8 @@ export { globalCallReturnVisible } from './call-return-visibility';
     .return-label{margin-inline-start:auto;font-size:12px;font-weight:650;color:var(--nivra-brand-2);white-space:nowrap}.resume-audio{flex:none;max-width:42%;border:1px solid var(--nivra-selection-line);border-radius:10px;min-height:44px;padding:7px 10px;background:var(--nivra-panel-solid);font-size:12px}
     .call-return-bar:has(.resume-audio) .return-label{display:none}
     button:focus-visible{outline:2px solid var(--nivra-brand-2);outline-offset:3px}
-    @media(max-width:768px){.call-return-bar{padding:max(8px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) 8px max(12px,env(safe-area-inset-left))}:host(.floating) .call-return-bar{padding-top:8px}.return-label{font-size:11px}.return-action{gap:9px}}
+    :host:not(.floating) .call-return-bar{padding-top:calc(4px + var(--ion-safe-area-top,env(safe-area-inset-top,0px)))}
+    @media(max-width:768px){.call-return-bar{min-height:48px;padding:4px max(12px,env(safe-area-inset-right)) 4px max(12px,env(safe-area-inset-left))}.return-label{font-size:11px}.return-action{gap:9px}}
   `],
 })
 export class CallReturnBarComponent {

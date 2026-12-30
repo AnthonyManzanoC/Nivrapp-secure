@@ -552,6 +552,25 @@ async function main() {
     await evaluate("document.querySelector('.list').scrollTop=document.querySelector('.list').scrollHeight");
     await capture('mobile-call-and-contacts');
     assert(await evaluate("(()=>{const row=[...document.querySelectorAll('.conversation-item')].at(-1).getBoundingClientRect(),fab=document.querySelector('.mobile-message-fab').getBoundingClientRect();return row.bottom<=fab.top;})()"),'last chat remains fully accessible above Contacts when scrolled to the end');
+    // Model the Android status bar while the same minimized call spans tabs.
+    const insetDelta = await evaluate(`(() => {
+      const stage = document.querySelector('.app-stage');
+      const top = selector => document.querySelector(selector).getBoundingClientRect().top;
+      stage.style.setProperty('--ion-safe-area-top','0px');
+      const initial = top('.side-head');
+      stage.style.setProperty('--ion-safe-area-top','32px');
+      return top('.side-head') - initial;
+    })()`);
+    assert.equal(insetDelta,32,'the minimized call reserves the Android status bar once');
+    await evaluate("document.querySelector('.conversation-item[data-chat-id=sofia]').click()");
+    await waitFor("!!document.querySelector('.chat-header ion-toolbar')");
+    await capture('mobile-call-chat-inset');
+    assert(await evaluate(`(() => {
+      const bar = document.querySelector('.call-return-bar').getBoundingClientRect();
+      const toolbar = document.querySelector('.chat-header ion-toolbar');
+      return Math.abs(toolbar.getBoundingClientRect().top - bar.bottom) <= 1 &&
+        parseFloat(getComputedStyle(toolbar).paddingTop) < 10;
+    })()`),'the open chat follows the return bar without a second inset');
     await call('Page.navigate',{url:base+'/app/communities?theme=light&id=community-preview'});
     await waitFor("document.querySelectorAll('.linked-group').length===2");
     await evaluate("document.querySelector('.preview-controls').style.display='none'");

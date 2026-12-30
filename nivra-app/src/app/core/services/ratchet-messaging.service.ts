@@ -239,8 +239,20 @@ export class RatchetMessagingService implements OnDestroy {
     }};
   }
   async activateAccountIdentity(password:string,recoveryPhrase?:string):Promise<void>{
-    return this.run(async()=>{const owner=this.owner(),engine=await this.open(true);await this.publish(engine);owner.assert();
-      await this.injector.get(AccountIdentityService).activate(password,await this.accountIdentityContext(engine),recoveryPhrase);owner.assert();});
+    // Bind the login before waiting in the device queue. A different account
+    // may become active while another operation is publishing its keys.
+    const owner = this.owner();
+    return this.run(async () => {
+      owner.assert();
+      const engine = await this.open(true);
+      owner.assert();
+      if (!(this.publishedUntil > Date.now())) await this.publish(engine);
+      owner.assert();
+      const context = await this.accountIdentityContext(engine);
+      owner.assert();
+      await this.injector.get(AccountIdentityService).activate(password, context, recoveryPhrase);
+      owner.assert();
+    });
   }
   async pump(): Promise<void> {
     return this.run(async () => {

@@ -9,6 +9,17 @@ import { continuityIdentity } from '../utils/device-continuity';
 import { AccountDeviceCertificate, accountDeviceStatement, accountRootStatement, createAccountIdentity, identityB64, signAccountIdentity } from '../utils/account-identity';
 
 describe('actual application Double Ratchet delivery', () => {
+  it('does not activate another session with the password from a queued login', async () => {
+    let login = 'alice';
+    const service: any = Object.assign(Object.create(RatchetMessagingService.prototype), {
+      serial: Promise.resolve(), auth: {session: () => ({user:{id:login},device:{id:'web'}})},
+      appLock: {isContentLocked: () => false}, open: jasmine.createSpy('open'),
+    });
+    const pending = service.activateAccountIdentity('fixture password');
+    login = 'bob';
+    await expectAsync(pending).toBeRejectedWithError(/cuenta o el dispositivo/);
+    expect(service.open).not.toHaveBeenCalled();
+  });
   let clients: any[], directory: Map<string, any>, bundles: Map<string, RatchetBundle[]>, proofs: Map<string, any>, requests: Map<string, Set<string>>;
   beforeEach(() => { clients = []; directory = new Map(); bundles = new Map(); proofs = new Map(); requests = new Map(); });
   afterEach(async () => { for (const client of clients) await client.runtime?.close().catch(() => undefined); });

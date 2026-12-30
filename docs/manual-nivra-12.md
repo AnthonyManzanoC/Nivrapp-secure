@@ -1,6 +1,6 @@
 # Manual de Nivra 12
 
-**Versión 12.0.3 · Android 83 · Windows x64 · Web** · [Estado y pruebas](#estado-y-pruebas) · [Descargas](https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/tag/v12.0.3)
+**Versión 12.0.4 · Android 84 · Windows x64 · Web** · [Estado y pruebas](#estado-y-pruebas) · [Descargas](https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/tag/v12.0.4)
 
 Esta guía cubre la [web de Nivra](https://nivrapp-secure.vercel.app/), Android y Windows. Los nombres pueden variar con el idioma. En el teléfono, toca la barra inferior o desliza la pantalla entre pestañas. El indicador sigue la sección activa. En una pantalla grande, usa la barra lateral y el panel de conversaciones.
 
@@ -14,7 +14,7 @@ Esta guía cubre la [web de Nivra](https://nivrapp-secure.vercel.app/), Android 
 
 - **Web.** Abre el sitio en un navegador actualizado. Usa un perfil normal en tu equipo de confianza. Las ventanas privadas y la limpieza de datos del sitio pueden eliminar la sesión y copias locales.
 - **Android.** Descarga el APK desde [las publicaciones oficiales](https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/latest). Si Android lo solicita, permite instalar desde esa fuente solo durante la instalación. El APK firmado de la serie 12 puede conservar el sufijo histórico `-debug.apk`. Comprueba la versión y la suma SHA-256. Si el sistema rechaza una actualización por firma incompatible, conserva la instalación anterior y consulta al operador.
-- **Windows x64.** Usa el archivo terminado en `-Setup.exe` o el ZIP de la misma publicación. El instalador de la versión 12.0.3 carece de firma Authenticode. Si Windows muestra una advertencia, comprueba el origen y la suma antes de continuar. Con PowerShell, ejecuta `Get-FileHash -Algorithm SHA256 -LiteralPath "C:\ruta\al\instalador.exe"` y compara el resultado completo con el archivo de sumas de la publicación.
+- **Windows x64.** Usa el archivo terminado en `-Setup.exe` o el ZIP de la misma publicación. El instalador de la versión 12.0.4 carece de firma Authenticode. Si Windows muestra una advertencia, comprueba el origen y la suma antes de continuar. Con PowerShell, ejecuta `Get-FileHash -Algorithm SHA256 -LiteralPath "C:\ruta\al\instalador.exe"` y compara el resultado completo con el archivo de sumas de la publicación.
 - **Actualizaciones.** Revisa **Cuenta** para ver las opciones de tu plataforma. Antes de cambiar de equipo, comprueba tu recuperación, los envíos pendientes y las notas locales. Este proyecto no incluye instalador nativo para iOS.
 
 ### Crear una cuenta o volver a entrar
@@ -41,7 +41,7 @@ En **Cuenta**, busca el ajuste por nombre. En **Apariencia** elige tema, fondo e
 
 ### Añadir otro equipo a la misma cuenta
 
-1. En el nuevo equipo entra con tu ID o alias y contraseña, o selecciona el acceso por **QR**. Para solicitar también las conversaciones anteriores durante la vinculación, marca **Traer historial anterior ahora**.
+1. En el nuevo equipo entra con tu ID o alias y contraseña, o selecciona el acceso por **QR**. Desde la versión 12.0.4, **Sincronizar mi historial** viene marcado al generar el QR. Déjalo activado para solicitar las copias cifradas disponibles. Si prefieres vincular sin traer el historial anterior, desmárcalo antes de escanear el nuevo código. Vincula solo equipos de confianza.
 2. Si usas QR, abre **Cuenta → Vincular por QR** en el equipo que ya tiene tu cuenta. Escanea únicamente el código que acabas de generar tú. Revisa la solicitud antes de autorizar. Si vence, genera otro.
 3. Mantén ambos equipos conectados y desbloqueados durante la transferencia. Revisa **Cuenta → Dispositivos** y confirma que reconoces las sesiones activas. Revoca los equipos perdidos o desconocidos.
 4. Comprueba una conversación reciente y una anterior. Una vez vinculado, un equipo autorizado puede recibir mensajes nuevos aunque el teléfono esté desconectado. Recuperar mensajes antiguos puede requerir una copia cifrada disponible o la ayuda de otro equipo autorizado.
@@ -194,15 +194,16 @@ Los mensajes privados usan cifrado de extremo a extremo con Double Ratchet y un 
 
 ## Estado y pruebas
 
-La tabla reúne las pruebas de los clientes 12.0.3 para web, Android y Windows y las de la actualización posterior de la API en `main`. iOS sigue pendiente. Para aplicar las correcciones de avisos, lecturas e historial, sigue las [instrucciones de despliegue](#para-quien-administra-las-api).
+En la versión 12.0.4 se repitieron las pruebas de cliente, los dos escenarios de cuatro sesiones y los controles de avisos. La tabla también conserva los resultados de carga, registro y llamadas de la revisión 12.0.3. iOS sigue pendiente. Para aplicar las correcciones de avisos, lecturas e historial, sigue las [instrucciones de despliegue](#para-quien-administra-las-api).
 
 | Área evaluada | Resultado reproducido en un entorno aislado |
 | --- | --- |
-| Interfaz y lógica del cliente | Pasaron 2.128 pruebas en Chrome sin interfaz gráfica. El paquete inicial web mide 2,02 MB y supera en 18,96 kB el objetivo de compilación. |
+| Interfaz y lógica del cliente | Pasaron 2.135 pruebas en Chrome sin interfaz gráfica. El paquete inicial web mide 2,01 MB y supera en 14,23 kB el objetivo de compilación. En la vista móvil, minimizar una llamada y abrir un chat con un margen de sistema de 32 px reservó ese espacio una sola vez. |
 | Registro y perfil | Se probaron altas por ID y alias, cambio de alias con el nombre vacío, conflictos, edición parcial y reingreso por ID o alias. |
 | Teléfono conectado | Con tres sesiones de una misma cuenta y otra de un contacto, las cuatro recibieron la conversación completa de 28 textos y cuatro fotos. Se comparó cada foto descifrada byte por byte. Al leer desde web, teléfono o escritorio, las tres sesiones actualizaron únicamente los mensajes marcados. El siguiente mensaje siguió sin leer. |
 | Teléfono desconectado | En otra conversación de prueba con historial previo, las cuatro sesiones terminaron con los 38 mensajes previstos. Tras dos interrupciones, la web recuperó 29 mensajes y la sesión móvil recuperó 37 sin duplicarlos. |
-| Android y Windows | Pasaron 108 pruebas de Android para la compilación de distribución. Electron abrió el módulo de cifrado, recuperó el historial y repitió un envío con el mismo identificador en un perfil aislado. |
+| Android y Windows | Pasaron 109 pruebas unitarias de Android para distribución, 12 en el emulador y 57 de Windows. Electron abrió el módulo de cifrado, recuperó el historial y repitió un envío con el mismo identificador en un perfil aislado. |
+| Avisos en 12.0.4 | Pasaron 53 controles del servidor con proveedor simulado. En el emulador se probaron avisos locales con la interfaz cerrada, registros con varios días de antigüedad simulada y una segunda cuenta pendiente mientras se reintentaba la primera. Falta medir la entrega de Firebase en equipos físicos tras días de reposo. |
 | Entrega y lectura | Pasaron 38 comprobaciones de envío, reintento y confirmaciones con PostgreSQL y 36 de historial. Dos sesiones confirmaron simultáneamente los mismos 96 mensajes en 24 ms. Una tercera recuperó el conjunto exacto. El mensaje siguiente siguió sin leer. |
 | Carga | 480 solicitudes para 240 mensajes distintos, con hasta 16 solicitudes simultáneas, tardaron 2,529 segundos. Hubo cero errores, pérdidas y duplicados en esta ejecución. |
 | Sincronización | Con 4.098 sobres cifrados que compartían fecha, la mediana de 15 consultas fue de 12,3 ms. Las 32 lecturas con concurrencia de ocho terminaron sin errores. Se recuperó también una copia anterior al último punto de sincronización. |

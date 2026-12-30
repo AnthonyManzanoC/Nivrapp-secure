@@ -28,8 +28,16 @@ public class NativePushMaintenancePolicyTest {
         assertTrue(NivraNativePushRegistration.registrationFresh("routing-a", "routing-a", NOW - 1000, NOW, true));
     }
 
-    @Test public void newlyDueAccountGetsAnotherPassAfterTheRunningSnapshot() {
-        assertEquals(ExistingWorkPolicy.APPEND_OR_REPLACE, NivraNativePushRegistration.renewalPolicy(false, true));
+    @Test public void newlyDueAccountDoesNotWaitForAnotherAccountsExponentialBackoff() {
+        assertEquals(ExistingWorkPolicy.REPLACE, NivraNativePushRegistration.renewalPolicy(false, true));
+    }
+
+    @Test public void forcedRepairAfterSleepCannotBeStrandedOrRepeatedByDuplicateCallbacks() {
+        assertTrue(NivraNativePushRegistration.repairDue(0, NOW));
+        assertTrue(NivraNativePushRegistration.repairDue(NOW - TimeUnit.DAYS.toMillis(6), NOW));
+        assertFalse(NivraNativePushRegistration.repairDue(NOW - 5000, NOW));
+        assertTrue(NivraNativePushRegistration.repairDue(NOW + 5000, NOW));
+        assertTrue(NivraNativePushRegistration.repairDue(NOW - TimeUnit.MINUTES.toMillis(5), NOW));
     }
 
     @Test public void duplicateLookupsKeepRetryBackoffAndRotationSupersedesOldWork() {

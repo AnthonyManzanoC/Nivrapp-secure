@@ -75,7 +75,7 @@ public class NativePushRecoveryInstrumentedTest {
         assertEquals("test-user", NivraNativePushRegistration.readAll(context).get(0).getString("userId"));
     }
 
-    @Test public void newlyDueSecondAccountQueuesOneFollowUpWithoutReplacingTheFirst() throws Exception {
+    @Test public void newlyDueSecondAccountRecoversBothWithoutWaitingForFirstBackoff() throws Exception {
         WorkManager manager = WorkManager.getInstance(context);
         String name = NivraNativePushRegistration.WORK_NAME;
         for (WorkInfo prior : manager.getWorkInfosForUniqueWork(name).get(10, TimeUnit.SECONDS))
@@ -91,24 +91,25 @@ public class NativePushRecoveryInstrumentedTest {
             .put("registeredAt", System.currentTimeMillis() - TimeUnit.DAYS.toMillis(7)).put("fcmReady", true);
         writeRegistry(new JSONObject().put("version", 2).put("routingToken", token)
             .put("accounts", new JSONArray().put(a).put(b)).put("pendingWipes", new JSONArray()));
-        NivraNativePushRegistration.reconcileToken(context, token);
-        NivraNativePushRegistration.reconcileToken(context, token);
+        var result = NivraNativePushRegistration.reconcileObservedToken(context, token,
+            NivraNativePushRegistration.beginTokenLookup(), false);
+        assertNotNull(result.enqueue());
+        result.awaitEnqueue();
+        assertEquals(token, NivraNativePushRegistration.readAll(context).get(0).getString("pendingToken"));
         assertEquals(token, NivraNativePushRegistration.readAll(context).get(1).getString("pendingToken"));
-        // Both enqueues are asynchronous. Wait for a subsequent KEEP operation
-        // on the same queue before counting the jobs, even on a slow emulator.
-        OneTimeWorkRequest barrier = new OneTimeWorkRequest.Builder(NivraPushRegistrationWorker.class)
-            .setInitialDelay(1, TimeUnit.DAYS).build();
-        workIds.add(barrier.getId());
-        manager.enqueueUniqueWork(name, ExistingWorkPolicy.KEEP, barrier).getResult().get(10, TimeUnit.SECONDS);
-        int followers = 0;
+        // The synthetic scopes have no API origin. Work can finish immediately
+        // on a connected emulator, but must never depend on the delayed job.
+        int replacements = 0;
         for (WorkInfo info : manager.getWorkInfosForUniqueWork(name).get(10, TimeUnit.SECONDS)) {
-            if (info.getId().equals(first.getId()) || info.getState().isFinished()) continue;
+            if (info.getId().equals(first.getId()) || info.getState() == WorkInfo.State.CANCELLED) continue;
             workIds.add(info.getId());
-            assertEquals(WorkInfo.State.BLOCKED, info.getState());
-            followers++;
+            assertNotEquals(WorkInfo.State.BLOCKED, info.getState());
+            assertNotEquals(WorkInfo.State.FAILED, info.getState());
+            replacements++;
         }
-        assertEquals(WorkInfo.State.ENQUEUED, manager.getWorkInfoById(first.getId()).get(10, TimeUnit.SECONDS).getState());
-        assertEquals(1, followers);
+        WorkInfo delayed = manager.getWorkInfoById(first.getId()).get(10, TimeUnit.SECONDS);
+        assertTrue(delayed == null || delayed.getState() == WorkInfo.State.CANCELLED);
+        assertEquals(1, replacements);
     }
 
     private void writeRegistry(JSONObject root) throws Exception {

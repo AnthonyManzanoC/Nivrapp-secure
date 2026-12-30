@@ -16,7 +16,6 @@ import {
   IonHeader,
   IonIcon,
   IonInfiniteScroll,
-  IonInfiniteScrollContent,
   IonModal,
   IonPopover,
   IonSelect,
@@ -105,7 +104,6 @@ import { ImageCropperComponent } from '../image-cropper/image-cropper.component'
 import { canQuoteMessage, insertComposerEmoji, isReplySwipe, localMessageDay, messageDeliveryState, searchThreadMessages, threadHistoryForDevice } from './chat-thread.helpers';
 import { ChatExpressionPickerComponent } from '../../shared/chat-expression-picker/chat-expression-picker.component';
 import { HistorySyncNoticeComponent } from '../../shared/history-sync-notice.component';
-import { HistoryLocalCheckComponent } from '../../shared/history-local-check.component';
 import { ChatLoadingComponent } from '../../shared/chat-loading.component';
 import { ChatVerificationDraftService } from './chat-verification-draft.service';
 import { ChatIdentityChangeNoticeComponent } from './chat-identity-change-notice.component';
@@ -172,7 +170,6 @@ interface MessageTextPart {
     IonHeader,
     IonIcon,
     IonInfiniteScroll,
-    IonInfiniteScrollContent,
     IonModal,
     IonPopover,
     IonSelect,
@@ -192,7 +189,6 @@ interface MessageTextPart {
     MessageInfoContentComponent,
     ChatExpressionPickerComponent,
     HistorySyncNoticeComponent,
-    HistoryLocalCheckComponent,
     ChatLoadingComponent,
     ChatIdentityChangeNoticeComponent,
     PrivateChatLockComponent,
@@ -480,6 +476,8 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   readonly messages = computed(() => this.displayedMessages());
   readonly hasReadableMessages = computed(() => this.messages().some(message => !message.decryptError));
   readonly hasPendingMessages = computed(() => this.messages().some(message => message.decryptError));
+  readonly checkingCopies = computed(() => this.hasPendingMessages() && !this.historyOffline()
+    && (this.chat.selectedMessagesLoading() || this.chat.localHistoryCheckState() === 'checking'));
   readonly historyOffline = computed(() => this.performanceMode.offline());
   readonly showThreadHistoryNotice = computed(() => !!this.auth.deviceIdentityError() || this.auth.deviceIdentityNeedsRelink()
     || this.threadHistory().deferred || (this.hasPendingMessages() && this.chat.localHistoryCheckState() === 'idle'));
@@ -2914,9 +2912,11 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   private async loadQuotedReplyFromHistory(conversationId: string, ownerMessageId: string, reference: ReplyReferenceVm): Promise<void> {
     try {
       const original = await this.chat.localMessageById(conversationId, reference.messageId);
-      if (!original) {
+      if (!original || this.destroyed || this.conversation()?.id !== conversationId || this.privateChatLocked()) {
         return;
       }
+      // A live repair can finish before this older cache lookup.
+      if (original.decryptError && this.quotedReplyCache.get(ownerMessageId)?.found) return;
       this.quotedReplyCache.set(ownerMessageId, this.replyQuoteFromMessage(original, reference));
       this.syncQuotedReplySnapshot();
       this.cdr.detectChanges();
@@ -2951,6 +2951,15 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   }
 
   private replyQuoteFromMessage(message: ChatMessageVm, reference: ReplyReferenceVm | null): QuotedReplyVm {
+    if (message.decryptError) {
+      // A local recovery placeholder is not part of the original message.
+      return {
+        messageId: message.id, found: false, senderName: this.senderName(message.senderUserId, message.mine),
+        isMine: message.mine, kind: 'unavailable', thumbnailUrl: null,
+        snippet: this.tr('CHAT.ORIGINAL_MESSAGE_UNAVAILABLE', 'Mensaje original no disponible'),
+        fallbackText: this.tr('CHAT.ORIGINAL_MESSAGE_UNAVAILABLE', 'Mensaje original no disponible'),
+      };
+    }
     const file = this.chat.asFile(message.payload);
     const kind = this.replyKindForMessage(message);
     const fileId = file ? (file.fileId || file.downloadFile || file.previewFile || '') : '';

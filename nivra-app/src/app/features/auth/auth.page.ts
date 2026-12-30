@@ -67,7 +67,7 @@ export class AuthPage implements OnDestroy {
   displayName = '';
   qrDataUrl = '';
   qrChallenge: QrLoginChallenge | null = null;
-  qrIncludeHistory=false;
+  qrIncludeHistory = true;
   notice = '';
   error = '';
   submitting = false;

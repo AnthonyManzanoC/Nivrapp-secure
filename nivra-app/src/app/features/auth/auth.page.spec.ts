@@ -36,6 +36,18 @@ describe('AuthPage access safeguards', () => {
 
   afterEach(() => page.ngOnDestroy());
 
+  it('requests the encrypted history on the first QR and honors an explicit opt-out on the next code', async () => {
+    const start = jasmine.createSpy().and.resolveTo({ qrData: 'nivra-test-device' });
+    Object.assign(auth, { startQrLogin: start });
+    page.mode = 'qr';
+    await page.startQr();
+    expect(start).toHaveBeenCalledOnceWith(true);
+    page.qrIncludeHistory = false;
+    await page.startQr();
+    expect(start.calls.mostRecent().args).toEqual([false]);
+    expect(page.qrDataUrl).toContain('data:image/png');
+  });
+
   it('explains a slow sign-in without sending another request and clears the hint on completion', fakeAsync(() => {
     let finish!: () => void;
     auth.loginWithAlias.and.returnValue(new Promise<void>(resolve => finish = resolve));
