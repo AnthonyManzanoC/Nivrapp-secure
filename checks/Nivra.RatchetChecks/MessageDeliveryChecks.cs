@@ -15,7 +15,7 @@ public static class MessageDeliveryChecks
 {
     public static async Task Run(WebApplication app, IReadOnlyDictionary<string,string> tokens)
     {
-        const string chatId="message-delivery-lab", otherChatId="message-delivery-other";
+        const string otherChatId="message-delivery-other";
         const string senderUser="usr-lab-alice", peerUser="usr-lab-bob";
         const string senderDevice="dev-lab-alice-hybrid", peerDevice="dev-lab-bob-hybrid";
         var json=new JsonSerializerOptions(JsonSerializerDefaults.Web);
@@ -27,17 +27,51 @@ public static class MessageDeliveryChecks
             var db=scope.ServiceProvider.GetRequiredService<NivraDbContext>();
             await action(db);await db.SaveChangesAsync();
         }
+        using var client=new HttpClient {BaseAddress=new Uri(app.Urls.Single()),Timeout=TimeSpan.FromSeconds(45)};
+        using var peerSocket = await ConversationInboxChecks.Connect(client.BaseAddress, tokens["bob-client-two"]);
+        using var ownerSocket = await ConversationInboxChecks.Connect(client.BaseAddress, tokens["alice-client"]);
+        static bool Inbox(string? target) => target is "conversation.created" or "conversation.updated";
+        async Task<bool> Visible(string actor, string id)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, "/conversations");
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", tokens[actor]);
+            using var response = await client.SendAsync(request);
+            response.EnsureSuccessStatusCode();
+            return (await response.Content.ReadFromJsonAsync<List<ConversationResponse>>(json))!.Any(chat => chat.Id == id);
+        }
+        async Task<string> Open(string actor, string peer)
+        {
+            using var response = await Post(actor, "/conversations", new CreateConversationRequest(
+                ConversationType.Direct, [peer], null, null, null, null, null, null));
+            response.EnsureSuccessStatusCode();
+            return (await response.Content.ReadFromJsonAsync<ConversationResponse>(json))!.Id;
+        }
+        var openings = await Task.WhenAll(Open("alice-hybrid", peerUser), Open("alice-client", peerUser));
+        var chatId = openings[0];
+        Check(openings.Distinct().Count() == 1 && await Visible("alice", chatId) && !await Visible("bob", chatId),
+            "simultaneous searches reuse one direct on the opener's devices without listing it for the peer");
+        Check((await ConversationInboxChecks.DrainThroughBarrier(peerSocket, Inbox)).Count == 0 &&
+            (await ConversationInboxChecks.DrainThroughBarrier(ownerSocket, Inbox)).Any(item => item.GetProperty("id").GetString() == chatId),
+            "only the opener receives the new direct over SignalR");
+        const string carol = "usr-lab-carol";
+        var mutual = await Open("alice", carol);
+        Check(!await Visible("carol", mutual) && await Open("carol", senderUser) == mutual && await Visible("carol", mutual),
+            "an independent search in the reverse direction reveals the same chat without a message");
+        var voice = await Open("bob", carol);
+        using (var failedCall = await Post("bob", "/calls/start", new StartCallRequest(CallType.Voice, voice, null)))
+            Check(!failedCall.IsSuccessStatusCode && !await Visible("carol", voice), "a rejected call cannot reveal a draft chat");
+        using (var started = await Post("bob", "/calls/start", new StartCallRequest(CallType.Voice, voice, null, "first-call", ClientProtocol: 2)))
+            Check(started.IsSuccessStatusCode && await Visible("carol", voice), "the first committed call reveals a direct without a message");
         await Mutate(db=>
         {
-            foreach(var id in new[]{chatId,otherChatId})
-            {
-                var chat=new ConversationRecord {Id=id,Type=ConversationType.Direct,CreatedByUserId=senderUser,CreatedAt=DateTimeOffset.UtcNow,UpdatedAt=DateTimeOffset.UtcNow};
-                chat.Participants.Add(new ConversationParticipant {UserId=senderUser,JoinedAt=DateTimeOffset.UtcNow});
-                chat.Participants.Add(new ConversationParticipant {UserId=peerUser,JoinedAt=DateTimeOffset.UtcNow});
-                db.Conversations.Add(chat);
-            }
+            var chat=new ConversationRecord {Id=otherChatId,Type=ConversationType.Direct,CreatedByUserId=senderUser,CreatedAt=DateTimeOffset.UtcNow,UpdatedAt=DateTimeOffset.UtcNow};
+            chat.Participants.Add(new ConversationParticipant {UserId=senderUser,JoinedAt=DateTimeOffset.UtcNow});
+            chat.Participants.Add(new ConversationParticipant {UserId=peerUser,JoinedAt=DateTimeOffset.UtcNow});
+            db.Conversations.Add(chat);
             return Task.CompletedTask;
         });
+        Check(await Visible("bob", otherChatId), "older empty directs stay visible");
+        await ConversationInboxChecks.DrainThroughBarrier(peerSocket, Inbox);
         string senderIdentity;
         int senderRegistration;
         await using(var scope=app.Services.CreateAsyncScope())
@@ -58,7 +92,6 @@ public static class MessageDeliveryChecks
             var ciphertext=JsonSerializer.Serialize(new {v=3,suite="NIVRA-PQXDH-MLKEM768-A256GCM-1",type=3,keyMessage=Binary(32),iv=Binary(12),ciphertext=Binary(32),context=new {conversationId=chatId,messageId=digest,sender=senderDevice+".1",recipient=peerDevice+".1"}});
             return new(id,MessageKind.Text,[new(senderUser,senderDevice,"local-history-v1",ownHeader,null),new(peerUser,peerDevice,ciphertext,header,null)],null,null,false);
         }
-        using var client=new HttpClient {BaseAddress=new Uri(app.Urls.Single()),Timeout=TimeSpan.FromSeconds(45)};
         async Task<HttpResponseMessage> Post(string? actor,string path,object body)
         {
             using var request=new HttpRequestMessage(HttpMethod.Post,path){Content=JsonContent.Create(body,options:json)};
@@ -72,12 +105,18 @@ public static class MessageDeliveryChecks
             Check(omitted.StatusCode==HttpStatusCode.BadRequest,"a ready-device subset must still include every conversation participant");
         using(var invalidLegacy=await Post("alice-hybrid",sendPath,frame with {Recipients=[frame.Recipients[0],frame.Recipients[1] with {DeviceId="dev-lab-bob"}]}))
             Check(invalidLegacy.StatusCode==HttpStatusCode.BadRequest,"an unregistered legacy recipient never permits a hybrid downgrade");
+        Check(!await Visible("bob-hybrid", chatId), "a failed send cannot reveal the draft chat");
         string messageId;
         using(var sent=await Post("alice-hybrid",sendPath,frame))
         {
             Check(sent.StatusCode==HttpStatusCode.Created,"real hybrid message sends with one ready device per participant while older linked devices remain offline");
             messageId=(await sent.Content.ReadFromJsonAsync<MessageResponse>(json))!.Id;
         }
+        Check(await Visible("bob-hybrid", chatId) && await Visible("bob-client-two", chatId)
+            && (await ConversationInboxChecks.DrainThroughBarrier(peerSocket, Inbox)).Single().GetProperty("id").GetString() == chatId,
+            "the first committed encrypted send reveals the chat across all peer devices with one silent index update");
+        ownerSocket.Dispose();
+        peerSocket.Dispose();
         const string statusPath="/messages/sent-status";
         var lookup=new MessageSentStatusRequest(chatId,frame.ClientMessageId);
         using(var status=await Post("alice-hybrid",statusPath,lookup))

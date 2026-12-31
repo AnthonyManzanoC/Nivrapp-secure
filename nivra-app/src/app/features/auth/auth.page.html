@@ -1,6 +1,6 @@
 <ion-content fullscreen class="auth-page">
   <main class="auth-shell" aria-labelledby="auth-title">
-    <section class="auth-panel" [attr.aria-busy]="submitting || auth.busy()">
+    <section class="auth-panel" [attr.aria-busy]="accessLocked()">
       <div class="auth-topline">
         <div class="brand-row">
           <img src="assets/brand/nivra-mark.svg" alt="">
@@ -23,22 +23,22 @@
       @if (auth.addingAccount()) {
         <div class="add-account-return" role="status">
           <p>{{ 'ACCOUNTS.ADDING_COPY' | translate:'Añade tu segunda cuenta. La sesión anterior se conserva.' }}</p>
-          <button type="button" (click)="cancelAddingAccount()" [disabled]="submitting || auth.accountsBusy()">{{ 'ACCOUNTS.RETURN' | translate:'Volver a mi cuenta' }}</button>
+          <button type="button" (click)="cancelAddingAccount()" [disabled]="accessLocked()">{{ 'ACCOUNTS.RETURN' | translate:'Volver a mi cuenta' }}</button>
         </div>
       }
       @if (auth.accountError()) { <p class="auth-feedback failure" role="alert">{{ auth.accountError() }}</p> }
       <p class="auth-copy">{{ 'LOGIN.COPY' | translate:'Usa tu cuenta para conversar y llamar desde el móvil, la computadora o la web.' }}</p>
 
       <div class="auth-modes" role="group" [attr.aria-label]="'LOGIN.ACCESS_METHOD' | translate:'Forma de acceso'">
-        <button type="button" [class.active]="mode === 'alias'" [attr.aria-pressed]="mode === 'alias'" [disabled]="submitting || auth.busy()" (click)="setMode('alias')">
+        <button type="button" [class.active]="mode === 'alias'" [attr.aria-pressed]="mode === 'alias'" [disabled]="accessLocked()" (click)="setMode('alias')">
           <ion-icon name="key-outline" aria-hidden="true"></ion-icon>
           <span>{{ 'LOGIN.PRIVATE_TAB' | translate:'ID / Alias' }}</span>
         </button>
-        <button type="button" [class.active]="mode === 'qr'" [attr.aria-pressed]="mode === 'qr'" [disabled]="submitting || auth.busy()" (click)="setMode('qr')">
+        <button type="button" [class.active]="mode === 'qr'" [attr.aria-pressed]="mode === 'qr'" [disabled]="accessLocked()" (click)="openQr()">
           <ion-icon name="qr-code-outline" aria-hidden="true"></ion-icon>
-          <span>{{ 'LOGIN.QR' | translate:'QR' }}</span>
+          <span>{{ 'ACCOUNT.LINK_QR' | translate:'Vincular por QR' }}</span>
         </button>
-        <button type="button" [class.active]="mode === 'phone'" [attr.aria-pressed]="mode === 'phone'" [disabled]="submitting || auth.busy()" (click)="setMode('phone')">
+        <button type="button" [class.active]="mode === 'phone'" [attr.aria-pressed]="mode === 'phone'" [disabled]="accessLocked()" (click)="setMode('phone')">
           <ion-icon name="call-outline" aria-hidden="true"></ion-icon>
           <span>{{ 'LOGIN.SMS' | translate:'SMS' }}</span>
         </button>
@@ -48,17 +48,17 @@
         <form class="auth-form" (ngSubmit)="completeAlias()">
           <label>
             <span>{{ 'LOGIN.ALIAS' | translate:'Alias' }}</span>
-            <ion-input mode="ios" fill="outline" name="alias" [(ngModel)]="alias" autocomplete="username" autocapitalize="off" autocorrect="off" [spellcheck]="false" [maxlength]="32" [disabled]="submitting || auth.busy()" [attr.aria-label]="'LOGIN.ALIAS' | translate:'Alias'" aria-describedby="phone-alias-hint"></ion-input>
+            <ion-input mode="ios" fill="outline" name="alias" [(ngModel)]="alias" autocomplete="username" autocapitalize="off" autocorrect="off" [spellcheck]="false" [maxlength]="32" [disabled]="accessLocked()" [attr.aria-label]="'LOGIN.ALIAS' | translate:'Alias'" aria-describedby="phone-alias-hint"></ion-input>
             @if (alias && !isAliasValid(alias)) {
               <small class="field-hint" id="phone-alias-hint">{{ 'LOGIN.ALIAS_HINT' | translate:'Usa 3-32 caracteres: letras, numeros, punto, guion o guion bajo.' }}</small>
             }
           </label>
           <label>
             <span>{{ 'LOGIN.NAME' | translate:'Nombre' }}</span>
-            <ion-input mode="ios" fill="outline" name="displayName" [(ngModel)]="displayName" autocomplete="nickname" [disabled]="submitting || auth.busy()" [attr.aria-label]="'LOGIN.NAME' | translate:'Nombre'"></ion-input>
+            <ion-input mode="ios" fill="outline" name="displayName" [(ngModel)]="displayName" autocomplete="nickname" [disabled]="accessLocked()" [attr.aria-label]="'LOGIN.NAME' | translate:'Nombre'"></ion-input>
           </label>
-          <ion-button type="submit" expand="block" mode="ios" [disabled]="submitting || auth.busy() || !isAliasValid(alias)">
-            @if (submitting || auth.busy()) { <ion-spinner slot="start" name="crescent" aria-hidden="true"></ion-spinner> } @else { <ion-icon slot="start" name="shield-checkmark-outline" aria-hidden="true"></ion-icon> }
+          <ion-button type="submit" expand="block" mode="ios" [disabled]="accessLocked() || !isAliasValid(alias)">
+            @if (accessLocked()) { <ion-spinner slot="start" name="crescent" aria-hidden="true"></ion-spinner> } @else { <ion-icon slot="start" name="shield-checkmark-outline" aria-hidden="true"></ion-icon> }
             {{ 'LOGIN.ACTIVATE_ACCOUNT' | translate:'Activar cuenta' }}
           </ion-button>
         </form>
@@ -73,36 +73,36 @@
       } @else if (mode === 'alias') {
         <form class="auth-form" (ngSubmit)="submitAlias()">
           <div class="mini-tabs" role="group" [attr.aria-label]="'LOGIN.PRIVATE_TAB' | translate:'ID / Alias'">
-            <button type="button" [class.active]="aliasMode === 'login'" [attr.aria-pressed]="aliasMode === 'login'" [disabled]="submitting || auth.busy()" (click)="setAliasMode('login')">{{ 'LOGIN.ENTER' | translate:'Entrar' }}</button>
-            <button type="button" [class.active]="aliasMode !== 'login'" [attr.aria-pressed]="aliasMode !== 'login'" [disabled]="submitting || auth.busy()" (click)="setAliasMode('private')">{{ 'LOGIN.CREATE_PRIVATE' | translate:'Crear cuenta privada' }}</button>
+            <button type="button" [class.active]="aliasMode === 'login'" [attr.aria-pressed]="aliasMode === 'login'" [disabled]="accessLocked()" (click)="setAliasMode('login')">{{ 'LOGIN.ENTER' | translate:'Entrar' }}</button>
+            <button type="button" [class.active]="aliasMode !== 'login'" [attr.aria-pressed]="aliasMode !== 'login'" [disabled]="accessLocked()" (click)="setAliasMode('private')">{{ 'LOGIN.CREATE_PRIVATE' | translate:'Crear cuenta privada' }}</button>
           </div>
           @if (aliasMode !== 'login') {
             <div class="signup-choice" role="group" [attr.aria-label]="'LOGIN.PRIVATE_TAB' | translate:'ID / Alias'">
-              <button type="button" (click)="setAliasMode('private')" [disabled]="submitting || auth.busy()" [attr.aria-pressed]="aliasMode === 'private'">ID Nivra</button>
-              <button type="button" (click)="setAliasMode('register')" [disabled]="submitting || auth.busy()" [attr.aria-pressed]="aliasMode === 'register'">{{ 'LOGIN.ALIAS' | translate:'Alias' }}</button>
+              <button type="button" (click)="setAliasMode('private')" [disabled]="accessLocked()" [attr.aria-pressed]="aliasMode === 'private'">ID Nivra</button>
+              <button type="button" (click)="setAliasMode('register')" [disabled]="accessLocked()" [attr.aria-pressed]="aliasMode === 'register'">{{ 'LOGIN.ALIAS' | translate:'Alias' }}</button>
             </div>
           }
           <p class="private-access"><ion-icon name="shield-checkmark-outline" aria-hidden="true"></ion-icon>{{ aliasMode === 'private' ? ('LOGIN.PRIVATE_CREATE_HELP' | translate:'Elige tu contraseña. Te asignaremos un ID Nivra único de 9 dígitos, sin teléfono ni correo.') : aliasMode === 'register' ? ('LOGIN.ALIAS_PRIVATE' | translate:'Crea tu cuenta con un alias, sin número de teléfono.') : ('LOGIN.PRIVATE_LOGIN_HELP' | translate:'Tu ID Nivra y tu alias abren la misma cuenta. Tu número de teléfono no es necesario.') }}</p>
           @if (aliasMode !== 'private') {
           <label>
             <span>{{ aliasMode === 'login' ? ('LOGIN.IDENTIFIER' | translate:'ID Nivra o @alias') : ('LOGIN.ALIAS' | translate:'Alias') }}</span>
-            <ion-input mode="ios" fill="outline" name="alias" [(ngModel)]="alias" autocomplete="username" autocapitalize="off" autocorrect="off" [spellcheck]="false" [maxlength]="33" [disabled]="submitting || auth.busy()" [attr.aria-label]="aliasMode === 'login' ? ('LOGIN.IDENTIFIER' | translate:'ID Nivra o @alias') : ('LOGIN.ALIAS' | translate:'Alias')" [attr.aria-invalid]="alias && !validIdentifier() ? 'true' : null" [attr.aria-describedby]="alias && !validIdentifier() ? 'identifier-hint' : null"></ion-input>
+            <ion-input mode="ios" fill="outline" name="alias" [(ngModel)]="alias" autocomplete="username" autocapitalize="off" autocorrect="off" [spellcheck]="false" [maxlength]="33" [disabled]="accessLocked()" [attr.aria-label]="aliasMode === 'login' ? ('LOGIN.IDENTIFIER' | translate:'ID Nivra o @alias') : ('LOGIN.ALIAS' | translate:'Alias')" [attr.aria-invalid]="alias && !validIdentifier() ? 'true' : null" [attr.aria-describedby]="alias && !validIdentifier() ? 'identifier-hint' : null"></ion-input>
             @if (alias && !validIdentifier()) {
               <small class="field-hint" id="identifier-hint">{{ aliasMode === 'register' ? ('LOGIN.ALIAS_HINT' | translate:'Usa entre 3 y 32 caracteres.') : ('LOGIN.IDENTIFIER_ERROR' | translate:'Ingresa tu ID Nivra de 9 dígitos o tu alias.') }}</small>
             }
           </label>
           }
           @if (aliasMode === 'register') {
-            <button class="alias-suggest" type="button" [disabled]="submitting || auth.busy()" (click)="inspireAlias()">{{ 'ACCOUNT.ALIAS_INSPIRE' | translate:'Inspirarme' }}</button>
+            <button class="alias-suggest" type="button" [disabled]="accessLocked()" (click)="inspireAlias()">{{ 'ACCOUNT.ALIAS_INSPIRE' | translate:'Inspirarme' }}</button>
             <label>
               <span>{{ 'LOGIN.NAME' | translate:'Nombre' }}</span>
-              <ion-input mode="ios" fill="outline" name="displayName" maxlength="160" [(ngModel)]="displayName" [placeholder]="alias" autocomplete="nickname" [disabled]="submitting || auth.busy()" [attr.aria-label]="'LOGIN.NAME' | translate:'Nombre'"></ion-input>
+              <ion-input mode="ios" fill="outline" name="displayName" maxlength="160" [(ngModel)]="displayName" [placeholder]="alias" autocomplete="nickname" [disabled]="accessLocked()" [attr.aria-label]="'LOGIN.NAME' | translate:'Nombre'"></ion-input>
             </label>
           }
           <label>
             <span>{{ 'LOGIN.PASSWORD' | translate:'Contraseña' }}</span>
-            <ion-input mode="ios" fill="outline" name="password" [(ngModel)]="password" [type]="passwordVisible ? 'text' : 'password'" [autocomplete]="aliasMode !== 'login' ? 'new-password' : 'current-password'" [clearOnEdit]="false" autocapitalize="off" autocorrect="off" [spellcheck]="false" [disabled]="submitting || auth.busy()" [attr.aria-label]="'LOGIN.PASSWORD' | translate:'Contraseña'" [attr.aria-describedby]="aliasMode !== 'login' ? 'password-hint' : null" (keydown)="updateCapsLock($event)" (keyup)="updateCapsLock($event)" (ionBlur)="capsLockOn = false">
-              <button class="password-toggle" slot="end" type="button" [attr.aria-label]="passwordVisible ? ('LOGIN.HIDE_PASSWORD' | translate:'Ocultar contraseña') : ('LOGIN.SHOW_PASSWORD' | translate:'Mostrar contraseña')" [attr.aria-pressed]="passwordVisible" (click)="passwordVisible = !passwordVisible">
+            <ion-input mode="ios" fill="outline" name="password" [(ngModel)]="password" [type]="passwordVisible ? 'text' : 'password'" [autocomplete]="aliasMode !== 'login' ? 'new-password' : 'current-password'" [clearOnEdit]="false" autocapitalize="off" autocorrect="off" [spellcheck]="false" [disabled]="accessLocked()" [attr.aria-label]="'LOGIN.PASSWORD' | translate:'Contraseña'" [attr.aria-describedby]="aliasMode !== 'login' ? 'password-hint' : null" (keydown)="updateCapsLock($event)" (keyup)="updateCapsLock($event)" (ionBlur)="capsLockOn = false">
+              <button class="password-toggle" slot="end" type="button" [disabled]="accessLocked()" [attr.aria-label]="passwordVisible ? ('LOGIN.HIDE_PASSWORD' | translate:'Ocultar contraseña') : ('LOGIN.SHOW_PASSWORD' | translate:'Mostrar contraseña')" [attr.aria-pressed]="passwordVisible" (click)="passwordVisible = !passwordVisible">
                 <ion-icon [name]="passwordVisible ? 'eye-off-outline' : 'eye-outline'" aria-hidden="true"></ion-icon>
               </button>
             </ion-input>
@@ -116,24 +116,24 @@
               <small class="caps-warning" role="status">{{ 'LOGIN.CAPS_LOCK_ON' | translate:'Bloq Mayús está activado.' }}</small>
             }
           </label>
-          <ion-button type="submit" expand="block" mode="ios" [disabled]="auth.busy() || submitting || !validIdentifier()">
-            @if (submitting || auth.busy()) { <ion-spinner slot="start" name="crescent" aria-hidden="true"></ion-spinner> } @else { <ion-icon slot="start" name="log-in-outline" aria-hidden="true"></ion-icon> }
-            {{ submitting || auth.busy() ? ('COMMON.LOADING' | translate:'Cargando') : aliasMode === 'private' ? ('LOGIN.CREATE_PRIVATE' | translate:'Crear cuenta privada') : aliasMode === 'register' ? ('LOGIN.CREATE_ACCOUNT' | translate:'Crear cuenta') : ('LOGIN.ENTER' | translate:'Entrar') }}
+          <ion-button type="submit" expand="block" mode="ios" [disabled]="accessLocked() || !validIdentifier()">
+            @if (accessLocked()) { <ion-spinner slot="start" name="crescent" aria-hidden="true"></ion-spinner> } @else { <ion-icon slot="start" name="log-in-outline" aria-hidden="true"></ion-icon> }
+            {{ accessLocked() ? ('COMMON.LOADING' | translate:'Cargando') : aliasMode === 'private' ? ('LOGIN.CREATE_PRIVATE' | translate:'Crear cuenta privada') : aliasMode === 'register' ? ('LOGIN.CREATE_ACCOUNT' | translate:'Crear cuenta') : ('LOGIN.ENTER' | translate:'Entrar') }}
           </ion-button>
           @if (slowAccess()) {
             <p role="status" class="access-wait">{{ 'LOGIN.SLOW_ACCESS' | translate:'La conexión está tardando. Tu solicitud sigue en curso. No hace falta repetirla.' }}</p>
           }
           @if (aliasMode === 'login') {
-            <a class="alias-registration" routerLink="/recover">{{ 'LOGIN.FORGOT_PASSWORD' | translate:'¿Olvidaste tu contraseña?' }}</a>
+            <a class="alias-registration" [routerLink]="accessLocked() ? null : '/recover'" [attr.aria-disabled]="accessLocked()">{{ 'LOGIN.FORGOT_PASSWORD' | translate:'¿Olvidaste tu contraseña?' }}</a>
           }
         </form>
       } @else {
         <section class="qr-card">
           <p class="qr-help">{{ 'LOGIN.QR_HELP' | translate:'Abre Nivra en el dispositivo donde ya tienes tu cuenta. En Cuenta, busca Vincular por QR y escanea este código.' }}</p>
           <label class="qr-history-choice">
-            <input type="checkbox" [ngModel]="qrIncludeHistory" (ngModelChange)="qrIncludeHistory = $event; startQr()" [disabled]="submitting || auth.qrState() === 'authorizing'">
+            <input type="checkbox" [ngModel]="qrIncludeHistory" (ngModelChange)="startQr($event)" [disabled]="accessLocked()">
             <span><strong>Sincronizar mi historial</strong>
-              <small>{{ qrIncludeHistory ? 'Al aprobar el QR, este equipo recuperará las copias cifradas disponibles. Úsalo solo en un equipo de confianza.' : 'Puedes solicitar las claves del historial anterior más tarde desde Cuenta.' }}</small>
+              <small>{{ qrIncludeHistory ? 'Escanea desde un equipo donde veas tus chats para recuperar las copias disponibles. Vincula solo equipos de confianza.' : 'Puedes solicitar las claves del historial anterior más tarde desde Cuenta.' }}</small>
             </span>
           </label>
           <div class="qr-frame" [class.expired]="qrExpired()" [attr.aria-busy]="submitting || auth.qrState() === 'authorizing'">
@@ -150,10 +150,14 @@
           } @else if (qrExpired()) {
             <p class="qr-status" role="status">{{ 'LOGIN.ERROR_QR_EXPIRED' | translate:'Este código QR venció o ya se utilizó. Genera uno nuevo para continuar.' }}</p>
           } @else if (qrChallenge && auth.qrState() !== 'error') {
-            <strong class="qr-code">{{ qrChallenge.shortCode }}</strong>
+            <span class="sr-only" role="status">{{ 'LOGIN.QR_READY' | translate:'QR listo' }}</span>
+            <strong class="qr-code" dir="ltr">{{ qrChallenge.shortCode }}</strong>
             <p class="qr-status">{{ 'LOGIN.QR_EXPIRES' | translate:'Vence en' }} <span>{{ qrSecondsRemaining() }} s</span></p>
           }
-          <ion-button expand="block" mode="ios" (click)="startQr()" [disabled]="submitting || auth.busy() || auth.qrState() === 'authorizing'">{{ qrChallenge ? ('LOGIN.RENEW_QR' | translate:'Renovar QR') : ('LOGIN.GENERATE_QR' | translate:'Generar QR') }}</ion-button>
+          @if (slowAccess()) {
+            <p role="status" class="access-wait">{{ 'LOGIN.SLOW_ACCESS' | translate:'La conexión está tardando. Tu solicitud sigue en curso. No hace falta repetirla.' }}</p>
+          }
+          <ion-button expand="block" mode="ios" (click)="startQr()" [disabled]="accessLocked()">{{ qrChallenge ? ('LOGIN.RENEW_QR' | translate:'Renovar QR') : ('LOGIN.GENERATE_QR' | translate:'Generar QR') }}</ion-button>
         </section>
       }
 

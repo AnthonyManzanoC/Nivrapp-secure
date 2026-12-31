@@ -456,6 +456,7 @@ public sealed class NivraDbContext(DbContextOptions<NivraDbContext> options) : D
                 owned.Property(participant => participant.CanChangePrivacy).HasColumnName("can_change_privacy");
                 owned.Property(participant => participant.JoinedAt).HasColumnName("joined_at");
                 owned.Property(participant => participant.RemovedAt).HasColumnName("removed_at");
+                owned.Property(participant => participant.AwaitingFirstContact).HasColumnName("awaiting_first_contact");
                 owned.Property(participant => participant.InboxMarkedUnread).HasColumnName("inbox_marked_unread");
                 owned.Property(participant => participant.InboxRevision).HasColumnName("inbox_revision");
                 owned.HasKey("conversation_id", nameof(ConversationParticipant.UserId));

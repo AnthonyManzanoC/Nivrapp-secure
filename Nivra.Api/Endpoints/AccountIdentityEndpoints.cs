@@ -75,7 +75,7 @@ public static partial class EndpointExtensions
             var contacts = await db.Conversations.AsNoTracking()
                 .Where(chat => chat.Participants.Any(member => member.UserId == userId && member.RemovedAt == null))
                 .SelectMany(chat => chat.Participants)
-                .Where(peer => peer.UserId != userId && peer.RemovedAt == null
+                .Where(peer => peer.UserId != userId && peer.RemovedAt == null && !peer.AwaitingFirstContact
                     && !db.Set<ContactBlockRecord>().Any(block =>
                         (block.OwnerUserId == userId && block.ContactUserId == peer.UserId) ||
                         (block.OwnerUserId == peer.UserId && block.ContactUserId == userId)))

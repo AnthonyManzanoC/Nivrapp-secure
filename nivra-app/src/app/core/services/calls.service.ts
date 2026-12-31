@@ -143,6 +143,7 @@ export class CallsService implements OnDestroy {
   private readonly timedOutCallIds = new Set<string>();
   private readonly systemLoggedCallIds = new Set<string>();
   private readonly directories = new Map<string, PublicKeyDirectory>();
+  private readonly directoryRequests = new Map<string, Promise<PublicKeyDirectory | null>>();
   private liveKitRoom: Room | null = null;
   private readyLiveKitRoom: Room | null = null;
   private liveKitJoin: { callId: string; generation: number; operation: Promise<void> } | null = null;
@@ -267,7 +268,6 @@ export class CallsService implements OnDestroy {
           this.resumableCall.set(null);
           this.activeGroupRooms.set({});
           this.dismissedCallIds.clear();
-          this.directories.clear();
           this.systemLoggedCallIds.clear();
           this.recoveryLookupInFlight = '';
         }
@@ -2737,7 +2737,7 @@ export class CallsService implements OnDestroy {
       const localOwner = call.participantSessions?.[this.currentUserId() ?? ''];
       if (this.phase() === 'ringing' || localOwner?.deviceId !== this.currentDeviceId() ||
           localOwner?.clientSessionId !== this.callSignalSessionId) return;
-      const directory = await this.directoryForUser(signal.fromUserId);
+      const directory = await this.directoryForUser(signal.fromUserId, signal.fromDeviceId ?? undefined);
       if (!senderCurrent()) return;
       const payload = await decodeAuthenticatedMediaKeySignal(signal, directory, this.auth.session(), this.crypto);
       if (payload !== null && senderCurrent()) {
@@ -3466,7 +3466,11 @@ export class CallsService implements OnDestroy {
     const isCurrent = () => scope === this.callAccountScope() && generation === this.callGeneration
       && (signalType === 'left' || this.activeCall()?.id === call.id);
     if (!isCurrent()) return null;
-    const targetDeviceId = this.groupCrypto.isMediaKeySignal(signalType) ? call.participantSessions?.[targetUserId]?.deviceId : undefined;
+    // A cold answer may select a newly linked device. Send the negotiation
+    // to that installation, even if our earlier snapshot predates the claim.
+    const latest = this.activeCall();
+    const owner = latest?.id === call.id ? latest.participantSessions?.[targetUserId] : undefined;
+    const targetDeviceId = (owner ?? call.participantSessions?.[targetUserId])?.deviceId;
     if (this.groupCrypto.isMediaKeySignal(signalType) && !targetDeviceId) throw new Error('El participante aún no confirmó su sesión.');
     const payloadCiphertext = await this.encryptCallSignalForUser(targetUserId, {
       type: signalType,
@@ -3498,8 +3502,18 @@ export class CallsService implements OnDestroy {
     if (!current) {
       throw new Error('No hay sesion local para cifrar la llamada.');
     }
-    const own = await this.crypto.currentKeyMaterial(current.user.alias, current.device.id);
-    const directory = await this.directoryForUser(targetUserId);
+    const scope = this.callAccountScope(), generation = this.callGeneration;
+    const sameCall = () => scope === this.callAccountScope() && generation === this.callGeneration;
+    const own = await this.crypto.currentKeyMaterial(current.user.alias, current.device.id).catch(error => {
+      // Share the login's identity reconciliation on a cold answer. Never
+      // launch a repair on behalf of another session or a finished call.
+      if (!sameCall() || !this.activeCall()) throw error;
+      return this.auth.ensureDeviceIdentity();
+    });
+    if (!sameCall() || (own.userId && own.userId !== current.user.id) || own.deviceId !== current.device.id) {
+      throw new Error('La llamada cambió.');
+    }
+    const directory = await this.directoryForUser(targetUserId, targetDeviceId);
     const recipients: RecipientCipherRequest[] = [];
     const usedDeviceIds = new Set<string>();
     for (const device of directory?.devices ?? []) {
@@ -3528,22 +3542,19 @@ export class CallsService implements OnDestroy {
   }
 
   private async decodeCallSignalPayload(signal: CallSignalEvent): Promise<DecodedCallSignalPayload | null> {
+    const raw = signal.payloadCiphertext || '';
+    const envelope = this.tryDecodeSecureEnvelope(raw);
+    if (envelope?.v === 2 && envelope.type === 'nivra-call-signal') {
+      const current = this.auth.session();
+      if (!current || !Array.isArray(envelope.recipients)) return null;
+      const recipient = envelope.recipients.find(item => item?.userId === current.user.id && item.deviceId === current.device.id);
+      if (!recipient?.ciphertext) return null;
+      // The first offer can beat key restoration on a cold launch. Propagate
+      // a local key error so polling can replay the same signal after unlock.
+      const own = await this.crypto.currentKeyMaterial(current.user.alias, current.device.id);
+      return this.crypto.decryptEnvelope<DecodedCallSignalPayload>(own, recipient.header, recipient.ciphertext);
+    }
     try {
-      const raw = signal.payloadCiphertext || '';
-      const envelope = this.tryDecodeSecureEnvelope(raw);
-      if (envelope?.v === 2 && envelope.type === 'nivra-call-signal') {
-        const current = this.auth.session();
-        if (!current) {
-          return null;
-        }
-        const recipient = envelope.recipients.find((item) => item.userId === current.user.id && item.deviceId === current.device.id)
-          ?? envelope.recipients.find((item) => item.userId === current.user.id);
-        if (!recipient?.ciphertext) {
-          return null;
-        }
-        const own = await this.crypto.currentKeyMaterial(current.user.alias, current.device.id);
-        return this.crypto.decryptEnvelope<DecodedCallSignalPayload>(own, recipient.header, recipient.ciphertext);
-      }
       const binary = atob(raw);
       const bytes = new Uint8Array(binary.length);
       for (let index = 0; index < binary.length; index += 1) {
@@ -3902,11 +3913,15 @@ export class CallsService implements OnDestroy {
     this.connectionRecoveryTimer = window.setTimeout(() => {
       if (watchdogGeneration !== this.connectionWatchdogGeneration) return;
       this.connectionRecoveryTimer = null;
-      if (isCurrent() && this.phase() === 'connecting' && !this.callActionInFlight
-          && !this.mediaPreparation && !this.acceptedPeerInFlight.size) {
-        if (this.reconcileHealthyConnection(call)) return;
-        if (navigator.onLine !== false && !this.roomIsReconnecting()) void this.retryConnection(false);
+      if (!isCurrent() || this.phase() !== 'connecting' || this.reconcileHealthyConnection(call)) return;
+      if (this.callActionInFlight || this.mediaPreparation || this.acceptedPeerInFlight.size) {
+        // A first-time permission prompt or slow key lookup can outlast the
+        // only automatic retry. Give negotiation another window once ready.
+        this.clearConnectionWatchdog();
+        this.scheduleConnectionWatchdog(callId);
+        return;
       }
+      if (navigator.onLine !== false && !this.roomIsReconnecting()) void this.retryConnection(false);
     }, CONNECTION_RECOVERY_DELAY_MS);
     this.connectionFailureTimer = window.setTimeout(() => {
       if (watchdogGeneration !== this.connectionWatchdogGeneration) return;
@@ -4040,6 +4055,8 @@ export class CallsService implements OnDestroy {
     this.directPathChangedDuringRetry = false;
     this.rejoinInFlight = null;
     this.acceptedPeerInFlight.clear();
+    this.directories.clear();
+    this.directoryRequests.clear();
     this.connectionError = '';
     const call = this.activeCall();
     const location=this.returnLocation;
@@ -4604,17 +4621,44 @@ export class CallsService implements OnDestroy {
     });
   }
 
-  private async directoryForUser(userId: string): Promise<PublicKeyDirectory | null> {
-    if (this.directories.has(userId)) {
-      return this.directories.get(userId) ?? null;
-    }
-    const directories = await firstValueFrom(
-      this.api.post<PublicKeyDirectory[]>('/keys/batch', { userIds: [userId], aliases: [] }),
-    ).catch(() => []);
-    for (const directory of directories ?? []) {
-      this.directories.set(directory.userId, directory);
-    }
-    return this.directories.get(userId) ?? null;
+  private async directoryForUser(userId: string, deviceId?: string): Promise<PublicKeyDirectory | null> {
+    const call = this.activeCall();
+    const scope = this.callAccountScope(), generation = this.callGeneration;
+    const current = () => scope === this.callAccountScope() && generation === this.callGeneration &&
+      call?.id === this.activeCall()?.id;
+    const key = JSON.stringify([scope, generation, call?.id, userId, deviceId]);
+    const cached = this.directories.get(key);
+    if (cached) return cached;
+    const pending = this.directoryRequests.get(key);
+    if (pending) return pending;
+
+    // The SDP and the initial burst of ICE candidates share a single read.
+    // New accounts can answer before their first key publication is visible.
+    const request = (async () => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt) await firstValueFrom(timer(750));
+        if (!current()) return null;
+        try {
+          const rows = await firstValueFrom(this.api.post<PublicKeyDirectory[]>('/keys/batch',
+            { userIds: [userId], aliases: [] }).pipe(timeout(8_000)));
+          if (!current()) return null;
+          const directory = Array.isArray(rows) ? rows.find(row => row.userId === userId) : null;
+          if (directory?.devices?.some(device => device.deviceId && (!deviceId || device.deviceId === deviceId)
+              && device.keyBundle?.identityKey)) {
+            if (call) this.directories.set(key, directory);
+            return directory;
+          }
+        } catch (error) {
+          const failure = error as { status?: number; name?: string } | null;
+          if (![0, 408, 502, 503, 504].includes(failure?.status ?? -1) && failure?.name !== 'TimeoutError') return null;
+        }
+        if (!current() || navigator.onLine === false) return null;
+      }
+      return null;
+    })();
+    this.directoryRequests.set(key, request);
+    try { return await request; }
+    finally { if (this.directoryRequests.get(key) === request) this.directoryRequests.delete(key); }
   }
 
   private isWaitingForAnswer(): boolean {

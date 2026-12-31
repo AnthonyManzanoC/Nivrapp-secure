@@ -179,9 +179,10 @@ export class ChatService implements OnDestroy {
   private readonly pendingDeviceRetries = new Set<string>();
   private deviceRetryTimer?: number;
   private readonly pendingHistoryEnvelopes = new Map<string, MessageResponse>();
-  private readonly linkedMessageHints = new Map<string, { conversationId: string; revision: number }>();
+  private readonly linkedMessageHints = new Map<string, { conversationId: string; revision: number; attempts?: number; retryAt?: number }>();
   private readonly recentLiveMessageIds = new Set<string>();
   private linkedHintTimer?: number;
+  private linkedHintDue = 0;
   private linkedHintRunning = false;
   private readonly recoveredControlIds = new Set<string>();
   private readonly removedHistoryMessageIds = new Set<string>();
@@ -441,6 +442,7 @@ export class ChatService implements OnDestroy {
       .subscribe(() => {
         if (document.visibilityState === 'visible') {
           this.networkRecovery.wake();
+          this.scheduleLinkedMessages();
           this.wakeHistoryRecovery();
         } else { this.networkRecovery.pause(); this.historyRecoveryNetwork.pause(); }
       });
@@ -450,6 +452,7 @@ export class ChatService implements OnDestroy {
       .subscribe(() => {
         void this.signalr.connect().catch(() => undefined);
         this.networkRecovery.wake();
+        this.scheduleLinkedMessages();
         this.wakeHistoryRecovery(true);
       });
     fromEvent(window, 'offline')
@@ -889,6 +892,7 @@ export class ChatService implements OnDestroy {
     // A completed HTTP cursor may be well past a protected row, even when
     // reconnecting without a browser "online" event. Recheck its exact ID.
     if (this.hasUnreadableHistory()) this.wakeHistoryRecovery(true);
+    this.scheduleLinkedMessages();
     // A request already underway may have taken its snapshot before SignalR
     // rejoined. Finish that work, then cover the gap with one shared scan.
     const pending = [this.resumeSyncInFlight, this.messageSyncInFlight].filter(Boolean);
@@ -1142,7 +1146,8 @@ export class ChatService implements OnDestroy {
       return existing;
     }
 
-    const pending = this.directConversationInFlight.get(person.id);
+    const requestKey = JSON.stringify([context.userId, context.deviceId, context.generation, person.id]);
+    const pending = this.directConversationInFlight.get(requestKey);
     if (pending) {
       const conversation = await pending;
       this.assertSendContext(context);
@@ -1151,11 +1156,11 @@ export class ChatService implements OnDestroy {
     }
 
     const creation = this.createDirectConversationCore(person);
-    this.directConversationInFlight.set(person.id, creation);
+    this.directConversationInFlight.set(requestKey, creation);
     try {
       return await creation;
     } finally {
-      if (this.directConversationInFlight.get(person.id) === creation) this.directConversationInFlight.delete(person.id);
+      if (this.directConversationInFlight.get(requestKey) === creation) this.directConversationInFlight.delete(requestKey);
     }
   }
 
@@ -1184,24 +1189,21 @@ export class ChatService implements OnDestroy {
 
   private async createDirectConversationCore(person: UserSummary): Promise<Conversation> {
     const context = this.captureSendContext();
-    if (person.id !== this.auth.session()?.user.id) {
-      await firstValueFrom(this.api.post('/contacts', { alias: person.alias, nicknameCiphertext: null })).catch(() => null);
-    }
-    this.assertSendContext(context);
-    const existing = await this.findExistingDirectConversation(person.id);
-    this.assertSendContext(context);
-    if (existing) {
-      await this.selectConversation(existing.id);
-      return existing;
-    }
-
+    // Looking up a person is private. Only the explicit Save contact action
+    // may extend contacts-only profile visibility to that person.
     const response = await firstValueFrom(this.api.post<Conversation>('/conversations', {
       type: 'Direct',
       participantUserIds: [person.id],
       titleCiphertext: null,
       privacySettings: null,
-    }));
+    }).pipe(timeout(this.chatReadTimeoutMs())));
     this.assertSendContext(context);
+    if (!response?.id || !Array.isArray(response.participants) || !this.isDirectConversationWith(response, person.id)
+        || !response.participants.some(item => item.userId === context.userId && !item.removedAt)
+        || response.participants.some(item => !item.removedAt && ![context.userId, person.id].includes(item.userId))) {
+      throw new Error('No se pudo confirmar la conversación privada.');
+    }
+    this.recordLiveIndexChange(response.id, false);
     const conversation = this.applyLocalConversationState([response])[0];
     this.rememberConversationParticipants([conversation]);
     this.conversations.update((items) => [conversation, ...items.filter((item) => item.id !== conversation.id)].sort(this.compareConversations));
@@ -2486,19 +2488,31 @@ export class ChatService implements OnDestroy {
         this.networkRecovery?.wake();
         break;
       }
-      this.linkedMessageHints.set(id, { conversationId, revision });
+      const previous = this.linkedMessageHints.get(id);
+      if (previous?.conversationId !== conversationId || previous.revision !== revision) {
+        this.linkedMessageHints.set(id, { conversationId, revision });
+      }
     }
     this.scheduleLinkedMessages();
   }
 
   private scheduleLinkedMessages(): void {
-    if (!this.linkedMessageHints.size || this.linkedHintTimer !== undefined || this.linkedHintRunning) return;
+    if (!this.linkedMessageHints?.size || this.linkedHintRunning || navigator.onLine === false
+        || this.privateChats?.appLock?.isContentLocked?.()) return;
+    const earliest = Math.min(...Array.from(this.linkedMessageHints.values(), hint => hint.retryAt ?? 0));
+    const delay = Math.max(350, earliest - Date.now());
+    if (this.linkedHintTimer !== undefined) {
+      // A new live message must not wait behind a delayed retry.
+      if (this.linkedHintDue <= Date.now() + delay) return;
+      window.clearTimeout(this.linkedHintTimer);
+    }
+    this.linkedHintDue = Date.now() + delay;
     const context = this.captureSendContext();
     const generation = this.messageLoadGeneration;
     const current = () => generation === this.messageLoadGeneration && this.isSendContextCurrent(context);
     this.linkedHintTimer = window.setTimeout(() => {
       this.linkedHintTimer = undefined;
-      if (!current()) return;
+      if (!current() || navigator.onLine === false || this.privateChats?.appLock?.isContentLocked?.()) return;
       this.linkedHintRunning = true;
       void this.recoverLinkedMessages(context, current).catch(() => {
         if (current()) this.networkRecovery?.wake();
@@ -2507,30 +2521,58 @@ export class ChatService implements OnDestroy {
         this.linkedHintRunning = false;
         this.scheduleLinkedMessages();
       });
-    }, 350);
+    }, delay);
   }
 
   private async recoverLinkedMessages(context: ChatSendContext, current: () => boolean): Promise<void> {
     const gaps = new Map<string, string>();
+    const retries = new Map<string, { revision: number; attempts: number }>();
     const timeline = this.messagesByConversation();
+    const now = Date.now();
     for (const [id, hint] of this.linkedMessageHints) {
+      if ((hint.retryAt ?? 0) > now) continue;
       this.linkedMessageHints.delete(id);
       if (this.historyGeneration(hint.conversationId) !== hint.revision || this.removedHistoryMessageIds.has(id)
           || this.privateChats?.isLocked?.(hint.conversationId) || this.recoveredControlIds?.has(id)) continue;
       const row = timeline[hint.conversationId]?.find(message => message.id === id);
       if (row && (!row.decryptError || row.deleteAfterRead || this.isExpiredMessage(row))) continue;
       gaps.set(id, hint.conversationId);
+      retries.set(id, { revision: hint.revision, attempts: hint.attempts ?? 0 });
       if (gaps.size === 100) break;
     }
     if (!gaps.size || this.privateChats?.appLock?.isContentLocked?.()) return;
-    const envelopes = await this.fetchHistoryBatch([...gaps.keys()], gaps, context, current);
-    if (!current() || !envelopes.length) return;
+    // A live hint can outrun a read replica or a connection can drop after
+    // the continuous cursor has passed this ID. Retain only the missing IDs,
+    // never the payload, and never extend a retry across a clear or logout.
+    const retryMissing = (received: Set<string>, rateLimited = false) => {
+      if (!current() || this.privateChats?.appLock?.isContentLocked?.()) return;
+      for (const [id, conversationId] of gaps) {
+        const { revision, attempts } = retries.get(id)!;
+        if (received.has(id) || attempts >= 3 || revision !== this.historyGeneration(conversationId)
+            || this.removedHistoryMessageIds.has(id) || this.recoveredControlIds.has(id)
+            || this.recentLiveMessageIds?.has(id) || this.privateChats?.isLocked?.(conversationId)
+            || this.linkedMessageHints.has(id) || this.linkedMessageHints.size >= 500) continue;
+        const retryAt = Date.now() + (rateLimited ? 60_000 : 1500 * 2 ** attempts);
+        this.linkedMessageHints.set(id, { conversationId, revision, attempts: attempts + 1, retryAt });
+      }
+    };
+    const answered = new Set<string>();
+    let envelopes: MessageResponse[];
+    try {
+      envelopes = await this.fetchHistoryBatch([...gaps.keys()], gaps, context, current, answered);
+    } catch (error) {
+      if (isRecoverableSyncError(error)) retryMissing(new Set(), (error as { status?: number }).status === 429);
+      throw error;
+    }
+    if (!current()) return;
+    retryMissing(answered);
+    if (!envelopes.length) return;
     if (envelopes.some(row => !this.conversations().some(chat => chat.id === row.conversationId))) this.networkRecovery?.wake();
     await this.ackDelivered(envelopes);
   }
 
   private async fetchHistoryBatch(batch: string[], expected: ReadonlyMap<string, string>, context: ChatSendContext,
-      current: () => boolean): Promise<MessageResponse[]> {
+      current: () => boolean, answered?: Set<string>): Promise<MessageResponse[]> {
     const requested = new Set(batch);
     const historyGenerations = new Map(this.conversationHistoryGenerations);
     const response = await firstValueFrom(this.api.post<MessageHistoryRecoveryResponse>('/messages/history-recovery', {
@@ -2538,11 +2580,14 @@ export class ChatService implements OnDestroy {
     }).pipe(timeout(this.chatReadTimeoutMs())));
     if (!current() || this.privateChats?.appLock?.isContentLocked?.()) return [];
     if (!Array.isArray(response?.messages) || !Array.isArray(response.deletedMessages)) throw new Error('No se pudo comprobar la respuesta del historial.');
+    // A mismatched chat is rejected, not a temporarily absent ID.
+    if (answered) for (const row of response.messages) answered.add(row.id);
     const eligible = (id: string, conversationId: string) => requested.has(id) && expected.get(id) === conversationId
       && this.historyGeneration(conversationId) === (historyGenerations.get(conversationId) ?? 0)
       && !this.privateChats?.isLocked?.(conversationId);
     for (const deleted of response.deletedMessages) {
       const tombstone = deleted as { messageId?: unknown; conversationId?: unknown } | null;
+      if (typeof tombstone?.messageId === 'string') answered?.add(tombstone.messageId);
       if (typeof tombstone?.messageId === 'string' && typeof tombstone.conversationId === 'string'
           && eligible(tombstone.messageId, tombstone.conversationId)) this.applyMessageDeleted(deleted);
     }

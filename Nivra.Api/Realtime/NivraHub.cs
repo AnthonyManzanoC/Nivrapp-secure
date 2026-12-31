@@ -166,7 +166,7 @@ public sealed class NivraHub(
 
             foreach (var participant in conversations.SelectMany(conversation => conversation.Participants))
             {
-                if (participant.RemovedAt is null && !string.IsNullOrWhiteSpace(participant.UserId))
+                if (participant.RemovedAt is null && !participant.AwaitingFirstContact && !string.IsNullOrWhiteSpace(participant.UserId))
                 {
                     audience.Add(participant.UserId);
                 }
@@ -431,10 +431,12 @@ public sealed class NivraHub(
         CallCoordination.TryClaim(call, currentUser.UserId, currentUser.DeviceId, request.ClientSessionId);
 
         CallPushOutbox.Enqueue(db, call);
+        var firstContact = Endpoints.EndpointExtensions.RevealDirect(conversation);
         await store.AddCallAsync(call, Context.ConnectionAborted);
         await transaction.CommitAsync(Context.ConnectionAborted);
         var response = ToCallResponse(call);
         await new CallNotificationDispatch(logger).SendToUsersAsync(Clients, participants, call.Id, "call.started", response, Context.ConnectionAborted);
+        await Endpoints.EndpointExtensions.NotifyFirstContactAsync(firstContact, conversation, store, Clients, logger);
         return response;
     });
 
@@ -446,7 +448,7 @@ public sealed class NivraHub(
         }
 
         var participants = await db.Conversations.Where(conversation => conversation.Id == conversationId)
-            .SelectMany(conversation => conversation.Participants.Where(member => member.RemovedAt == null).Select(member => member.UserId))
+            .SelectMany(conversation => conversation.Participants.Where(member => member.RemovedAt == null && !member.AwaitingFirstContact).Select(member => member.UserId))
             .ToListAsync(Context.ConnectionAborted);
         if (!participants.Contains(currentUser.UserId, StringComparer.Ordinal)) return;
         await Clients.Groups(participants.Where(userId => userId != currentUser.UserId).Select(GroupsFor.User).ToArray()).SendAsync("conversation.typing", new

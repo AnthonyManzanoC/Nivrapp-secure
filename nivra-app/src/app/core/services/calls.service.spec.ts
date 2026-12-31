@@ -314,6 +314,111 @@ describe('call session isolation', () => {
     expect(apply).toHaveBeenCalledTimes(2);
   });
 
+  it('replays the first encrypted candidate when local keys finish restoring after a cold launch', async () => {
+    service.activeCall.set(invitation);
+    service.phase.set('connecting');
+    service.localStream.set(new MediaStream());
+    (service as any).peers.set('peer', peer('connecting'));
+    const add = spyOn<any>(service, 'addOrQueueRemoteIceCandidate').and.resolveTo();
+    spyOn<any>(service, 'scheduleConnectedUiReconcile');
+    const keys = jasmine.createSpy().and.rejectWith(new Error('Restoring'));
+    Object.assign(TestBed.inject(CryptoService), {
+      currentKeyMaterial: keys,
+      decryptEnvelope: jasmine.createSpy().and.resolveTo({ payload: { candidate: { candidate: 'test' } } }),
+    });
+    const signal = { callId: invitation.id, signalId: 'cold', signalType: 'ice', fromUserId: 'peer',
+      payloadCiphertext: JSON.stringify({ v: 2, type: 'nivra-call-signal',
+        recipients: [{ userId: 'me', deviceId: 'shared-device', ciphertext: 'candidate' }] }) };
+    const deliver = () => (service as any).handleCallSignal(signal);
+    await expectAsync(deliver()).toBeRejectedWithError('Restoring');
+    expect((service as any).processedSignalIds.has('cold')).toBeFalse();
+    keys.and.resolveTo({});
+    await deliver();
+    await deliver();
+    expect(add).toHaveBeenCalledOnceWith('peer', { candidate: 'test' });
+    expect(keys).toHaveBeenCalledTimes(2);
+  });
+
+  it('shares the first lookup and waits for the answering installation instead of using another device', fakeAsync(() => {
+    service.activeCall.set({ ...invitation, participantSessions: { peer: { deviceId: 'new' } } });
+    const older = { deviceId: 'old', keyBundle: { identityKey: 'old-key' } };
+    const current = { deviceId: 'new', keyBundle: { identityKey: 'new-key' } };
+    const complete = [{ userId: 'peer', devices: [older, current] }];
+    api.post.and.returnValues(of([{ userId: 'peer', devices: [older] }]), of(complete), of({}), of({}));
+    const own = { userId: 'me', deviceId: 'shared-device' };
+    const ensureIdentity = jasmine.createSpy().and.resolveTo(own);
+    Object.assign(TestBed.inject(AuthService), { ensureDeviceIdentity: ensureIdentity });
+    Object.assign(TestBed.inject(CryptoService), {
+      currentKeyMaterial: jasmine.createSpy().and.callFake(async () => {
+        if (!ensureIdentity.calls.any()) throw new Error('Restoring');
+        return own;
+      }),
+      parsePublicJwk: (key: string) => key,
+      encryptForPublicKey: jasmine.createSpy().and.resolveTo({ ciphertext: 'sealed' }),
+      base64UrlJson: (data: unknown) => JSON.stringify(data),
+    });
+    for (const type of ['offer', 'ice']) void (service as any).sendCallSignal(invitation, 'peer', type, {});
+    tick(749);
+    expect(api.post).toHaveBeenCalledOnceWith('/keys/batch', { userIds: ['peer'], aliases: [] });
+    tick(1);
+    expect(api.post).toHaveBeenCalledTimes(4);
+    expect(ensureIdentity).toHaveBeenCalled();
+    for (const [, body] of api.post.calls.allArgs().slice(2)) {
+      expect(JSON.parse(body.payloadCiphertext).recipients.map((item: any) => item.deviceId)).toEqual(['new']);
+    }
+    service.releaseLocalResources();
+    service.activeCall.set({ ...invitation, id: 'second' });
+    api.post.and.returnValue(of(complete));
+    void (service as any).directoryForUser('peer', 'new');
+    flushMicrotasks();
+    expect(api.post).toHaveBeenCalledTimes(5);
+    service.releaseLocalResources();
+  }));
+
+  it('never sends a signal when cold restoration resolves with a different device', async () => {
+    service.activeCall.set(invitation);
+    Object.assign(TestBed.inject(CryptoService), { currentKeyMaterial: jasmine.createSpy().and.rejectWith(new Error('Restoring')) });
+    Object.assign(TestBed.inject(AuthService), { ensureDeviceIdentity: jasmine.createSpy().and.resolveTo({ userId: 'me', deviceId: 'other' }) });
+    await expectAsync((service as any).sendCallSignal(invitation, 'peer', 'offer', {})).toBeRejectedWithError(/llamada cambió/);
+    expect(api.post).not.toHaveBeenCalled();
+  });
+
+  it('cancels a pending device lookup on hangup and does not retry authorization failures', fakeAsync(() => {
+    service.activeCall.set(invitation);
+    api.post.and.returnValues(of([]), throwError(() => ({ status: 403 })));
+    void (service as any).directoryForUser('peer', 'new');
+    flushMicrotasks();
+    service.releaseLocalResources();
+    tick(800);
+    expect(api.post).toHaveBeenCalledTimes(1);
+    service.activeCall.set({ ...invitation, id: 'next' });
+    void (service as any).directoryForUser('peer', 'new');
+    tick(1000);
+    expect(api.post).toHaveBeenCalledTimes(2);
+    service.releaseLocalResources();
+  }));
+
+  it('retains an automatic retry after slow first-call microphone preparation on the caller', fakeAsync(() => {
+    const outgoing = { ...invitation, initiatorUserId: 'me' };
+    service.activeCall.set(outgoing);
+    service.phase.set('calling');
+    let ready!: () => void;
+    spyOn<any>(service, 'prepareMedia').and.returnValue(new Promise<void>(resolve => ready = resolve));
+    spyOn<any>(service, 'establishAcceptedCallPeer').and.resolveTo();
+    spyOn<any>(service, 'scheduleConnectedUiReconcile');
+    const retry = spyOn(service, 'retryConnection').and.resolveTo();
+    void (service as any).handleAcceptedCallPeer(outgoing, 'peer');
+    tick(12_000);
+    expect(retry).not.toHaveBeenCalled();
+    ready();
+    tick(8_000);
+    expect(retry).toHaveBeenCalledOnceWith(false);
+    expect(service.phase()).toBe('connecting');
+    service.releaseLocalResources();
+    tick(40_000);
+    expect(retry).toHaveBeenCalledTimes(1);
+  }));
+
   it('ignores foreign signals and late direct offers after moving to a group room', async () => {
     service.activeCall.set(invitation);
     service.phase.set('connecting');

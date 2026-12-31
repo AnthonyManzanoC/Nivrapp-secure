@@ -229,7 +229,7 @@ public sealed class PgSqlNivraStore(NivraDbContext db) : INivraStore
     public Task<List<ConversationRecord>> ConversationsForUserAsync(string userId, CancellationToken cancellationToken = default)
     {
         return db.Conversations
-            .Where(conversation => conversation.Participants.Any(participant => participant.UserId == userId && participant.RemovedAt == null))
+            .Where(conversation => conversation.Participants.Any(participant => participant.UserId == userId && participant.RemovedAt == null && !participant.AwaitingFirstContact))
             .OrderByDescending(conversation => conversation.LastMessageAt ?? conversation.UpdatedAt)
             .ToListAsync(cancellationToken);
     }

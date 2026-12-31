@@ -698,6 +698,45 @@ describe('root archive shares the guarded history importer',()=>{
     expect(published).toHaveBeenCalledTimes(2);
   });
 
+  it('fills absent legacy device metadata only for a matching approved transfer and avoids full replays per page', async () => {
+    const vault = new Map<string, any>();
+    const history = {
+      messageWriteGuard: () => () => true,
+      mergeArchiveMessages: async (_account: string, batch: any[]) => {
+        for (const row of batch) vault.set(row.conversationId + row.id, row);
+      },
+      messageById: async (_account: string, conversation: string, id: string) => vault.get(conversation + id),
+    };
+    const rows = ['old', 'other_device', 'wrong_client', 'once', 'wrong_chat', 'wrong_time', 'expired', 'control']
+      .map(id => ({ ...candidate, id, senderDeviceId: undefined, clientMessageId: id }));
+    rows[1].senderDeviceId = 'different-device';
+    rows[2].clientMessageId = 'different-client';
+    rows[4].conversationId = 'other';
+    rows[5].at = '2024-01-01T00:00:00.000Z';
+    rows[7].payload = { type: 'reaction', targetMessageId: 'old', emoji: '👍' };
+    const api = { post: () => of({ messages: rows.map(row => ({ ...candidate, id: row.id,
+      serverReceivedAt: candidate.at, deleteAfterRead: row.id === 'once',
+      expiresAt: row.id === 'expired' ? '2020-01-01T00:00:00Z' : null, receipts: [] })), deletedMessages: [] }) };
+    const imported$ = new Subject<void>(), importedMessages$ = new Subject<ImportedChatHistory>();
+    const replay = jasmine.createSpy('replay'), publish = jasmine.createSpy('publish');
+    imported$.subscribe(replay); importedMessages$.subscribe(publish);
+    const service: HistoryArchiveService = Object.assign(Object.create(HistoryArchiveService.prototype), {
+      auth: { session: () => ({ user: { id:'alice' }, device: { id:'web' } }), sessionGeneration: () => 1 },
+      lock: { isContentLocked: () => false }, history, api, importedMessages$, imported$,
+    });
+    expect(await service.importMessages([rows[0]], 'account')).toEqual(['old']);
+    expect(vault.size).toBe(0);
+    expect(await service.importMessages(rows.slice(0, 7), 'device')).toEqual([]);
+    expect(vault.size).toBe(2);
+    expect(publish.calls.mostRecent().args[0].messages).toEqual([jasmine.objectContaining({
+      id: 'old', senderDeviceId: 'apk1', clientMessageId: candidate.clientMessageId,
+    })]);
+    expect(replay).not.toHaveBeenCalled();
+    await service.importMessages([rows[7]], 'device');
+    expect(replay).toHaveBeenCalledTimes(1);
+    expect(publish).toHaveBeenCalledTimes(1);
+  });
+
   it('cannot restore a server-deleted message or cross a local deletion fence',async()=>{
     const merge=jasmine.createSpy().and.resolveTo(),guard=jasmine.createSpy().and.returnValue(false);
     const history={messageWriteGuard:()=>guard,mergeArchiveMessages:merge,messageById:async()=>candidate};

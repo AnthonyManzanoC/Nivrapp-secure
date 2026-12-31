@@ -8,6 +8,7 @@ describe('AuthPage access safeguards', () => {
   let page: AuthPage;
   let auth: {
     busy: ReturnType<typeof signal<boolean>>;
+    qrState: ReturnType<typeof signal<string>>;
     stopQrLogin: jasmine.Spy;
     loginWithAlias: jasmine.Spy;
     createPrivateAccount: jasmine.Spy;
@@ -18,6 +19,7 @@ describe('AuthPage access safeguards', () => {
   beforeEach(() => {
     auth = {
       busy: signal(false),
+      qrState: signal('idle'),
       accountsBusy: signal(false),
       cancelAddAccount: jasmine.createSpy('cancelAddAccount').and.resolveTo(),
       stopQrLogin: jasmine.createSpy('stopQrLogin').and.resolveTo(),
@@ -37,15 +39,77 @@ describe('AuthPage access safeguards', () => {
   afterEach(() => page.ngOnDestroy());
 
   it('requests the encrypted history on the first QR and honors an explicit opt-out on the next code', async () => {
-    const start = jasmine.createSpy().and.resolveTo({ qrData: 'nivra-test-device' });
+    const start = jasmine.createSpy().and.resolveTo({ qrData: 'nivra-test-device', expiresAt: new Date(Date.now() + 60000).toISOString() });
     Object.assign(auth, { startQrLogin: start });
-    page.mode = 'qr';
-    await page.startQr();
+    await Promise.all([page.openQr(), page.openQr()]);
+    await page.openQr();
+    expect(page.mode).toBe('qr');
     expect(start).toHaveBeenCalledOnceWith(true);
-    page.qrIncludeHistory = false;
-    await page.startQr();
+    await page.startQr(false);
+    expect(page.qrIncludeHistory).toBeFalse();
     expect(start.calls.mostRecent().args).toEqual([false]);
     expect(page.qrDataUrl).toContain('data:image/png');
+  });
+
+  it('locks the selected QR history preference while the previous device is authorizing', async () => {
+    const start = jasmine.createSpy();
+    Object.assign(auth, { startQrLogin: start });
+    page.mode = 'qr';
+    auth.qrState.set('authorizing');
+    await page.startQr(false);
+    page.setMode('alias');
+    await page.cancelAddingAccount();
+    expect(page.mode).toBe('qr');
+    expect(page.qrIncludeHistory).toBeTrue();
+    expect(start).not.toHaveBeenCalled();
+    expect(auth.stopQrLogin).not.toHaveBeenCalled();
+    expect(auth.cancelAddAccount).not.toHaveBeenCalled();
+  });
+
+  it('drops the QR when leaving the tab and does not reuse stale form submissions', async () => {
+    const start = jasmine.createSpy().and.resolveTo({ qrData: 'fixture', expiresAt: new Date(Date.now() + 60000).toISOString() });
+    Object.assign(auth, { startQrLogin: start });
+    page.alias = 'my.alias';
+    page.password = 'my password';
+    await page.openQr();
+    await page.submitAlias();
+    expect(auth.loginWithAlias).not.toHaveBeenCalled();
+    expect(page.qrSecondsRemaining()).toBeGreaterThan(0);
+    page.setMode('alias');
+    expect(page.qrChallenge).toBeNull();
+    expect(page.qrDataUrl).toBe('');
+    expect(auth.stopQrLogin).toHaveBeenCalledTimes(1);
+    await page.startQr(false);
+    expect(start).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not replace a pending return to the saved account with another login', async () => {
+    auth.accountsBusy.set(true);
+    page.alias = 'another.alias';
+    page.password = 'another password';
+    await page.submitAlias();
+    await page.openQr();
+    page.setAliasMode('private');
+    expect(page.mode).toBe('alias');
+    expect(page.aliasMode).toBe('login');
+    expect(auth.loginWithAlias).not.toHaveBeenCalled();
+  });
+
+  it('never carries a previous password between sign-in and account creation', async () => {
+    page.password = 'existing password';
+    page.alias = 'saved.alias';
+    page.setAliasMode('private');
+    await page.submitAlias();
+    expect(page.password).toBe('');
+    expect(auth.createPrivateAccount).not.toHaveBeenCalled();
+    page.setAliasMode('register');
+    page.password = 'new password';
+    page.alias = 'new.alias';
+    page.displayName = 'Test';
+    page.setAliasMode('login');
+    expect(page.alias).toBe('');
+    expect(page.password).toBe('');
+    expect(page.displayName).toBe('');
   });
 
   it('explains a slow sign-in without sending another request and clears the hint on completion', fakeAsync(() => {

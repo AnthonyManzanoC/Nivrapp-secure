@@ -223,6 +223,7 @@ export class HistoryArchiveService implements OnDestroy {
     }
     const imported: Array<{ message: ChatMessageVm; guard: () => boolean }> = [];
     const unverified = new Set<string>();
+    let controlsImported = false;
     for (const candidate of candidates) {
       const server = allowed.get(candidate.id);
       if (deleted.has(candidate.id)) continue;
@@ -230,13 +231,25 @@ export class HistoryArchiveService implements OnDestroy {
       // feed. Absence in a second request is not proof of deletion or a
       // successful import. Keep the checkpoint for a fresh authorization.
       // A direct transfer can legitimately include inaccessible old chats.
-      if (!server || server.conversationId !== candidate.conversationId || server.senderUserId !== candidate.senderUserId ||
-          server.senderDeviceId !== candidate.senderDeviceId || Date.parse(server.serverReceivedAt) !== Date.parse(candidate.at)) {
+      // A verified device transfer may contain an older local row without
+      // senderDeviceId. Recover only absent metadata from its authorized
+      // envelope. Never substitute a different device or a different client ID.
+      const legacyDevice = source === 'device' && !candidate.senderDeviceId;
+      if (!server || !server.senderDeviceId || !server.clientMessageId ||
+          server.conversationId !== candidate.conversationId || server.senderUserId !== candidate.senderUserId ||
+          (!legacyDevice && server.senderDeviceId !== candidate.senderDeviceId) ||
+          (candidate.clientMessageId && candidate.clientMessageId !== candidate.id && candidate.clientMessageId !== server.clientMessageId) ||
+          Date.parse(server.serverReceivedAt) !== Date.parse(candidate.at)) {
         if (source === 'account') unverified.add(candidate.id);
         continue;
       }
       if (server.deleteAfterRead || server.expiresAt && Date.parse(server.expiresAt) <= Date.now()) continue;
-      const message: ChatMessageVm = { ...candidate, at: server.serverReceivedAt, mine: server.senderUserId === owner.userId, clientMessageId: server.clientMessageId, receipts: server.receipts, expiresAt: server.expiresAt, deleteAfterRead: server.deleteAfterRead, decryptError: false };
+      if (candidate.decryptError || candidate.deleteAfterRead || candidate.payload.type === 'view-once-opened'
+          || candidate.payload.type === 'system' || candidate.status === 'sending' || /^local[-_]/.test(candidate.id)
+          || candidate.payload['__nivraOutbox'] !== undefined) continue;
+      const message: ChatMessageVm = { ...candidate, at: server.serverReceivedAt, mine: server.senderUserId === owner.userId,
+        senderDeviceId: server.senderDeviceId, clientMessageId: server.clientMessageId, receipts: server.receipts,
+        expiresAt: server.expiresAt, deleteAfterRead: server.deleteAfterRead, decryptError: false };
       const guard = guards.get(message.id)!;
       if (!guard()) continue;
       const delivery: ChatMessageVm = { ...message, conversationId: `ratchet-receipt:${message.conversationId}`, payload: { type: 'ratchet-archive-delivery', archiveContext: ratchetArchiveContext(server), content: message.payload } };
@@ -248,6 +261,7 @@ export class HistoryArchiveService implements OnDestroy {
         // The record may exist even when the local vault cannot open it.
         // Leave its checkpoint pending without withholding readable siblings.
         if (!saved || saved.decryptError) { unverified.add(message.id); continue; }
+        if (records.length === 1 && guard()) controlsImported = true;
         if (record === message) {
           // Preserve the local edit, but carry the current server receipts into
           // the open conversation even when the payload was already readable.
@@ -261,7 +275,10 @@ export class HistoryArchiveService implements OnDestroy {
     // contain newer edits than the encrypted copy that this archive supplied.
     const messages = imported.filter(item => item.guard()).map(item => item.message);
     if (messages.length) this.importedMessages$.next({ userId: owner.userId, deviceId: owner.deviceId, messages });
-    this.imported$.next();
+    // Plain rows already update the timeline by ID. Replaying every
+    // unresolved envelope on every eight-row page starves long restores.
+    // Controls only exist in the receipt store and still need that replay.
+    if (controlsImported) this.imported$.next();
     return [...unverified];
   }
 }

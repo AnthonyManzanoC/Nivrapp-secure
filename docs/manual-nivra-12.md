@@ -1,6 +1,6 @@
 # Manual de Nivra 12
 
-**Versión 12.0.5 · Android 85 · Windows x64 · Web** · [Estado y pruebas](#estado-y-pruebas) · [Descargas](https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/tag/v12.0.5)
+**Versión 12.0.6 · Android 86 · Windows x64 · Web** · [Estado y pruebas](#estado-y-pruebas) · [Descargas](https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/tag/v12.0.6)
 
 Esta guía cubre la [web de Nivra](https://nivrapp-secure.vercel.app/), Android y Windows. Los nombres pueden variar con el idioma. En el teléfono, toca la barra inferior o desliza la pantalla entre pestañas. El indicador sigue la sección activa. En una pantalla grande, usa la barra lateral y el panel de conversaciones.
 
@@ -14,7 +14,7 @@ Esta guía cubre la [web de Nivra](https://nivrapp-secure.vercel.app/), Android 
 
 - **Web.** Abre el sitio en un navegador actualizado. Usa un perfil normal en tu equipo de confianza. Las ventanas privadas y la limpieza de datos del sitio pueden eliminar la sesión y copias locales.
 - **Android.** Descarga el APK desde [las publicaciones oficiales](https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/latest). Si Android lo solicita, permite instalar desde esa fuente solo durante la instalación. El APK firmado de la serie 12 puede conservar el sufijo histórico `-debug.apk`. Comprueba la versión y la suma SHA-256. Si el sistema rechaza una actualización por firma incompatible, conserva la instalación anterior y consulta al operador.
-- **Windows x64.** Usa el archivo terminado en `-Setup.exe` o el ZIP de la misma publicación. El instalador de la versión 12.0.5 carece de firma Authenticode. Si Windows muestra una advertencia, comprueba el origen y la suma antes de continuar. Con PowerShell, ejecuta `Get-FileHash -Algorithm SHA256 -LiteralPath "C:\ruta\al\instalador.exe"` y compara el resultado completo con el archivo de sumas de la publicación.
+- **Windows x64.** Usa el archivo terminado en `-Setup.exe` o el ZIP de la misma publicación. El instalador de la versión 12.0.6 carece de firma Authenticode. Si Windows muestra una advertencia, comprueba el origen y la suma antes de continuar. Con PowerShell, ejecuta `Get-FileHash -Algorithm SHA256 -LiteralPath "C:\ruta\al\instalador.exe"` y compara el resultado completo con el archivo de sumas de la publicación.
 - **Actualizaciones.** Revisa **Cuenta** para ver las opciones de tu plataforma. Antes de cambiar de equipo, comprueba tu recuperación, los envíos pendientes y las notas locales. Este proyecto no incluye instalador nativo para iOS.
 
 ### Crear una cuenta o volver a entrar
@@ -41,7 +41,7 @@ En **Cuenta**, busca el ajuste por nombre. En **Apariencia** elige tema, fondo e
 
 ### Añadir otro equipo a la misma cuenta
 
-1. En el nuevo equipo entra con tu ID o alias y contraseña, o selecciona el acceso por **QR**. Desde la versión 12.0.4, **Sincronizar mi historial** viene marcado al generar el QR. Déjalo activado para solicitar las copias cifradas disponibles. Si prefieres vincular sin traer el historial anterior, desmárcalo antes de escanear el nuevo código. Vincula solo equipos de confianza.
+1. En el nuevo equipo entra con tu ID o alias y contraseña, o selecciona el acceso por **QR**. El código se genera al tocar la pestaña. **Sincronizar mi historial** viene marcado al generar el QR. Déjalo activado para solicitar las copias cifradas disponibles. Si prefieres vincular sin traer el historial anterior, desmárcalo antes de escanear el nuevo código. Vincula solo equipos de confianza.
 2. Si usas QR, abre **Cuenta → Vincular por QR** en el equipo que ya tiene tu cuenta. Escanea únicamente el código que acabas de generar tú. Revisa la solicitud antes de autorizar. Si vence, genera otro.
 3. Mantén ambos equipos conectados y desbloqueados durante la transferencia. Revisa **Cuenta → Dispositivos** y confirma que reconoces las sesiones activas. Revoca los equipos perdidos o desconocidos.
 4. Comprueba una conversación reciente y una anterior. Una vez vinculado, un equipo autorizado puede recibir mensajes nuevos aunque el teléfono esté desconectado. Recuperar mensajes antiguos puede requerir una copia cifrada disponible o la ayuda de otro equipo autorizado.
@@ -69,7 +69,7 @@ Leer un mensaje en la web puede retirar el indicador de no leído en el teléfon
 
 ## Chats y contactos
 
-- **Primer contacto.** Desde **Chats**, pulsa **+** o **Nuevo mensaje** para abrir Contactos. Busca el ID o alias exacto. Envía la solicitud y revisa las recibidas. Si una cuenta privada no aparece por nombre, usa su pase o QR de contacto. El QR de vinculación de dispositivo da acceso a una cuenta y debe permanecer privado.
+- **Primer contacto.** Desde **Chats**, pulsa **+** o **Nuevo mensaje** para abrir Contactos. Busca el ID o alias exacto. Al abrir una conversación nueva desde el buscador, solo aparece en tus dispositivos. El contacto la verá si también la abre, si se envía el primer mensaje o si se inicia una llamada. Para agregarlo a tus contactos, usa **Guardar contacto**. Los chats previos se conservan. Si una cuenta privada no aparece por nombre, usa su pase o QR de contacto. El QR de vinculación de dispositivo da acceso a una cuenta y debe permanecer privado.
 - **Encontrar conversaciones.** Usa el buscador y elige **Todos**, **Chats** o **Personas**. Fuera de la búsqueda, filtra por **Todos**, **Fijados**, **No leídos** o **Archivados**. El menú de una conversación permite fijar, silenciar o archivar. Archivar conserva el chat.
 - **Notas propias.** En Contactos, abre tu conversación personal. Puedes probar mensajes y adjuntos sin escribir a otra persona. Estas notas se sincronizan entre equipos vinculados.
 - **Texto y archivos.** Entra al chat, escribe y pulsa enviar. Utiliza el clip para adjuntar, la cámara para una foto y el micrófono para voz. Revisa el archivo, el comentario y la privacidad antes del envío. Toca la imagen para abrir el visor. La descarga y el reenvío dependen de los permisos y del tipo de mensaje.
@@ -161,6 +161,8 @@ Anota la plataforma, versión, hora con zona horaria, red, si la pantalla estaba
 
 El cliente web, los instaladores y los servicios de la API se distribuyen por separado. Actualizar el cliente no actualiza los dos servicios. El despliegue manual corresponde al operador.
 
+**Versión 12.0.6.** Respalda PostgreSQL y despliega el mismo commit en las dos API. La migración automática `20261230010000_DirectFirstContact` agrega `awaiting_first_contact` en `conversation_participants`. Los chats anteriores siguen visibles. Hasta actualizar ambas API, una réplica antigua podría seguir mostrando los nuevos chats vacíos al destinatario. Verifica con dos cuentas de prueba que buscar y abrir sea privado, que una llamada o mensaje confirmado muestre el chat y que una apertura simultánea reutilice la conversación.
+
 La revisión de la API posterior a `v12.0.3` mantiene los clientes publicados. Respalda PostgreSQL antes de iniciar el primer servicio actualizado. Al arrancar, la API aplica `20261229010000_PushDestinationProgress`. Esta migración añade dos columnas sin modificar mensajes, claves o sesiones.
 
 - `call_push_outbox.CompletedPushTokenIdsJson` guarda los identificadores de los destinos que el proveedor ya aceptó para una invitación. Empieza con una lista vacía.
@@ -193,6 +195,8 @@ Comprueba que ambos servicios ejecutan el mismo commit de `main`. Si un servicio
 Los mensajes privados usan cifrado de extremo a extremo con Double Ratchet y un intercambio híbrido X25519 y ML-KEM-768. La integración es propia de Nivra y queda pendiente una auditoría independiente. Los servicios necesitan datos operativos para enrutar entregas, avisos y llamadas. No presupongas anonimato ni ausencia de metadatos. Revisa [identidad y recuperación](account-identity-recovery-9.1.0.md) y [preparación de seguridad](../nivra-app/docs/security-production-readiness.md) antes de cambiar la configuración.
 
 ## Estado y pruebas
+
+En la [versión 12.0.6](release-12.0.6.md) pasaron 2.156 pruebas del cliente en Chrome. Se probaron la apertura privada simultánea, la primera llamada, el primer mensaje y las reconexiones con PostgreSQL y SignalR locales. Las pruebas de llamadas incluyeron audio y video entre pares WebRTC locales. La transferencia de mensajes antiguos exige que quede una copia que pueda abrirse.
 
 La [versión 12.0.5](release-12.0.5.md) separa la cola del historial, recupera registros antiguos con metadatos incompletos y corrige el recorrido de páginas en Android. Pasaron 2.143 pruebas del cliente y 113 pruebas unitarias de Android. En pruebas con dos envíos del mismo texto se confirmó primero el segundo. Solo se retiró de la cola el envío confirmado. Se repitieron los escenarios de cuatro sesiones conectadas y con interrupciones. También pasaron 53 controles de avisos, 58 de seguridad del historial y 50 de seguridad general con datos sintéticos.
 

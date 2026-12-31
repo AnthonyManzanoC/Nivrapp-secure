@@ -75,7 +75,7 @@ export class AuthPage implements OnDestroy {
   private slowAccessTimer?: number;
   private destroyed = false;
   private readonly now = signal(Date.now());
-  private readonly countdownTimer = window.setInterval(() => this.now.set(Date.now()), 1000);
+  private countdownTimer?: number;
 
   constructor() {
     addIcons({ callOutline, checkmarkCircleOutline, eyeOutline, eyeOffOutline, globeOutline, keyOutline, logInOutline, qrCodeOutline, shieldCheckmarkOutline });
@@ -86,8 +86,13 @@ export class AuthPage implements OnDestroy {
     this.clearSlowAccess();
     this.password = '';
     this.concealPassword();
-    window.clearInterval(this.countdownTimer);
+    this.clearQr();
     void this.auth.stopQrLogin();
+  }
+
+  accessLocked(): boolean {
+    return this.destroyed || this.submitting || this.auth.busy() || this.auth.accountsBusy()
+      || this.auth.qrState() === 'authorizing';
   }
 
   async sendOtp(): Promise<void> {
@@ -98,7 +103,8 @@ export class AuthPage implements OnDestroy {
   }
 
   async cancelAddingAccount(): Promise<void> {
-    if (this.submitting || this.auth.accountsBusy()) return;
+    if (this.accessLocked()) return;
+    this.clearQr();
     this.password = ''; this.code = ''; this.error = ''; this.notice = '';
     this.concealPassword();
     try { await this.auth.cancelAddAccount(); }
@@ -123,7 +129,7 @@ export class AuthPage implements OnDestroy {
   }
 
   async submitAlias(): Promise<void> {
-    if (this.submitting || this.auth.busy()) return;
+    if (this.mode !== 'alias' || this.accessLocked()) return;
     if (this.aliasMode !== 'private' && !(this.aliasMode === 'login' ? isLoginIdentifier(this.alias) : this.isAliasValid(this.alias))) {
       this.error = this.aliasMode === 'register'
         ? this.translate.instant('LOGIN.ALIAS_ERROR', 'Usa entre 3 y 32 caracteres para el alias.')
@@ -151,27 +157,57 @@ export class AuthPage implements OnDestroy {
   }
 
   inspireAlias(): void {
-    if (this.submitting || this.auth.busy() || this.aliasMode !== 'register') return;
+    if (this.accessLocked() || this.aliasMode !== 'register') return;
     this.alias = suggestNivraAlias(this.alias.trim().replace(/^@/, ''));
     this.error = '';
   }
 
-  async startQr(): Promise<void> {
+  async openQr(): Promise<void> {
+    if (this.accessLocked() || this.mode === 'qr') return;
+    this.setMode('qr');
+    await this.startQr();
+  }
+
+  async startQr(includeHistory = this.qrIncludeHistory): Promise<void> {
+    if (this.mode !== 'qr' || this.accessLocked()) return;
     await this.run(async () => {
-      this.qrChallenge = null;
-      this.qrDataUrl = '';
-      const challenge = await this.auth.startQrLogin(this.qrIncludeHistory);
-      const dataUrl = await QRCode.toDataURL(challenge.qrData, {
-        width: 232,
-        margin: 2,
-        color: { dark: '#04100d', light: '#f4fbf7' },
-        errorCorrectionLevel: 'M',
-      });
-      if (!this.destroyed && this.mode === 'qr') {
-        this.qrChallenge = challenge;
-        this.qrDataUrl = dataUrl;
+      this.clearQr();
+      this.qrIncludeHistory = includeHistory;
+      const challenge = await this.auth.startQrLogin(includeHistory);
+      if (this.destroyed) return;
+      let dataUrl: string;
+      try {
+        dataUrl = await QRCode.toDataURL(challenge.qrData, {
+          width: 696,
+          margin: 4,
+          color: { dark: '#04100d', light: '#f4fbf7' },
+          errorCorrectionLevel: 'M',
+        });
+      } catch (error) {
+        // Never leave a challenge polling if this page could not display it.
+        if (!this.destroyed) await this.auth.stopQrLogin();
+        throw error;
       }
+      if (this.destroyed || this.mode !== 'qr') return;
+      this.qrChallenge = challenge;
+      this.qrDataUrl = dataUrl;
+      this.now.set(Date.now());
+      this.countdownTimer = window.setInterval(() => {
+        this.now.set(Date.now());
+        if (this.qrExpired() || this.auth.qrState() === 'error') this.clearQrTimer();
+      }, 1000);
     });
+  }
+
+  private clearQrTimer(): void {
+    window.clearInterval(this.countdownTimer);
+    this.countdownTimer = undefined;
+  }
+
+  private clearQr(): void {
+    this.clearQrTimer();
+    this.qrChallenge = null;
+    this.qrDataUrl = '';
   }
 
   qrSecondsRemaining(): number {
@@ -188,7 +224,14 @@ export class AuthPage implements OnDestroy {
   }
 
   setAliasMode(mode: 'login' | 'register' | 'private'): void {
-    if (this.submitting || this.auth.busy()) return;
+    if (this.accessLocked()) return;
+    // Login credentials must never become the password of a new account.
+    // Switching between the two signup options still preserves the draft.
+    if ((this.aliasMode === 'login') !== (mode === 'login')) {
+      this.password = '';
+      this.alias = '';
+      this.displayName = '';
+    }
     this.aliasMode = mode;
     this.concealPassword();
     this.error = '';
@@ -196,14 +239,13 @@ export class AuthPage implements OnDestroy {
   }
 
   setMode(mode: 'phone' | 'alias' | 'qr'): void {
-    if (this.submitting || this.auth.busy()) return;
+    if (this.accessLocked()) return;
     this.mode = mode;
     this.concealPassword();
     this.error = '';
     this.notice = '';
     if (mode !== 'qr') {
-      this.qrChallenge = null;
-      this.qrDataUrl = '';
+      this.clearQr();
       void this.auth.stopQrLogin();
     }
   }
@@ -232,6 +274,7 @@ export class AuthPage implements OnDestroy {
   @HostListener('document:visibilitychange')
   onVisibilityChange(): void {
     if (document.hidden) this.concealPassword();
+    else if (this.qrChallenge) this.now.set(Date.now());
   }
 
   private concealPassword(): void {
@@ -246,11 +289,11 @@ export class AuthPage implements OnDestroy {
   }
 
   private async run(action: () => Promise<void>): Promise<void> {
-    if (this.submitting || this.auth.busy()) {
+    if (this.accessLocked()) {
       return;
     }
     this.submitting = true;
-    if (this.mode === 'alias') {
+    if (this.mode === 'alias' || this.mode === 'qr') {
       this.slowAccessTimer = window.setTimeout(() => this.slowAccess.set(true), 5000);
     }
     const context: AuthAction = this.mode === 'alias' ? (this.aliasMode === 'login' ? 'alias-login' : 'alias-register') : this.mode;

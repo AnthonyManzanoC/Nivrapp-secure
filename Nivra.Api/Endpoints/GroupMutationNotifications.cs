@@ -8,7 +8,7 @@ public static partial class EndpointExtensions
 {
     private static Task NotifyGroupMembersAsync(IHubContext<NivraHub> hub, ConversationRecord conversation,
         string method, object payload, CancellationToken ct) =>
-        NotifyGroupUsersAsync(hub, conversation.Participants.Where(member => member.RemovedAt is null).Select(member => member.UserId),
+        NotifyGroupUsersAsync(hub, conversation.Participants.Where(member => member.RemovedAt is null && !member.AwaitingFirstContact).Select(member => member.UserId),
             method, payload, ct);
 
     private static Task NotifyGroupUsersAsync(IHubContext<NivraHub> hub, IEnumerable<string> userIds,

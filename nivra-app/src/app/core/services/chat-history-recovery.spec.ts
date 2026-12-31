@@ -69,6 +69,32 @@ describe('chat history recovery and loading continuity', () => {
     return service;
   }
 
+  it('opens a direct privately once per account without adding the person to contacts or sharing the pending result', async () => {
+    const service = harness();
+    const original = new Subject<any>();
+    const direct = (user: string) => ({ id: user + '_chat', type: 'Direct',
+      participants: [{ userId: user }, { userId: 'peer' }] });
+    service.directConversationInFlight = new Map();
+    service.rememberProfiles = service.rememberConversationParticipants = service.recordLiveIndexChange = () => undefined;
+    service.profileSummary = (person: any) => person;
+    service.applyLocalConversationState = (rows: any[]) => rows;
+    service.selectConversation = jasmine.createSpy().and.resolveTo();
+    service.api.post.and.returnValues(original, of(direct('bob')));
+    const person = { id: 'peer', alias: 'peer' };
+    const alice = service.createDirectConversation(person);
+    const otherTap = service.createDirectConversation(person);
+    await Promise.resolve();
+    expect(service.api.post).toHaveBeenCalledTimes(1);
+    service.auth.session.set(session('bob'));
+    expect(await service.createDirectConversation(person)).toEqual(direct('bob'));
+    original.next(direct('alice'));
+    await expectAsync(alice).toBeRejected();
+    await expectAsync(otherTap).toBeRejected();
+    expect(service.api.post.calls.allArgs().map(([url]: string[]) => url)).toEqual(['/conversations', '/conversations']);
+    expect(service.conversations()).toEqual([direct('bob')]);
+    expect(service.selectConversation).toHaveBeenCalledOnceWith('bob_chat');
+  });
+
   it('repairs a read-before-delivery gap by ID without reading the next message', fakeAsync(() => {
     const service = linkedHarness();
     service.api.post.and.returnValue(of({ messages: [envelope('read'), envelope('new'), envelope('other', 'private')], deletedMessages: [] }));
@@ -80,6 +106,48 @@ describe('chat history recovery and loading continuity', () => {
     expect(timeline.private).toBeUndefined();
     expect(timeline.chat.map((m: any) => [m.id, service.isUnreadMessage(m)])).toEqual([['read', false], ['new', true]]);
     expect(service.ackDelivered).toHaveBeenCalledTimes(1);
+  }));
+
+  it('recovers a missed first delivery after a timeout and partial results without repeating known messages', fakeAsync(() => {
+    const service = linkedHarness();
+    service.networkRecovery = { wake: jasmine.createSpy() };
+    service.api.post.and.returnValues(
+      throwError(() => new HttpErrorResponse({ status: 503 })),
+      of({ messages: [envelope('a')], deletedMessages: [] }),
+      of({ messages: [envelope('live')], deletedMessages: [] }),
+      of({ messages: [envelope('b')], deletedMessages: [] }),
+    );
+    service.queueLinkedMessages('chat', ['a', 'b']);
+    tick(350);
+    expect(service.networkRecovery.wake).toHaveBeenCalledTimes(1);
+    tick(1500);
+    expect(service.messagesByConversation().chat.map((item: any) => item.id)).toEqual(['a']);
+    service.queueLinkedMessages('chat', ['live']);
+    tick(350);
+    expect(service.api.post.calls.mostRecent().args[1].messageIds).toEqual(['live']);
+    tick(2650);
+    expect(service.api.post.calls.mostRecent().args[1].messageIds).toEqual(['b']);
+    expect(service.messagesByConversation().chat.map((item: any) => item.id).sort()).toEqual(['a', 'b', 'live']);
+    expect(service.linkedMessageHints.size).toBe(0);
+    expect(service.ackDelivered).toHaveBeenCalledTimes(3);
+  }));
+
+  it('bounds absent-ID retries and stops immediately after a chat clear or permission error', fakeAsync(() => {
+    const service = linkedHarness();
+    service.networkRecovery = { wake: jasmine.createSpy() };
+    service.queueLinkedMessages('chat', ['gone']);
+    tick(20_000);
+    expect(service.api.post).toHaveBeenCalledTimes(4);
+    service.queueLinkedMessages('chat', ['clear']);
+    tick(350);
+    service.conversationHistoryGenerations.set('chat', 1);
+    tick(5_000);
+    expect(service.api.post).toHaveBeenCalledTimes(5);
+    service.api.post.and.returnValue(throwError(() => new HttpErrorResponse({ status: 403 })));
+    service.queueLinkedMessages('chat', ['private']);
+    tick(10_000);
+    expect(service.api.post).toHaveBeenCalledTimes(6);
+    expect(service.ackDelivered).not.toHaveBeenCalled();
   }));
 
   it('avoids a second fetch for a live body and ignores deleted, opened and locked rows', fakeAsync(() => {

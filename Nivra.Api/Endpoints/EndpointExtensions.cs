@@ -1261,8 +1261,9 @@ public static partial class EndpointExtensions
                 return Results.Ok(selfResponse);
             }
 
-            if (request.Type == ConversationType.Direct && await ContactBlockPolicy.BetweenAsync(db, participantIds[0], participantIds[1], cancellationToken))
-                return Error("communication_unavailable", "No se puede abrir este chat.", StatusCodes.Status403Forbidden);
+            if (request.Type == ConversationType.Direct)
+                return await OpenDirectAsync(current.UserId, participantIds.Single(id => id != current.UserId),
+                    request, http, store, db, timeProvider, hub, cancellationToken);
 
             var groupName = request.Type == ConversationType.Group
                 ? NormalizeOptional(request.GroupName) ?? await DefaultGroupNameAsync(store, participantIds.Where(id => id != current.UserId), cancellationToken)
@@ -1330,7 +1331,8 @@ public static partial class EndpointExtensions
             }
 
             var conversation = await store.GetConversationAsync(conversationId, cancellationToken);
-            if (conversation is null || !conversation.Participants.Any(participant => participant.UserId == current.UserId && participant.RemovedAt is null))
+            if (conversation is null || !conversation.Participants.Any(participant => participant.UserId == current.UserId
+                && participant.RemovedAt is null && !participant.AwaitingFirstContact))
             {
                 return Results.NotFound();
             }
@@ -1867,6 +1869,7 @@ public static partial class EndpointExtensions
                 DeviceId = recipient.DeviceId
             }).ToList();
 
+            var firstContact = RevealDirect(conversation);
             conversation.LastMessageAt = now;
             conversation.UpdatedAt = now;
             try
@@ -1902,6 +1905,8 @@ public static partial class EndpointExtensions
                 notifyAccounts: (accounts, token) => hub.Clients.Groups(accounts.Select(GroupsFor.User).ToList())
                     .SendAsync("message.available", new { messageId = message.Id, message.ConversationId }, token));
 
+            if (firstContact is not null)
+                await NotifyFirstContactAsync(firstContact, conversation, store, hub.Clients, loggerFactory.CreateLogger("DirectConversations"));
             return Results.Created($"/messages/{message.Id}", ToMessageResponse(message));
         });
         conversations.MapPost("/{conversationId}/messages", sendMessage);
@@ -1971,7 +1976,7 @@ public static partial class EndpointExtensions
             }
 
             var now = timeProvider.GetUtcNow();
-            var activeIds = conversation.Participants.Where(item => item.RemovedAt is null).Select(item => item.UserId).ToArray();
+            var activeIds = conversation.Participants.Where(item => item.RemovedAt is null && !item.AwaitingFirstContact).Select(item => item.UserId).ToArray();
             if (deleteForEveryone)
             {
                 foreach (var member in conversation.Participants)
@@ -3788,9 +3793,10 @@ public static partial class EndpointExtensions
                 .ToHashSet(StringComparer.Ordinal);
 
             var isGroupConversation = false;
+            ConversationRecord? conversation = null;
             if (request.ConversationId is not null)
             {
-                var conversation = await store.GetConversationAsync(request.ConversationId, cancellationToken);
+                conversation = await store.GetConversationAsync(request.ConversationId, cancellationToken);
                 if (conversation is null || !conversation.Participants.Any(participant => participant.UserId == current.UserId && participant.RemovedAt is null))
                 {
                     return Results.NotFound();
@@ -3851,11 +3857,14 @@ public static partial class EndpointExtensions
             CallCoordination.TryClaim(call, current.UserId, current.DeviceId, request.ClientSessionId);
 
             CallPushOutbox.Enqueue(db, call);
+            var firstContact = RevealDirect(conversation);
             await store.AddCallAsync(call, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             var response = ToCallResponse(call);
             await notifications.SendToUsersAsync(hub.Clients, participants, call.Id, "call.started", response, cancellationToken);
 
+            if (firstContact is not null)
+                await NotifyFirstContactAsync(firstContact, conversation, store, hub.Clients, http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("DirectConversations"));
             return Results.Created($"/calls/{call.Id}", response);
         }));
 
@@ -4300,14 +4309,10 @@ public static partial class EndpointExtensions
             ApplyPrivacyPatch(user.PrivacySettings, request);
             user.UpdatedAt = timeProvider.GetUtcNow();
             await store.SaveChangesAsync(cancellationToken);
-            var conversations = await ToConversationResponsesAsync(
-                await store.ConversationsForUserAsync(current.UserId, cancellationToken),
-                store,
-                cancellationToken);
-            foreach (var conversation in conversations)
-            {
-                await NotifyUsers(hub, conversation.Participants.Select(participant => participant.UserId), "conversation.updated", conversation);
-            }
+            var records = await store.ConversationsForUserAsync(current.UserId, cancellationToken);
+            var conversations = await ToConversationResponsesAsync(records, store, cancellationToken);
+            foreach (var (record, response) in records.Zip(conversations))
+                await NotifyGroupMembersAsync(hub, record, "conversation.updated", response, cancellationToken);
             await NotifyProfileUpdatedAsync(db, hub, current.UserId, cancellationToken);
             return Results.Ok(user.PrivacySettings);
         });
@@ -5799,7 +5804,7 @@ public static partial class EndpointExtensions
             .ToListAsync(cancellationToken);
         var conversationUserIds = relatedConversations
             .SelectMany(conversation => conversation.Participants)
-            .Where(participant => participant.RemovedAt is null)
+            .Where(participant => participant.RemovedAt is null && !participant.AwaitingFirstContact)
             .Select(participant => participant.UserId)
             .Distinct(StringComparer.Ordinal);
 

@@ -33,7 +33,7 @@ internal static class ConversationInboxEndpoints
                 var saved = await db.Conversations.AsNoTracking()
                     .Where(item => item.Id == conversationId)
                     .SelectMany(item => item.Participants)
-                    .Where(item => item.UserId == current.UserId && item.RemovedAt == null)
+                    .Where(item => item.UserId == current.UserId && item.RemovedAt == null && !item.AwaitingFirstContact)
                     .Select(item => new ConversationInboxState(item.InboxMarkedUnread, item.InboxRevision))
                     .SingleOrDefaultAsync(ct);
                 if (saved is null) return (State: saved, Changed: false, Conflict: false);

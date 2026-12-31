@@ -2159,6 +2159,10 @@ namespace Nivra.Api.Infrastructure.Migrations
                                 .HasColumnType("character varying(64)")
                                 .HasColumnName("user_id");
 
+                            b1.Property<bool>("AwaitingFirstContact")
+                                .HasColumnType("boolean")
+                                .HasColumnName("awaiting_first_contact");
+
                             b1.Property<bool>("CanChangePrivacy")
                                 .HasColumnType("boolean")
                                 .HasColumnName("can_change_privacy");
