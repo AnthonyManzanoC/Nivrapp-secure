@@ -299,7 +299,9 @@ export class LocalHistoryService {
     conversationId: string,
     options: number | ConversationMessagesPageOptions = 80,
   ): Promise<ChatMessageVm[]> {
-    if (!accountKey || !conversationId) {
+    // The outbox owns pending and scheduled texts. Never copy them into a
+    // normal conversation when enumerating older devices or loading previews.
+    if (!accountKey || !conversationId || accountKey.includes(':text-outbox:v1:')) {
       return [];
     }
     const page = this.normalizeConversationMessagesPageOptions(options);
@@ -327,7 +329,9 @@ export class LocalHistoryService {
         cursor = await cursor.continue();
         continue;
       }
-      if (!this.isExpired(record, now)) {
+      // Older versions could have copied an optimistic row into the main
+      // account history. It must not consume a page slot, even for limit 1.
+      if (!record.id.startsWith('local-web-') && !this.isExpired(record, now)) {
         records.push(record);
       }
       cursor = await cursor.continue();
@@ -374,6 +378,8 @@ export class LocalHistoryService {
       return [];
     }
     const keys = new Set<string>([userId]);
+    const isHistoryKey = (key: unknown): key is string => typeof key === 'string'
+      && (key === userId || key.startsWith(userId + ':')) && !key.includes(':text-outbox:v1:');
     const sqlite = await this.openNativeSqlite();
     if (sqlite) {
       const rows = await sqlite.query(
@@ -385,7 +391,7 @@ export class LocalHistoryService {
       ).catch(() => ({ values: [] as Record<string, unknown>[] }));
       for (const row of rows.values ?? []) {
         const key = row['account_key'];
-        if (typeof key === 'string' && key) {
+        if (isHistoryKey(key)) {
           keys.add(key);
         }
       }
@@ -402,7 +408,7 @@ export class LocalHistoryService {
       const records = await db.transaction(storeName, 'readonly').objectStore(storeName).getAll() as Array<{ accountKey?: string }>;
       for (const record of records) {
         const key = record.accountKey;
-        if (key === userId || key?.startsWith(`${userId}:`)) {
+        if (isHistoryKey(key)) {
           keys.add(key);
         }
       }
@@ -1554,12 +1560,18 @@ export class LocalHistoryService {
     } else if (before) {
       params.push(before);
     }
-    params.push(safeLimit);
+    // Filter before LIMIT so expired rows cannot hide older copies. Keep
+    // the payload-level expiry check in activeMessages as a second guard.
+    const now = Date.now();
+    params.push(now, now - VIEW_ONCE_DELETE_DELAY_MS, safeLimit);
     const rows = await sqlite.query(
       `SELECT record_json FROM local_messages
        WHERE account_key = ? AND conversation_id = ?
        ${beforeClause}
-       ORDER BY at DESC
+       AND id NOT GLOB 'local-web-*'
+       AND (expires_at_ms IS NULL OR expires_at_ms = 0 OR expires_at_ms > ?)
+       AND (delete_after_read = 0 OR opened_at_ms IS NULL OR opened_at_ms = 0 OR opened_at_ms >= ?)
+       ORDER BY at DESC, id DESC
        LIMIT ?`,
       params,
     );
@@ -1677,7 +1689,7 @@ export class LocalHistoryService {
   private async activeMessages(accountKey: string, records: StoredChatMessage[]): Promise<ChatMessageVm[]> {
     const now = Date.now();
     const active = (records ?? [])
-      .filter((record) => !this.isExpired(record, now))
+      .filter((record) => !record.id.startsWith('local-web-') && !this.isExpired(record, now))
       .map((record) => this.toChatMessage(accountKey, record));
     return (await Promise.all(active))
       .filter((message): message is ChatMessageVm => Boolean(message?.id && message.conversationId && message.payload));

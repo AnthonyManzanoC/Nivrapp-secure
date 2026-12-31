@@ -62,6 +62,57 @@ describe('native encrypted history startup recovery', () => {
 
   afterEach(() => TestBed.resetTestingModule());
 
+  it('excludes outbox scopes and legacy pending duplicates before native preview limits', async () => {
+    await service.retryNativeStorage();
+    db.query.calls.reset();
+    db.query.and.resolveTo({ values: ['u_a:phone','u_a:text-outbox:v1:phone','uXa:phone']
+      .map(account_key => ({ account_key })) });
+    expect(await service.accountKeysForUser('u_a')).toEqual(['u_a','u_a:phone']);
+    db.query.and.resolveTo({ values: [] });
+    await service.conversationMessagesPage('u_a', 'chat', 1);
+    expect(db.query.calls.mostRecent().args[0]).toContain("id NOT GLOB 'local-web-*'");
+  });
+
+  it('filters expired and opened one-view records before limiting a native archive page', async () => {
+    await service.retryNativeStorage();
+    db.query.calls.reset();
+    const now = Date.now();
+    spyOn(Date, 'now').and.returnValue(now);
+    const record = (id: string, extra: object = {}) => ({
+      record_json: JSON.stringify({ id, conversationId: 'chat', at: '2026-01-01T00:00:00.000Z',
+        payload: { type: 'text', text: id }, ...extra }),
+    });
+    // Stale metadata must still fail the record-level check after SQLite.
+    db.query.and.resolveTo({ values: [record('expired', { expiresAtMs: now }),
+      record('opened', { deleteAfterRead: true, openedAtMs: now - 1 }), record('older')] });
+    const page = await service.conversationMessagesPage('account', 'chat', { limit: 8 });
+    expect(page.map(message => message.id)).toEqual(['older']);
+    expect(db.query).toHaveBeenCalledTimes(1);
+    const [sql, args] = db.query.calls.mostRecent().args;
+    expect(sql).toMatch(/expires_at_ms IS NULL.*expires_at_ms > \?[\s\S]+delete_after_read = 0.*opened_at_ms >= \?[\s\S]+LIMIT \?/);
+    expect(args).toEqual(['account', 'chat', now, now, 8]);
+  });
+
+  it('uses the same descending timestamp and ID order for a bounded native page and its cursor', async () => {
+    await service.retryNativeStorage();
+    db.query.calls.reset();
+    const at = '2026-01-01T00:00:00.000Z';
+    const rows = (ids: string[]) => ({ values: ids.map(id => ({
+      record_json: JSON.stringify({ id, conversationId: 'chat', at, payload: { type: 'text', text: id } }),
+    })) });
+    db.query.and.returnValues(Promise.resolve(rows(['c', 'b'])), Promise.resolve(rows(['a'])));
+    const first = await service.conversationMessagesPage('account', 'chat', { limit: 2 });
+    const second = await service.conversationMessagesPage('account', 'chat', {
+      limit: 2, before: first[0].at, beforeId: first[0].id,
+    });
+    expect([...second, ...first].map(message => message.id)).toEqual(['a', 'b', 'c']);
+    expect(db.query).toHaveBeenCalledTimes(2);
+    for (const [sql] of db.query.calls.allArgs()) expect(sql).toMatch(/ORDER BY at DESC, id DESC\s+LIMIT \?/);
+    const [sql, args] = db.query.calls.mostRecent().args;
+    expect(sql).toContain('at < ? OR (at = ? AND id < ?)');
+    expect(args?.slice(0, 5)).toEqual(['account', 'chat', at, at, 'b']);
+  });
+
   it('recovers a transient first open without ever publishing a final error or changing storage', async () => {
     db.open.and.callFake(() => db.open.calls.count() === 1
       ? Promise.reject(new Error('Keystore still resuming')) : Promise.resolve());

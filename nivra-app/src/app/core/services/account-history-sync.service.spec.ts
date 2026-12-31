@@ -550,6 +550,39 @@ describe('automatic account history recovery boundaries',()=>{
     tick(1); expect(service.pump).toHaveBeenCalledTimes(1);
   }));
 
+  it('recovers missing legacy metadata only for an authorized matching row before signing the copy', async () => {
+    const rows = ['legacy','once','deleted','mismatch','removed','unknown','expired'].map(id =>
+      ({ ...message, id, clientMessageId: undefined, senderDeviceId: undefined }));
+    rows.forEach(row => service.queued.set(row.id, row));
+    history.messageWriteGuard = (_: string, __: string, id: string) => () => id !== 'removed';
+    api.post.and.callFake((path: string, body: any) => {
+      if (path === '/messages/history-recovery') return of({
+        messages: rows.filter(row => row.id !== 'unknown').map(row => ({
+          id: row.id, conversationId: row.conversationId, clientMessageId: 'web-' + row.id,
+          senderUserId: row.id === 'mismatch' ? 'someone' : message.senderUserId,
+          senderDeviceId: 'apk1', serverReceivedAt: row.at, deleteAfterRead: row.id === 'once',
+          expiresAt: row.id === 'expired' ? '2020-01-01T00:00:00Z' : null,
+        })), deletedMessages: [{ messageId: 'deleted' }],
+      });
+      return of({ accepted: body.messages.map((row: any) => row.messageId) });
+    });
+    identity.sealHistory.and.callFake(async (row: any) => ({ messageId: row.id }));
+    await service.capture();
+    expect(identity.sealHistory).toHaveBeenCalledOnceWith({ ...message, id:'legacy', clientMessageId:'web-legacy' });
+    expect([...service.uploaded]).toEqual(['legacy']);
+    expect(rows[0].clientMessageId).toBeUndefined();
+  });
+
+  it('keeps the original legacy copy queued when authorization times out', async () => {
+    const row = { ...message, clientMessageId: undefined };
+    service.queued.set(row.id, row);
+    history.messageWriteGuard = () => () => true;
+    api.post.and.returnValue(throwError(() => ({status:503})));
+    await expectAsync(service.capture()).toBeRejected();
+    expect(service.queued.get(row.id)).toBe(row);
+    expect(identity.sealHistory).not.toHaveBeenCalled();
+  });
+
   it('retains the exact queued message across a failed archive upload',async()=>{
     service.queued.set(message.id,message);api.post.and.returnValue(throwError(()=>({status:503})));
     await expectAsync(service.capture()).toBeRejected();expect(service.queued.get(message.id)).toBe(message);expect(service.uploaded.size).toBe(0);

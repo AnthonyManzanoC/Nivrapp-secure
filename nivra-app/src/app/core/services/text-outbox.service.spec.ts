@@ -623,6 +623,21 @@ describe('durable text outbox', () => {
     service.reconcile([{ ...first, id: 'server', status: 'enviado' }]); await settle();
     expect(service.entries().map(row => row.id)).toEqual([second.id]); expect(disk.size).toBe(1);
   });
+  it('retires only the exact pending OE when the other OE is confirmed out of order', async () => {
+    const service = open();
+    online.and.returnValue(false);
+    service.configure(jasmine.createSpy(), () => true);
+    const first = await service.enqueue({ id:'chat' } as any, 'OE');
+    const second = await service.enqueue({ id:'chat' } as any, 'OE');
+    const ack = { ...second, id:'msg_two', status:'enviado' };
+    service.reconcile([ack, ack]);
+    await settle();
+    expect(service.entries().map(row => row.id)).toEqual([first.id]);
+    service.reconcile([{ ...first, id:'msg_one', status:'enviado' }]);
+    await settle();
+    expect(service.entries()).toEqual([]);
+    expect(disk.size).toBe(0);
+  });
   it('keeps the queue entry when an acknowledgement belongs to another device or conversation', async () => {
     const service = open();
     online.and.returnValue(false);

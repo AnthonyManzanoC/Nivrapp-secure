@@ -1,6 +1,6 @@
 import { Injectable, OnDestroy, effect, inject, signal, untracked } from '@angular/core';
 import { firstValueFrom, timeout } from 'rxjs';
-import { ChatMessageVm, ChatPayload } from '../models/nivra.models';
+import { ChatMessageVm, ChatPayload, MessageHistoryRecoveryResponse } from '../models/nivra.models';
 import { AccountHistoryEnvelope, AccountHistoryUnsupportedMessage } from '../utils/account-history-sync';
 import { AuthService } from './auth.service';
 import { AppLockService } from './app-lock.service';
@@ -279,7 +279,7 @@ export class AccountHistorySyncService implements OnDestroy {
     const delivery=['ratchet-delivery','ratchet-archive-delivery'].includes(message.payload?.type);
     const candidate=delivery?{...message,conversationId:message.conversationId.replace(/^ratchet-receipt:/,''),payload:message.payload['content'] as ChatPayload}:message;
     if(!candidate||candidate.status==='sending'||/^local[-_]/.test(candidate.id)||candidate.payload?.['__nivraOutbox']!==undefined||candidate.decryptError||candidate.deleteAfterRead||!candidate.payload||typeof candidate.payload!=='object'||typeof candidate.payload.type!=='string'||candidate.payload.type==='view-once-opened'||candidate.payload.type==='system'||
-      !/^[a-zA-Z0-9_-]{1,64}$/.test(candidate.id)||!candidate.senderDeviceId||candidate.conversationId.includes(':')||candidate.expiresAt&&Date.parse(candidate.expiresAt)<=Date.now())return null;
+      !/^[a-zA-Z0-9_-]{1,64}$/.test(candidate.id)||!candidate.senderUserId||candidate.conversationId.includes(':')||candidate.expiresAt&&Date.parse(candidate.expiresAt)<=Date.now())return null;
     return candidate;
   }
   async pump():Promise<void>{
@@ -467,6 +467,41 @@ export class AccountHistorySyncService implements OnDestroy {
     return messages.length === rows.length;
   }
 
+  // Older local records can lack the client ID or sender device. The server
+  // rejects a signed envelope with a guessed ID. Resolve only these records,
+  // without using the response as a source of plaintext or changing local data.
+  private async completeArchiveMetadata(batch: ChatMessageVm[], owner: SyncOwner): Promise<ChatMessageVm[]> {
+    const legacy = batch.filter(row => !row.senderDeviceId || !row.clientMessageId || row.clientMessageId === row.id);
+    if (!legacy.length) return batch;
+    const guards = new Map(legacy.map(row => [row.id,
+      this.history.messageWriteGuard(owner.userId, row.conversationId, row.id)]));
+    const response = await firstValueFrom(this.api.post<MessageHistoryRecoveryResponse>(
+      '/messages/history-recovery', { messageIds: legacy.map(row => row.id) }
+    ).pipe(timeout(this.network.readTimeoutMs())));
+    owner.assert();
+    const allowed = new Map(response.messages.map(row => [row.id, row]));
+    const deleted = new Set((response.deletedMessages ?? []).map(row =>
+      row && typeof row === 'object' && 'messageId' in row ? row.messageId : null));
+    const result: ChatMessageVm[] = [];
+    for (const row of batch) {
+      const guard = guards.get(row.id);
+      if (!guard) { result.push(row); continue; }
+      const server = allowed.get(row.id);
+      if (!guard() || deleted.has(row.id) || !server || !server.clientMessageId || !server.senderDeviceId
+          || server.conversationId !== row.conversationId || server.senderUserId !== row.senderUserId
+          || row.senderDeviceId && server.senderDeviceId !== row.senderDeviceId
+          || row.clientMessageId && row.clientMessageId !== row.id && row.clientMessageId !== server.clientMessageId
+          || Date.parse(server.serverReceivedAt) !== Date.parse(row.at) || server.deleteAfterRead
+          || server.expiresAt && !(Date.parse(server.expiresAt) > Date.now())) {
+        // No permission to archive this record. Never delete the stored row.
+        this.queued.delete(row.id);
+        continue;
+      }
+      result.push({ ...row, clientMessageId: server.clientMessageId, senderDeviceId: server.senderDeviceId });
+    }
+    return result;
+  }
+
   private async capture(owner = this.owner(), includeScan = true):Promise<void>{
     if(this.scanPrepared&&Date.now()>this.scanAt+5*MINUTE&&this.scans.every(scan=>scan.complete))this.scanPrepared=false;
     // The first outgoing message should not wait for every local catalogue
@@ -500,6 +535,8 @@ export class AccountHistorySyncService implements OnDestroy {
       }
       if(!messages.length)continue;
       for(const message of messages)this.queued.set(message.id,message);
+      messages = await this.completeArchiveMetadata(messages, owner);
+      owner.assert();
       const envelopes:AccountHistoryEnvelope[]=[];
       for(const message of messages){
         try{envelopes.push(await this.identity.sealHistory(message));owner.assert();}

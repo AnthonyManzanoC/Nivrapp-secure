@@ -3596,6 +3596,17 @@ export class ChatService implements OnDestroy {
     if (primary && messages.length) {
       const ids = new Set(messages.map(message => message.id));
       const resolved = (this.messagesByConversation()[conversationId] ?? []).filter(message => ids.has(message.id));
+      // A cache-only placeholder can be older than both the conversation page
+      // and the account archive cursor. Ask for it as soon as this page is
+      // opened, even if the initial recovery pass finished in another chat.
+      if (!this.privateChats?.appLock?.isContentLocked?.() && !this.privateChats?.isLocked?.(conversationId)) {
+        for (const row of resolved) {
+          if (row.decryptError && !row.deleteAfterRead && !this.isExpiredMessage(row)
+              && !this.removedHistoryMessageIds?.has(row.id)) {
+            this.accountArchive?.requestMissingCopy(context.userId, context.deviceId, row.id);
+          }
+        }
+      }
       // Migrate legacy cache rows without replacing the current account
       // copy if a newer receipt or message edit is written in parallel.
       void this.history.mergeArchiveMessages(primary, resolved, () => this.isSendContextCurrent(context)

@@ -547,6 +547,36 @@ describe('chat history recovery and loading continuity', () => {
     });
   }
 
+  it('opens a cached older page after bootstrap and requests only the unresolved, eligible copy', async () => {
+    const service = harness();
+    service.conversations.set([{ id: 'chat' }]);
+    service.localAccountKeys = async () => ['alice'];
+    service.localAccountKey = () => 'alice';
+    service.purgeExpiredLocalMessages = async () => undefined;
+    service.localHistoryCheckState.set('idle');
+    service.messagesByConversation.set({ chat: [message('already')] });
+    const pending = (id: string) => ({ ...message(id), decryptError: true, payload: { type: 'text' } });
+    service.history = {
+      conversationMessagesPage: async () => [
+        pending('missing'), pending('already'), message('readable'),
+        { ...pending('expired'), expiresAt: new Date(0).toISOString() },
+        { ...pending('once'), deleteAfterRead: true }, pending('removed'),
+      ],
+      mergeArchiveMessages: async () => undefined,
+    };
+    service.removedHistoryMessageIds.add('removed');
+    const lookup = jasmine.createSpy();
+    service.accountArchive = { requestMissingCopy: lookup };
+    await service.loadCachedMessages('chat', { before: '2026-10-02T00:00:00Z' });
+    expect(lookup).toHaveBeenCalledOnceWith('alice', 'alice-browser', 'missing');
+    service.applyImportedChatHistory({ userId: 'alice', deviceId: 'alice-browser', messages: [message('missing')] });
+    expect(service.messagesByConversation().chat.find((row: any) => row.id === 'missing').decryptError).toBeFalse();
+    service.privateChats = { isLocked: () => true };
+    service.messagesByConversation.set({});
+    await service.loadCachedMessages('chat');
+    expect(lookup).toHaveBeenCalledTimes(1);
+  });
+
   it('does not return or persist a tombstoned message from a late cache read', async () => {
     const service = harness(); const deleted = message('deleted'); const readable = message('current');
     const cache = deferred<any[]>();

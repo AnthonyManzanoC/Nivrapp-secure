@@ -8,6 +8,7 @@ import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.service.notification.StatusBarNotification;
 import android.util.Base64;
+import androidx.annotation.WorkerThread;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.work.BackoffPolicy;
 import androidx.work.Constraints;
@@ -31,7 +32,11 @@ import java.util.List;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -47,6 +52,7 @@ final class NivraNativePushRegistration {
     private static final String TOKEN_REPAIR_WORK_NAME = "nivra-native-push-token-repair";
     private static final String TOKEN_BOOTSTRAP_WORK_NAME = "nivra-native-push-token-bootstrap";
     private static final long REGISTRATION_FRESH_MS = TimeUnit.HOURS.toMillis(24);
+    private static final long ENQUEUE_TIMEOUT_SECONDS = 2;
     private static final FcmTokenOrder tokenOrder = new FcmTokenOrder();
     private NivraNativePushRegistration() { }
 
@@ -441,6 +447,7 @@ final class NivraNativePushRegistration {
             .putExtra("scopeAll", true).putExtra("recipientUserId", user).putExtra("recipientDeviceId", device));
     }
 
+    @WorkerThread
     static void tokenChanged(Context context, String token) {
         // FCM can stop our process as soon as its callback returns. Wait only
         // for WorkManager's local commit, outside the registry monitor.
@@ -450,8 +457,26 @@ final class NivraNativePushRegistration {
         } catch (InterruptedException stopped) {
             Thread.currentThread().interrupt();
         } catch (Exception unavailable) {
-            try { queueTokenRepair(context); }
-            catch (IllegalStateException ignored) { /* Periodic maintenance will resume. */ }
+            repairFromFcmCallback(context);
+        }
+    }
+
+    // FCM runs these callbacks on its worker. Return from the synchronized
+    // enqueue before waiting so registration and delivery can continue.
+    @WorkerThread
+    static void repairFromFcmCallback(Context context) {
+        try { awaitRepairEnqueue(queueTokenRepair(context).getResult()); }
+        catch (IllegalStateException unavailable) { /* Periodic maintenance remains the fallback. */ }
+    }
+
+    @WorkerThread
+    static void awaitRepairEnqueue(Future<?> localCommit) {
+        try {
+            localCommit.get(ENQUEUE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException | CancellationException | TimeoutException unavailable) {
+            // Do not cancel a slow commit. Periodic maintenance can recover a failed one.
         }
     }
 
@@ -463,8 +488,9 @@ final class NivraNativePushRegistration {
     }
 
     record Reconciliation(FcmTokenOrder.Decision decision, Operation enqueue) {
+        @WorkerThread
         void awaitEnqueue() throws Exception {
-            if (enqueue != null) enqueue.getResult().get(2, TimeUnit.SECONDS);
+            if (enqueue != null) enqueue.getResult().get(ENQUEUE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
         }
     }
 

@@ -142,6 +142,21 @@ describe('encrypted browser history transaction boundaries', () => {
     expect(JSON.stringify(await db.getAll('messages'))).not.toContain('retained until cleanup');
   });
 
+  it('does not migrate a pending OE into history or let a stale copy hide either intentional send', async () => {
+    const scope = 'alice:text-outbox:v1:phone';
+    const sent = { ...message('1', 'OE'), mine: true, senderUserId: 'alice', senderDeviceId: 'phone',
+      clientMessageId: 'web-1', status: 'enviado' };
+    const second = { ...sent, id: '2', clientMessageId: 'web-2', at: message('2','').at };
+    const pending = { ...sent, id: 'local-web-1', status: 'sending', at: message('3','').at };
+    await service.putMessage(scope, pending);
+    await service.putMessages('alice', [sent, second, pending]);
+    expect(await service.accountKeysForUser('alice')).toEqual(['alice']);
+    expect(await service.conversationMessagesPage(scope, 'conversation')).toEqual([]);
+    expect((await service.conversationMessagesPage('alice','conversation', 1)).map(row => row.id)).toEqual(['2']);
+    expect((await service.conversationMessagesPage('alice','conversation')).map(row => row.id)).toEqual(['1','2']);
+    expect((await service.outboxMessages(scope)).map(row => row.id)).toEqual([pending.id]);
+  });
+
   it('restores only the requested encrypted outbox scope without exposing queued text in IndexedDB', async () => {
     const scope = 'alice:text-outbox:v1:phone';
     const other = 'bob:text-outbox:v1:phone';

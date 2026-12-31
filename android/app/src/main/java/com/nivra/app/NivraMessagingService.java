@@ -15,6 +15,7 @@ import android.os.Build;
 import android.service.notification.StatusBarNotification;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.WorkerThread;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 
@@ -31,17 +32,18 @@ public class NivraMessagingService extends MessagingService {
     private static final String CHANNEL_CALLS = NivraNativePlugin.CHANNEL_CALLS;
 
     @Override
+    @WorkerThread
     public void onNewToken(@NonNull String token) {
         NivraNativePushRegistration.tokenChanged(this, token);
         super.onNewToken(token);
     }
 
     @Override
+    @WorkerThread
     public void onDeletedMessages() {
         // No WebView is guaranteed to exist after a long idle period. Reconcile
         // the routing token without showing an invented message or a stale call.
-        try { NivraNativePushRegistration.queueTokenRepair(this); }
-        catch (IllegalStateException unavailable) { /* The periodic worker remains the fallback. */ }
+        NivraNativePushRegistration.repairFromFcmCallback(this);
         NivraNativePlugin.publishPushMessagesDeleted(this);
     }
 
