@@ -1,6 +1,6 @@
 # Manual de Nivra 12
 
-**Versión 12.0.6 · Android 86 · Windows x64 · Web** · [Estado y pruebas](#estado-y-pruebas) · [Descargas](https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/tag/v12.0.6)
+**Versión 12.0.7 · Android 87 · Windows x64 · Web** · [Estado y pruebas](#estado-y-pruebas) · [Descargas](https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/tag/v12.0.7)
 
 Esta guía cubre la [web de Nivra](https://nivrapp-secure.vercel.app/), Android y Windows. Los nombres pueden variar con el idioma. En el teléfono, toca la barra inferior o desliza la pantalla entre pestañas. El indicador sigue la sección activa. En una pantalla grande, usa la barra lateral y el panel de conversaciones.
 
@@ -14,7 +14,7 @@ Esta guía cubre la [web de Nivra](https://nivrapp-secure.vercel.app/), Android 
 
 - **Web.** Abre el sitio en un navegador actualizado. Usa un perfil normal en tu equipo de confianza. Las ventanas privadas y la limpieza de datos del sitio pueden eliminar la sesión y copias locales.
 - **Android.** Descarga el APK desde [las publicaciones oficiales](https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/latest). Si Android lo solicita, permite instalar desde esa fuente solo durante la instalación. El APK firmado de la serie 12 puede conservar el sufijo histórico `-debug.apk`. Comprueba la versión y la suma SHA-256. Si el sistema rechaza una actualización por firma incompatible, conserva la instalación anterior y consulta al operador.
-- **Windows x64.** Usa el archivo terminado en `-Setup.exe` o el ZIP de la misma publicación. El instalador de la versión 12.0.6 carece de firma Authenticode. Si Windows muestra una advertencia, comprueba el origen y la suma antes de continuar. Con PowerShell, ejecuta `Get-FileHash -Algorithm SHA256 -LiteralPath "C:\ruta\al\instalador.exe"` y compara el resultado completo con el archivo de sumas de la publicación.
+- **Windows x64.** Usa el archivo terminado en `-Setup.exe` o el ZIP de la misma publicación. El instalador de la versión 12.0.7 carece de firma Authenticode. Si Windows muestra una advertencia, comprueba el origen y la suma antes de continuar. Con PowerShell, ejecuta `Get-FileHash -Algorithm SHA256 -LiteralPath "C:\ruta\al\instalador.exe"` y compara el resultado completo con el archivo de sumas de la publicación.
 - **Actualizaciones.** Revisa **Cuenta** para ver las opciones de tu plataforma. Antes de cambiar de equipo, comprueba tu recuperación, los envíos pendientes y las notas locales. Este proyecto no incluye instalador nativo para iOS.
 
 ### Crear una cuenta o volver a entrar
@@ -161,7 +161,7 @@ Anota la plataforma, versión, hora con zona horaria, red, si la pantalla estaba
 
 El cliente web, los instaladores y los servicios de la API se distribuyen por separado. Actualizar el cliente no actualiza los dos servicios. El despliegue manual corresponde al operador.
 
-**Versión 12.0.6.** Respalda PostgreSQL y despliega el mismo commit en las dos API. La migración automática `20261230010000_DirectFirstContact` agrega `awaiting_first_contact` en `conversation_participants`. Los chats anteriores siguen visibles. Hasta actualizar ambas API, una réplica antigua podría seguir mostrando los nuevos chats vacíos al destinatario. Verifica con dos cuentas de prueba que buscar y abrir sea privado, que una llamada o mensaje confirmado muestre el chat y que una apertura simultánea reutilice la conversación.
+**Versión 12.0.7.** Respalda PostgreSQL y despliega el mismo commit en las dos API. La migración automática `20261230010000_DirectFirstContact` agrega `awaiting_first_contact` en `conversation_participants`. Los chats anteriores siguen visibles. Hasta actualizar ambas API, una réplica antigua podría seguir mostrando los nuevos chats vacíos al destinatario. Verifica con dos cuentas de prueba que buscar y abrir sea privado, que una llamada o mensaje confirmado muestre el chat y que una apertura simultánea reutilice la conversación.
 
 La revisión de la API posterior a `v12.0.3` mantiene los clientes publicados. Respalda PostgreSQL antes de iniciar el primer servicio actualizado. Al arrancar, la API aplica `20261229010000_PushDestinationProgress`. Esta migración añade dos columnas sin modificar mensajes, claves o sesiones.
 
@@ -195,6 +195,10 @@ Comprueba que ambos servicios ejecutan el mismo commit de `main`. Si un servicio
 Los mensajes privados usan cifrado de extremo a extremo con Double Ratchet y un intercambio híbrido X25519 y ML-KEM-768. La integración es propia de Nivra y queda pendiente una auditoría independiente. Los servicios necesitan datos operativos para enrutar entregas, avisos y llamadas. No presupongas anonimato ni ausencia de metadatos. Revisa [identidad y recuperación](account-identity-recovery-9.1.0.md) y [preparación de seguridad](../nivra-app/docs/security-production-readiness.md) antes de cambiar la configuración.
 
 ## Estado y pruebas
+
+La [versión 12.0.7](release-12.0.7.md) identifica Nivra con una N dentro de una burbuja. Puedes elegir el acabado en **Cuenta → Apariencia**. Pasaron las 145 comprobaciones de los iconos, incluida la compilación de recursos de Android. Se repitió la prueba de cuatro sesiones en el laboratorio. Cada sesión recibió los 32 mensajes con conexión y los 38 del escenario con cortes, sin duplicados. La tabla de resultados de versiones anteriores detalla ambos escenarios.
+
+En la 12.0.7 también pasaron 2.156 pruebas del cliente, 113 de Android, 100 de escritorio e integración y 19 de versión y distribución. La entrada, el acceso y la recuperación se comprobaron en modo claro y oscuro. La descarga inicial de la web mide 2,01 MB, unos 14,64 kB por encima del objetivo de compilación.
 
 En la [versión 12.0.6](release-12.0.6.md) pasaron 2.156 pruebas del cliente en Chrome. Se probaron la apertura privada simultánea, la primera llamada, el primer mensaje y las reconexiones con PostgreSQL y SignalR locales. Las pruebas de llamadas incluyeron audio y video entre pares WebRTC locales. La transferencia de mensajes antiguos exige que quede una copia que pueda abrirse.
 

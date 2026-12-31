@@ -266,7 +266,7 @@ $ribbonData = $Artwork.SelectSingleNode("//svg:g[@id='foreground']/svg:path[1]",
 $tipData = $Artwork.SelectSingleNode("//svg:g[@id='foreground']/svg:path[4]", $SvgNs).GetAttribute('d')
 $monochrome = @"
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Alpha-only folded N for Android 13+ themed launcher icons. -->
+<!-- Alpha-only Nivra chat bubble and tail for Android 13+ themed icons. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
     <path android:pathData="$ribbonData" android:fillColor="#FFFFFFFF" />
@@ -307,7 +307,7 @@ $heading = New-Object System.Drawing.Font('Segoe UI', 26, [System.Drawing.FontSt
 try {
     $graphics.Clear([System.Drawing.ColorTranslator]::FromHtml('#F5F5ED'))
     $graphics.DrawString('Nivra', $heading, $ink, 52, 35)
-    $graphics.DrawString('Android launcher · monograma N · capas adaptables', $font, $muted, 54, 87)
+    $graphics.DrawString('Una N dentro de una burbuja de chat', $font, $muted, 54, 87)
     $variants = @(@('Square', 'Cuadrado suave'), @('Round', 'Circular'), @('Themed', 'Tema del sistema'))
     for ($index = 0; $index -lt $variants.Count; $index++) {
         $left = 62 + $index * 400
@@ -317,7 +317,7 @@ try {
         finally { $bitmap.Dispose(); $small.Dispose() }
         $graphics.DrawString($variants[$index][1], $font, $ink, $left, 424)
     }
-    $graphics.DrawString('Vista previa de recursos generados · el launcher aplica su propia forma y tema', $font, $muted, 54, 510)
+    $graphics.DrawString('En Android, la forma y el color del icono dependen del tema elegido.', $font, $muted, 54, 510)
     Save-Png $preview $PreviewPath
 }
 finally { $graphics.Dispose(); $preview.Dispose(); $font.Dispose(); $heading.Dispose(); $ink.Dispose(); $muted.Dispose() }
@@ -359,6 +359,14 @@ Copy-Item -LiteralPath (Join-Path $assets 'brand\launcher-original.png') -Destin
 foreach ($entry in @(@(48, 'icon\favicon.png'), @(192, 'brand\icon-192.png'))) {
     $icon = New-Launcher $entry[0] 'Square'
     try { Save-Png $icon (Join-Path $assets $entry[1]) } finally { $icon.Dispose() }
+}
+
+# The API also serves the favicon and install icons from its legacy public directory.
+$apiAssets = Join-Path $Root 'Nivra.Api\wwwroot_legacy\assets'
+if (Test-Path -LiteralPath $apiAssets -PathType Container) {
+    Copy-Item -LiteralPath (Join-Path $assets 'brand\nivra-mark.svg') -Destination (Join-Path $apiAssets 'nivra-mark.svg') -Force
+    Copy-Item -LiteralPath (Join-Path $assets 'brand\icon-192.png') -Destination (Join-Path $apiAssets 'icon-192.png') -Force
+    Copy-Item -LiteralPath (Join-Path $assets 'brand\launcher-original.png') -Destination (Join-Path $apiAssets 'icon-512.png') -Force
 }
 
 if ($IncludeDesktopAndSplash) {

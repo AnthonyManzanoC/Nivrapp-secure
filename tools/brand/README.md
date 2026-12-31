@@ -1,6 +1,6 @@
 # Nivra launcher appearance
 
-`nivra-launcher.svg` is the canonical folded N monogram. The palette choices
+`nivra-launcher.svg` defines the Nivra speech bubble. A cut-out N remains visible in all three palettes and under Android system tint. The lower fold leads into the tail. The palette choices
 are the fixed `original`, `emerald` and `ivory` entries in `generate-app-icons.ps1`.
 They are bundled assets; the native bridge never accepts uploads, file paths,
 component names or arbitrary resource IDs.
@@ -19,7 +19,7 @@ The web mark, favicon and installable icons use this same source. Use the
 `-IncludeDesktopAndSplash` switch to regenerate the Windows package and startup artwork.
 
 The Android layers use a 108 dp canvas. Essential artwork stays inside the 66 dp
-safe circle; the current foreground radius measures 30.58 dp against the 33 dp
+safe circle; the current foreground radius measures 31.63 dp against the 33 dp
 limit. The launcher applies its own mask. On Android 13+, themed icons intentionally
 use the user's system tint, so the selected color palette may not be visible while
 system themed icons are enabled.

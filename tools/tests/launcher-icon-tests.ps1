@@ -55,7 +55,7 @@ foreach ($relative in @('drawable-v24\ic_launcher_foreground.xml', 'drawable\ic_
     Assert-Icon ($vector.vector.GetAttribute('viewportWidth', $AndroidNs) -eq '108' -and $vector.vector.GetAttribute('viewportHeight', $AndroidNs) -eq '108') "Wrong adaptive layer canvas: $relative"
 }
 [xml]$monochrome = [System.IO.File]::ReadAllText((Join-Path $Res 'drawable\ic_launcher_monochrome.xml'))
-Assert-Icon (@($monochrome.vector.path).Count -eq 2) 'The themed mark must preserve both halves of the N.'
+Assert-Icon (@($monochrome.vector.path).Count -eq 2) 'The themed mark must preserve the bubble and its tail.'
 foreach ($path in $monochrome.vector.path) {
     foreach ($attribute in @('fillColor', 'strokeColor')) {
         if ($path.HasAttribute($attribute, $AndroidNs)) {
@@ -111,6 +111,20 @@ foreach ($entry in @(@('original', 'Original'), @('emerald', 'Emerald'), @('ivor
     Assert-Icon ([BitConverter]::ToUInt16($ico, 0) -eq 0 -and [BitConverter]::ToUInt16($ico, 2) -eq 1 -and [BitConverter]::ToUInt16($ico, 4) -eq 7) "Malformed bundled ICO: $id"
 }
 
+# The cut-out stays transparent under the Android system tint.
+$shape = [System.Drawing.Bitmap]::FromFile((Join-Path $Res 'mipmap-xxxhdpi\ic_launcher_foreground.png'))
+try {
+    Assert-Icon ($shape.GetPixel(216,202).A -lt 16) 'The negative-space N must remain open.'
+    Assert-Icon ($shape.GetPixel(128,200).A -gt 240) 'The conversation bubble is missing.'
+    Assert-Icon ($shape.GetPixel(150,305).A -gt 240) 'The conversation tail is missing.'
+} finally { $shape.Dispose() }
+foreach ($pair in @(@('nivra-mark.svg', 'nivra-mark.svg'), @('icon-192.png','icon-192.png'), @('icon-512.png','launcher-original.png'))) {
+    $api = Join-Path $Root ('Nivra.Api\wwwroot_legacy\assets\' + $pair[0])
+    if (Test-Path -LiteralPath $api) {
+        $web = Join-Path $Root ('nivra-app\src\assets\brand\' + $pair[1])
+        Assert-Icon ((Get-FileHash -LiteralPath $api).Hash -eq (Get-FileHash -LiteralPath $web).Hash) "API icon differs from web: $($pair[0])"
+    }
+}
 if ($CompileResources) {
     $buildToolsRoot = Join-Path $env:LOCALAPPDATA 'Android\Sdk\build-tools'
     $aapt = Get-ChildItem $buildToolsRoot -Directory | Sort-Object { [version]$_.Name } -Descending | ForEach-Object { Join-Path $_.FullName 'aapt2.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
