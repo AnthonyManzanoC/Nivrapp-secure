@@ -414,6 +414,7 @@ export class SignalrService implements OnDestroy {
       this.clearReconnectTimer();
       this.reconnectAttempt = 0;
       this.connectionState.set(HubConnectionState.Connected);
+      this.pool.reportSuccess(endpoint);
       this.events$.next({ type: 'reconnected', payload: null });
     });
     connection.onclose(() => {

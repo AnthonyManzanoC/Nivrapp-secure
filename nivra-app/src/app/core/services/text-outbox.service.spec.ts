@@ -370,6 +370,28 @@ describe('durable text outbox', () => {
     expect(send.calls.mostRecent().args[0].clientMessageId).toBe(first.clientMessageId);
     expect(service.entries()).toEqual([]);
   });
+  it('recovers a local HTTP retry after the phone clock moves back across restart without ignoring server waits', async () => {
+    let now = Date.now(); spyOn(Date, 'now').and.callFake(() => now);
+    let service = open();
+    const send = jasmine.createSpy().and.rejectWith({ status: 408 });
+    service.configure(send, () => true); await settle();
+    const first = await service.enqueue({ id: 'chat' } as any, 'OE'); await settle();
+    const second = await service.enqueue({ id: 'chat' } as any, 'OE'); await settle();
+    send.and.rejectWith({ status: 503, headers: { get: () => '120' } });
+    const limited = await service.enqueue({ id: 'limited' } as any, 'Esperar'); await settle();
+    send.and.rejectWith({ status: 403 });
+    const denied = await service.enqueue({ id: 'denied' } as any, 'Sin permiso'); await settle();
+    const waitUntil = service.forConversation('limited')[0].retryAt;
+    TestBed.resetTestingModule(); now -= 15 * 3600_000;
+    service = open();
+    const probe = jasmine.createSpy().and.callFake(async entry => entry.clientMessageId === first.clientMessageId);
+    send.calls.reset(); send.and.resolveTo({});
+    service.configure(send, () => true, undefined, undefined, probe); await settle(); await settle();
+    expect(probe.calls.allArgs().map(([row]) => row.clientMessageId)).toEqual([first.clientMessageId, second.clientMessageId]);
+    expect(send).toHaveBeenCalledOnceWith(jasmine.objectContaining({ clientMessageId: second.clientMessageId }));
+    expect(service.forConversation('limited')[0]).toEqual(jasmine.objectContaining({ id: limited.id, retryAt: waitUntil }));
+    expect(service.forConversation('denied')[0]).toEqual(jasmine.objectContaining({ id: denied.id, blocked: true }));
+  });
   it('resumes temporary authentication/network failures immediately when connectivity returns', async () => {
     const service = open(); const send = jasmine.createSpy().and.rejectWith({ retryable: true });
     service.configure(send, () => true); await settle();
@@ -622,6 +644,28 @@ describe('durable text outbox', () => {
     const second = await service.enqueue({ id: 'chat' } as any, 'Dos');
     service.reconcile([{ ...first, id: 'server', status: 'enviado' }]); await settle();
     expect(service.entries().map(row => row.id)).toEqual([second.id]); expect(disk.size).toBe(1);
+  });
+  it('advances on exact confirmation even when the old HTTP request hangs, and ignores its late timeout', async () => {
+    const service = open();
+    let failFirst!: (error: unknown) => void, finishSecond!: () => void;
+    const send = jasmine.createSpy().and.returnValues(
+      new Promise<void>((_, reject) => failFirst = reject),
+      new Promise<void>(resolve => finishSecond = resolve),
+      Promise.resolve(),
+    );
+    service.configure(send, () => true); await settle();
+    const first = await service.enqueue({ id: 'chat' } as any, 'OE');
+    const second = await service.enqueue({ id: 'chat' } as any, 'OE');
+    const third = await service.enqueue({ id: 'chat' } as any, 'Otro');
+    const sentIds = () => send.calls.allArgs().map(([row]) => row.clientMessageId);
+    service.reconcile([{ ...first, id: 'server', status: 'enviado' }]); await settle();
+    expect(sentIds()).toEqual([first.clientMessageId, second.clientMessageId]);
+    failFirst({ status: 408 }); await settle();
+    service.wake(); await settle();
+    expect(sentIds()).toEqual([first.clientMessageId, second.clientMessageId]);
+    finishSecond(); await settle();
+    expect(sentIds()).toEqual([first.clientMessageId, second.clientMessageId, third.clientMessageId]);
+    expect(disk.size).toBe(0);
   });
   it('retires only the exact pending OE when the other OE is confirmed out of order', async () => {
     const service = open();

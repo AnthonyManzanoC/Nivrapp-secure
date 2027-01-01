@@ -16,6 +16,8 @@ import { checkedAccountDevices } from '../utils/account-device-trust';
 import { AccountIdentityService, AccountIdentityContext } from './account-identity.service';
 
 export const RATCHET_RUNTIME = new InjectionToken<RatchetRuntimeFactory>('Nivra ratchet runtime', { providedIn: 'root', factory: () => openRatchetRuntime });
+// Allow a verified standby to answer before classifying directory keys as absent.
+const DIRECTORY_READ_TIMEOUT_MS = 45_000;
 const ALGORITHM = 'NIVRA-HYBRID-RATCHET-MESSAGE-1';
 export interface RatchetTarget { userId: string; deviceId: string; publicJwk: JsonWebKey; }
 interface DirectoryEntry { userId: string; deviceId: string; signalDeviceNumber: number; registrationId: number; identityKey: string; bindingHeader?: string; bindingCiphertext?: string; }
@@ -169,7 +171,7 @@ export class RatchetMessagingService implements OnDestroy {
     const owner = this.owner();
     if (this.enabledCache?.scope === owner.scope && Date.now() - this.enabledCache.at < 30000) return this.enabledCache.enabled;
     let enabled: boolean;
-    try { const value = await firstValueFrom(this.api.get<{ enabled: boolean; protocol: number }>('/ratchet/olm/config').pipe(timeout(15000))); enabled = value.enabled === true && value.protocol === 5; }
+    try { const value = await firstValueFrom(this.api.get<{ enabled: boolean; protocol: number }>('/ratchet/olm/config').pipe(timeout(DIRECTORY_READ_TIMEOUT_MS))); enabled = value.enabled === true && value.protocol === 5; }
     catch (error) { if ((error as { status?: number }).status !== 404) throw error; enabled = false; }
     owner.assert(); this.enabledCache = { scope: owner.scope, at: Date.now(), enabled }; return enabled;
   }
@@ -205,7 +207,7 @@ export class RatchetMessagingService implements OnDestroy {
   }
   private async directory(ids: string[]): Promise<DirectoryEntry[]> {
     const result: DirectoryEntry[] = [];
-    for (let index = 0; index < ids.length; index += 128) result.push(...await firstValueFrom(this.api.post<DirectoryEntry[]>('/ratchet/olm/directory', { deviceIds: ids.slice(index, index + 128) }).pipe(timeout(15000))));
+    for (let index = 0; index < ids.length; index += 128) result.push(...await firstValueFrom(this.api.post<DirectoryEntry[]>('/ratchet/olm/directory', { deviceIds: ids.slice(index, index + 128) }).pipe(timeout(DIRECTORY_READ_TIMEOUT_MS))));
     if (result.some(entry => !ids.includes(entry.deviceId) || entry.signalDeviceNumber !== 1 || ratchetBinary(entry.identityKey, 64).length !== 64)) throw Error('Directorio de cifrado inválido.');
     return result;
   }
@@ -351,7 +353,7 @@ export class RatchetMessagingService implements OnDestroy {
 
   private async pinAccountDevice(engine:RatchetDeviceRuntime,target:RatchetTarget,entry:DirectoryEntry,state:ApplicationState,knownDirectory?:PublicKeyDirectory):Promise<boolean>{
     const owner=this.owner();
-    const directories=knownDirectory?[knownDirectory]:await firstValueFrom(this.api.post<PublicKeyDirectory[]>('/keys/batch',{userIds:[target.userId],aliases:[]}).pipe(timeout(15000)));owner.assert();
+    const directories=knownDirectory?[knownDirectory]:await firstValueFrom(this.api.post<PublicKeyDirectory[]>('/keys/batch',{userIds:[target.userId],aliases:[]}).pipe(timeout(DIRECTORY_READ_TIMEOUT_MS)));owner.assert();
     const directory=directories.find(item=>item.userId===target.userId),device=directory?.devices.find(item=>item.deviceId===target.deviceId),certificate=device?.accountCertificate;
     if(!directory||!certificate||certificate.hybridKey!==entry.identityKey||certificate.legacyKey!==this.coordinates(target.publicJwk))return false;
     const proofs=await checkedAccountDevices(directory,state.peers,verifyDeviceContinuity);owner.assert();
@@ -450,7 +452,7 @@ export class RatchetMessagingService implements OnDestroy {
       const candidates=registeredTargets.filter(target=>!local(target)&&!state.peers[target.deviceId]&&!verifiedBindings.has(target.deviceId));
       if(candidates.length){
         const users=[...new Set(candidates.map(target=>target.userId))],directories:PublicKeyDirectory[]=[];
-        for(let index=0;index<users.length;index+=128)directories.push(...await firstValueFrom(this.api.post<PublicKeyDirectory[]>('/keys/batch',{userIds:users.slice(index,index+128),aliases:[]}).pipe(timeout(15000))));owner.assert();
+        for(let index=0;index<users.length;index+=128)directories.push(...await firstValueFrom(this.api.post<PublicKeyDirectory[]>('/keys/batch',{userIds:users.slice(index,index+128),aliases:[]}).pipe(timeout(DIRECTORY_READ_TIMEOUT_MS))));owner.assert();
         for(const target of candidates){const directory=directories.find(item=>item.userId===target.userId);if(directory?.accountIdentity)await this.pinAccountDevice(engine,target,entries.get(target.deviceId)!,state,directory);owner.assert();}
       }
       const preparedTargets = registeredTargets.filter(target => local(target) || state.peers[target.deviceId]
@@ -542,7 +544,7 @@ export class RatchetMessagingService implements OnDestroy {
     // Recovery only reads a committed message. A slow HTTP response must not
     // stall other chats or close a healthy runtime on a network error.
     owner.assert();
-    const response = await firstValueFrom(this.api.post<MessageHistoryRecoveryResponse>('/messages/history-recovery', { messageIds: [serverId] }).pipe(timeout(15000)));
+    const response = await firstValueFrom(this.api.post<MessageHistoryRecoveryResponse>('/messages/history-recovery', { messageIds: [serverId] }).pipe(timeout(DIRECTORY_READ_TIMEOUT_MS)));
     owner.assert();
     const message = response.messages.find(item => item.id === serverId && item.clientMessageId === clientMessageId &&
       item.conversationId === conversationId && item.senderUserId === owner.userId && item.senderDeviceId === owner.deviceId);
@@ -621,7 +623,7 @@ export class RatchetMessagingService implements OnDestroy {
         const known = state.peers[message.senderDeviceId];
         if (known && (known.userId !== message.senderUserId || known.identityKey !== header.identityKey || known.registrationId !== header.registrationId)) throw Error('La identidad cifrada del mensaje cambió.');
         if (!known) {
-        const directories = await firstValueFrom(this.api.post<PublicKeyDirectory[]>('/keys/batch', { userIds: [message.senderUserId], aliases: [] }).pipe(timeout(15000))); owner.assert();
+        const directories = await firstValueFrom(this.api.post<PublicKeyDirectory[]>('/keys/batch', { userIds: [message.senderUserId], aliases: [] }).pipe(timeout(DIRECTORY_READ_TIMEOUT_MS))); owner.assert();
         const directory = directories.find(item => item.userId === message.senderUserId), device = directory?.devices.find(item => item.deviceId === message.senderDeviceId);
         const publicJwk = this.crypto.parsePublicJwk(device?.keyBundle?.identityKey);
         if (!directory || !device || !publicJwk) throw Error('El dispositivo de origen ya no está autorizado.');

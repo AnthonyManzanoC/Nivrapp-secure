@@ -7,6 +7,8 @@ import type { ChatMessageVm, Conversation } from '../models/nivra.models';
 import type { MessagePolicyOptions } from './chat.service';
 import { MAX_MESSAGE_SCHEDULE_DELAY_MS, scheduledMessageTime } from '../utils/message-schedule';
 
+const MAX_SEND_BACKOFF_MS = 60_000;
+
 export interface QueuedText extends ChatMessageVm {
   abandoning?:boolean;
   scheduledFor?: string;
@@ -322,7 +324,12 @@ export class TextOutboxService {
       if (active >= concurrency) break;
       const key = scopePrefix + entry.conversationId;
       const retiring = this.isRetiring(entry, now);
-      const waiting = entry.retryAt > now && (!retiring || entry.lastFailure === 'cleanup');
+      // A phone clock correction can put a persisted local delay hours ahead.
+      // Retry-After is recorded separately as rate-limit, even for a 503.
+      const staleBackoff = !entry.blocked && entry.failureSchema === 1 && entry.lastStatus !== 429
+        && (entry.lastFailure === 'network' || entry.lastFailure === 'server')
+        && entry.retryAt - now > MAX_SEND_BACKOFF_MS;
+      const waiting = entry.retryAt > now && !staleBackoff && (!retiring || entry.lastFailure === 'cleanup');
       // A previous build may have classified a failed local commit as permanent.
       // A lookup may clear that row, but must never resend a blocked message.
       const checkOnly = this.recoverAccepted && !entry.deleteAfterRead && (entry.lastFailure === 'unknown' || entry.lastFailure === 'rate-limit')
@@ -330,9 +337,19 @@ export class TextOutboxService {
       if (this.running.has(key) || this.paused.has(key) || waiting || (!retiring && (!online || (entry.blocked && !checkOnly) || !this.allowed(entry)))) continue;
       this.running.set(key, entry.id);
       active++;
-      const task = this.deliver(entry, this.scope, this.epoch).finally(() => { this.running.delete(key); this.tasks.delete(key); this.wake(); });
+      const task = this.deliver(entry, this.scope, this.epoch).finally(() => this.finishAttempt(key, entry.id));
       this.tasks.set(key, task);
     }
+  }
+  private finishAttempt(key: string, id: string): void {
+    // An exact realtime confirmation can finish the send before HTTP returns.
+    // Its late completion must never release the next message's slot.
+    if (this.running.get(key) === id) {
+      this.running.delete(key);
+      this.tasks.delete(key);
+      this.wakeHints.delete(id);
+    }
+    this.wake();
   }
   private async deliver(entry: QueuedText, scope: string, epoch: number): Promise<void> {
     if (this.isRetiring(entry)) {
@@ -427,7 +444,7 @@ export class TextOutboxService {
       lastFailure: serverWait ? 'rate-limit' as const : deviceChanged ? 'recipient-keys' as const : this.failureKind(error, status),
       lastStatus: Number.isFinite(status) ? status : 0,
       retryAt: Date.now() + Math.max(serverWait,
-        this.network.retryDelayMs(entry.attempts, 2000, 60000)) };
+        this.network.retryDelayMs(entry.attempts, 2000, MAX_SEND_BACKOFF_MS)) };
     let saved = true;
     try { await this.persist(scope, next); } catch { saved = false; }
     if (epoch !== this.epoch || this.acknowledged.has(id)) return;
@@ -539,7 +556,7 @@ export class TextOutboxService {
     return iso(entry.scheduleStartedAt) && Date.parse(entry.scheduleStartedAt) >= Date.parse(entry.scheduledFor)
       && entry.expiresAt === (entry.scheduledTtlSeconds ? new Date(Date.parse(entry.scheduleStartedAt) + entry.scheduledTtlSeconds * 1000).toISOString() : null);
   }
-  private resumeNetwork(): void {
+  resumeNetwork(): void {
     if (document.visibilityState === 'hidden') return;
     if (navigator.onLine !== false) {
       for (const attempt of this.wakeHints.values()) attempt.network = true;
@@ -570,7 +587,7 @@ export class TextOutboxService {
       }
     }).finally(() => {
       this.confirming.delete(entry.id);
-      this.wake();
+      this.finishAttempt(scope + ':' + entry.conversationId, entry.id);
     });
     this.confirming.set(entry.id, operation);
     return operation;

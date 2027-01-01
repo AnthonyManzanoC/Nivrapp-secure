@@ -35,6 +35,34 @@ describe('Account recovery email profile binding', () => {
     page = TestBed.runInInjectionContext(() => new AccountPage());
   });
 
+  it('navigates by URL without disclosing draft data and restores a draft on return', () => {
+    const router = TestBed.inject(Router);
+    router.navigate = jasmine.createSpy().and.resolveTo(true);
+    page.displayName = 'Mi borrador';
+    page.openAccountSectionById('account-profile');
+    expect(router.navigate).toHaveBeenCalledOnceWith(['/app/account'], {
+      fragment: 'account-profile', queryParamsHandling: 'preserve', state: { nivraSettings: 'account-profile' },
+    });
+    page['showSection']('account-profile');
+    expect(page.activeSection()).toBe('account-profile');
+    page['showSection']('account-privacy');
+    expect(page.sectionTitle('account-privacy')).toBe('Privacidad');
+    page['showSection'](null);
+    expect(page.activeSection()).toBeNull();
+    expect(page.displayName).toBe('Mi borrador');
+    page.ngOnDestroy();
+  });
+
+  it('leaves QR capture when navigating back and ignores unknown screen names', () => {
+    const stop = spyOn(page, 'stopQrScanner').and.resolveTo();
+    page['showSection']('account-link');
+    expect(page.activeSection()).toBe('account-link');
+    page['showSection']('not-an-account-page');
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(page.activeSection()).toBeNull();
+    page.ngOnDestroy();
+  });
+
   it('shows a verified recovery email in the readonly profile value', () => {
     page.onRecoveryEmailState({ email: 'recuperacion@nivra.test', verified: true });
 

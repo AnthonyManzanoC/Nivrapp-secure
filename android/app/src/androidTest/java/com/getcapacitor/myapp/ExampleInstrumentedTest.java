@@ -21,6 +21,9 @@ public class ExampleInstrumentedTest {
         // Context of the app under test.
         Context appContext = InstrumentationRegistry.getInstrumentation().getTargetContext();
 
-        assertEquals("com.getcapacitor.app", appContext.getPackageName());
+        String testPackage = InstrumentationRegistry.getInstrumentation().getContext().getPackageName();
+        assertTrue(testPackage.equals("com.nivra.app.test")
+            || testPackage.equals("com.nivra.app.experiencelab.test"));
+        assertEquals(testPackage, appContext.getPackageName() + ".test");
     }
 }

@@ -2332,8 +2332,17 @@ public static partial class EndpointExtensions
             }
 
             var receipt = message.Receipts.FirstOrDefault(candidate => candidate.UserId == current.UserId && candidate.DeviceId == current.DeviceId);
-            if (receipt is null || !await db.Conversations.AnyAsync(conversation => conversation.Id == message.ConversationId &&
-                (conversation.Type != ConversationType.Group || conversation.Participants.Any(member => member.UserId == current.UserId && member.RemovedAt == null)), cancellationToken))
+            if (receipt is null) return Results.NotFound();
+            // An offline client can submit a stale public Read after the owner
+            // disabled receipts elsewhere. Fetch the live preference together
+            // with the membership check, without loading account details.
+            var shareReads = await db.Users.AsNoTracking()
+                .Where(user => user.Id == current.UserId && db.Conversations.Any(conversation =>
+                    conversation.Id == message.ConversationId && (conversation.Type != ConversationType.Group ||
+                    conversation.Participants.Any(member => member.UserId == user.Id && member.RemovedAt == null))))
+                .Select(user => (bool?)user.PrivacySettings.ReadReceipts)
+                .SingleOrDefaultAsync(cancellationToken);
+            if (shareReads is null)
             {
                 return Results.NotFound();
             }
@@ -2342,16 +2351,21 @@ public static partial class EndpointExtensions
             var deletedForUser = false;
             var deleteReason = "deleted";
             var openedViewOnce = request.Kind == ReceiptKind.Read && message.DeleteAfterRead && request.Opened == true;
+            var privateRead = request.Kind == ReceiptKind.Read && !openedViewOnce && !shareReads.Value;
             switch (request.Kind)
             {
                 case ReceiptKind.Delivered:
                     receipt.DeliveredAt ??= now;
                     break;
                 case ReceiptKind.Read:
+                    // Reading belongs to the account. Delivery belongs to the
+                    // installation that actually opened this envelope. Marking
+                    // siblings delivered here removed their pending downloads.
+                    receipt.DeliveredAt ??= now;
                     foreach (var userReceipt in message.Receipts.Where(candidate => candidate.UserId == current.UserId))
                     {
-                        userReceipt.DeliveredAt ??= now;
-                        userReceipt.ReadAt ??= now;
+                        if (privateRead) userReceipt.AccountReadAt ??= userReceipt.ReadAt ?? now;
+                        else userReceipt.ReadAt ??= now;
                     }
                     if (openedViewOnce)
                     {
@@ -2388,15 +2402,18 @@ public static partial class EndpointExtensions
                         at = now
                     }, token), http.RequestServices.GetRequiredService<ILogger<NivraHub>>());
             }
-            await hub.Clients.Group(GroupsFor.User(message.SenderUserId)).SendAsync("message.receipt", new
+            if (!privateRead)
             {
-                messageId,
-                userId = current.UserId,
-                deviceId = current.DeviceId,
-                kind = request.Kind,
-                opened = openedViewOnce,
-                at = now
-            }, cancellationToken);
+                await hub.Clients.Group(GroupsFor.User(message.SenderUserId)).SendAsync("message.receipt", new
+                {
+                    messageId,
+                    userId = current.UserId,
+                    deviceId = current.DeviceId,
+                    kind = request.Kind,
+                    opened = openedViewOnce,
+                    at = now
+                }, cancellationToken);
+            }
             if (deletedForUser)
             {
                 await hub.Clients.Group(GroupsFor.User(current.UserId)).SendAsync("MessageDeleted", new

@@ -30,6 +30,7 @@ import { ClientCompatibilityService } from '../../core/services/client-compatibi
 import { NivraApiService } from '../../core/services/nivra-api.service';
 import { UnreadTabService } from '../../core/services/unread-tab.service';
 import { AppLockService } from '../../core/services/app-lock.service';
+import { LauncherAppearanceService } from '../../core/services/launcher-appearance.service';
 import { DeviceAuthorityService } from '../../core/services/device-authority.service';
 import type {} from '../../core/services/desktop-update.service';
 import { TabSwipeDirective } from '../../shared/tab-swipe.directive';
@@ -48,6 +49,7 @@ const RAIL_EXPANDED_KEY = 'nivra.navigation.rail-expanded';
 export class ShellPage implements AfterViewInit, OnDestroy {
   readonly collapsibleRail = !Capacitor.isNativePlatform();
   readonly railExpanded = signal(this.readRailExpanded());
+  readonly launcherIcon = inject(LauncherAppearanceService).current;
   readonly failedAvatar = signal('');
   readonly auth = inject(AuthService);
   readonly calls = inject(CallsService);

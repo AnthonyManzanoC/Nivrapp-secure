@@ -21,6 +21,7 @@ const MAX_PENDING_RECENT = 128;
 const MINUTE = 60_000;
 const MANUAL_LOOKUP_INTERVAL = 5_000;
 const REALTIME_RESTORE_INTERVAL = 2500;
+const UNCONFIRMED_UPLOAD_DELAYS = [2_000, 6_000, 15_000] as const;
 const FOREGROUND_LATEST_INTERVAL = 15_000;
 const messageIdPattern = /^[a-zA-Z0-9_-]{1,64}$/;
 const validCursor = (value: unknown): value is string => typeof value === 'string'
@@ -45,6 +46,7 @@ export class AccountHistorySyncService implements OnDestroy {
   private scanAt=0;
   private uploaded=new Set<string>();
   private queued=new Map<string,ChatMessageVm>();
+  private readonly unconfirmedUploads = new Map<string, { attempts: number; retryAt: number; guard: () => boolean }>();
   private retryAt=0;
   private nextRestoreAt = 0;
   private restoreComplete = false;
@@ -82,7 +84,7 @@ export class AccountHistorySyncService implements OnDestroy {
     while(this.queued.size>256){
       const oldest=this.queued.keys().next().value!;
       const evicted=this.queued.get(oldest)!;
-      this.queued.delete(oldest);
+      this.dropQueuedCopy(oldest);
       // These rows are already stored locally. Revisit only their
       // conversation so a full pending queue cannot lose archive work.
       this.scanPrepared=false;
@@ -166,6 +168,7 @@ export class AccountHistorySyncService implements OnDestroy {
       this.scanAt = 0;
       this.uploaded.clear();
       this.queued.clear();
+      this.unconfirmedUploads.clear();
       this.retryAt = 0;
       this.nextRestoreAt = 0;
       this.restoreComplete = false;
@@ -279,7 +282,11 @@ export class AccountHistorySyncService implements OnDestroy {
     const backlog = this.scanPrepared ? this.scans.some(scan => !scan.complete)
       : this.restoreComplete && !this.auth.isFirstUseOfNewAccount?.();
     if (!live && !backlog) return;
-    const delay = Math.max(live ? 750 : 5000, this.retryAt - Date.now());
+    const now = Date.now();
+    const nextCopyAt = live
+      ? Math.min(...[...this.queued.keys()].map(id => this.unconfirmedUploads.get(id)?.retryAt ?? 0))
+      : 0;
+    const delay = Math.max(live ? 750 : 5000, nextCopyAt - now, this.retryAt - now);
     this.captureTimer = window.setTimeout(() => {
       this.captureTimer = null;
       if (scope === this.currentScope()) void this.pump();
@@ -296,7 +303,8 @@ export class AccountHistorySyncService implements OnDestroy {
     const delivery=['ratchet-delivery','ratchet-archive-delivery'].includes(message.payload?.type);
     const candidate=delivery?{...message,conversationId:message.conversationId.replace(/^ratchet-receipt:/,''),payload:message.payload['content'] as ChatPayload}:message;
     if(!candidate||candidate.status==='sending'||/^local[-_]/.test(candidate.id)||candidate.payload?.['__nivraOutbox']!==undefined||candidate.decryptError||candidate.deleteAfterRead||!candidate.payload||typeof candidate.payload!=='object'||typeof candidate.payload.type!=='string'||candidate.payload.type==='view-once-opened'||candidate.payload.type==='system'||
-      !/^[a-zA-Z0-9_-]{1,64}$/.test(candidate.id)||!candidate.senderUserId||candidate.conversationId.includes(':')||candidate.expiresAt&&Date.parse(candidate.expiresAt)<=Date.now())return null;
+      !/^[a-zA-Z0-9_-]{1,64}$/.test(candidate.id)||!candidate.senderUserId||candidate.conversationId.includes(':')||
+      candidate.expiresAt != null && !(Date.parse(candidate.expiresAt) > Date.now()))return null;
     return candidate;
   }
   async pump():Promise<void>{
@@ -369,7 +377,10 @@ export class AccountHistorySyncService implements OnDestroy {
       // Older API versions and offline dependencies keep P2P/history recovery intact; never declare success.
       if(!this.destroyed&&scope===this.currentScope()&&this.auth.session()&&!this.lock.isContentLocked()){
         const status=(error as {status?:number})?.status;
-        this.state.set('unavailable');this.retryAt=Date.now()+(status===404||status===429?MINUTE:15000);
+        const moreGaps = error instanceof UnreadableArchiveRows
+          && [...this.recentRemoteIds].some(id => !this.retriedRemoteIds.has(id));
+        this.state.set('unavailable');
+        this.retryAt = Date.now() + (status === 404 || status === 429 ? MINUTE : moreGaps ? REALTIME_RESTORE_INTERVAL : 15_000);
         if (this.recentRemoteIds.size) this.remoteRestoreRequested = true;
       }
     }finally{
@@ -380,8 +391,25 @@ export class AccountHistorySyncService implements OnDestroy {
       }
     }
   }
+  private dropQueuedCopy(id: string): void {
+    this.queued.delete(id);
+    this.unconfirmedUploads.delete(id);
+  }
+
+  // A partial acknowledgement is not evidence that all sibling envelopes
+  // reached storage. Retry just the omitted IDs, rechecking authorization.
+  // Keep this queue bounded and never remove the original local message.
+  private deferUnconfirmed(id: string, guard: () => boolean): void {
+    const attempts = this.unconfirmedUploads.get(id)?.attempts ?? 0;
+    if (attempts >= UNCONFIRMED_UPLOAD_DELAYS.length || !this.queued.has(id) || !guard()) {
+      this.dropQueuedCopy(id);
+      return;
+    }
+    this.unconfirmedUploads.set(id, {attempts: attempts + 1, retryAt: Date.now() + UNCONFIRMED_UPLOAD_DELAYS[attempts], guard});
+  }
+
   private remember(id:string):void{
-    this.uploaded.add(id);this.queued.delete(id);
+    this.uploaded.add(id);this.dropQueuedCopy(id);
     this.recentRemoteIds.delete(id);
     this.retriedRemoteIds.delete(id);
     while(this.uploaded.size>10000)this.uploaded.delete(this.uploaded.keys().next().value!);
@@ -431,10 +459,28 @@ export class AccountHistorySyncService implements OnDestroy {
       // received during the GET also renews the retry for that specific ID.
       // Verified rows were already removed by remember(). Retry other misses
       // once on a later turn, never on another page of the same snapshot.
-      if (recentOk) for (const id of recentIds) {
-        if (!this.recentRemoteIds.has(id) || page.messages.some(row => row.messageId === id)) continue;
+      for (const id of recentIds) {
+        if (!this.recentRemoteIds.has(id) || page.messages.some(row => row.messageId === id)
+            || recent.some(row => row.messageId === id)) continue;
         if (this.retriedRemoteIds.delete(id)) this.recentRemoteIds.delete(id);
         else this.retriedRemoteIds.add(id);
+      }
+      if (!pageOk || !recentOk) {
+        // A failed signature or unreadable merge is not an empty lookup.
+        // Keep the exact IDs pending, but rotate them behind other gaps.
+        // Otherwise the same eight bad copies starve every older chat when
+        // the durable cursor is already at the end of the archive.
+        const failed = recentIds.filter(id => this.recentRemoteIds.has(id)
+          && (recent.some(row => row.messageId === id) || page.messages.some(row => row.messageId === id)));
+        if (failed.length) {
+          const remaining = [...this.recentRemoteIds];
+          this.recentRemoteIds.clear();
+          for (const id of failed) {
+            this.retriedRemoteIds.add(id);
+            this.recentRemoteIds.add(id);
+          }
+          for (const id of remaining) this.recentRemoteIds.add(id);
+        }
       }
       if (!pageOk || !recentOk || blockedAfter !== undefined) {
         blockedAfter ??= cursor;
@@ -474,7 +520,7 @@ export class AccountHistorySyncService implements OnDestroy {
       for (const message of messages) {
         // mergeArchiveMessages emits messagesStored$ before the readback.
         // Do not echo a failed local merge as a successful new upload.
-        if (unavailable.has(message.id)) this.queued.delete(message.id);
+        if (unavailable.has(message.id)) this.dropQueuedCopy(message.id);
         else this.remember(message.id);
       }
       // Opening the remote envelope alone does not prove the local copy
@@ -485,15 +531,16 @@ export class AccountHistorySyncService implements OnDestroy {
   }
 
   // Older local records can lack the client ID or sender device. The server
-  // rejects a signed envelope with a guessed ID. Resolve only these records,
-  // without using the response as a source of plaintext or changing local data.
-  private async completeArchiveMetadata(batch: ChatMessageVm[], owner: SyncOwner): Promise<ChatMessageVm[]> {
-    const legacy = batch.filter(row => !row.senderDeviceId || !row.clientMessageId || row.clientMessageId === row.id);
-    if (!legacy.length) return batch;
-    const guards = new Map(legacy.map(row => [row.id,
-      this.history.messageWriteGuard(owner.userId, row.conversationId, row.id)]));
+  // rejects a signed envelope with a guessed ID. Check these and unconfirmed
+  // uploads without using the response as a source of plaintext.
+  private async completeArchiveMetadata(batch: ChatMessageVm[], owner: SyncOwner,
+    guards: ReadonlyMap<string, () => boolean>): Promise<ChatMessageVm[]> {
+    const verify = batch.filter(row => this.unconfirmedUploads.has(row.id)
+      || !row.senderDeviceId || !row.clientMessageId || row.clientMessageId === row.id);
+    if (!verify.length) return batch;
+    const checking = new Set(verify.map(row => row.id));
     const response = await firstValueFrom(this.api.post<MessageHistoryRecoveryResponse>(
-      '/messages/history-recovery', { messageIds: legacy.map(row => row.id) }
+      '/messages/history-recovery', { messageIds: verify.map(row => row.id) }
     ).pipe(timeout(this.network.readTimeoutMs())));
     owner.assert();
     const allowed = new Map(response.messages.map(row => [row.id, row]));
@@ -501,17 +548,23 @@ export class AccountHistorySyncService implements OnDestroy {
       row && typeof row === 'object' && 'messageId' in row ? row.messageId : null));
     const result: ChatMessageVm[] = [];
     for (const row of batch) {
-      const guard = guards.get(row.id);
-      if (!guard) { result.push(row); continue; }
+      if (!checking.has(row.id)) { result.push(row); continue; }
+      const guard = guards.get(row.id)!;
       const server = allowed.get(row.id);
+      if (!server && guard() && !deleted.has(row.id)) {
+        // An incomplete lookup can be transient. Never seal or submit this
+        // row until its metadata and permission have been confirmed.
+        this.deferUnconfirmed(row.id, guard);
+        continue;
+      }
       if (!guard() || deleted.has(row.id) || !server || !server.clientMessageId || !server.senderDeviceId
           || server.conversationId !== row.conversationId || server.senderUserId !== row.senderUserId
           || row.senderDeviceId && server.senderDeviceId !== row.senderDeviceId
           || row.clientMessageId && row.clientMessageId !== row.id && row.clientMessageId !== server.clientMessageId
           || Date.parse(server.serverReceivedAt) !== Date.parse(row.at) || server.deleteAfterRead
-          || server.expiresAt && !(Date.parse(server.expiresAt) > Date.now())) {
+          || server.expiresAt != null && !(Date.parse(server.expiresAt) > Date.now())) {
         // No permission to archive this record. Never delete the stored row.
-        this.queued.delete(row.id);
+        this.dropQueuedCopy(row.id);
         continue;
       }
       result.push({ ...row, clientMessageId: server.clientMessageId, senderDeviceId: server.senderDeviceId });
@@ -537,7 +590,9 @@ export class AccountHistorySyncService implements OnDestroy {
       this.scans=scans;this.scanPrepared=true;this.scanAt=Date.now();
     }
     for(let turn=0;turn<MAX_PAGES_PER_TURN;turn++){
-      let messages=[...this.queued.values()].filter(message=>!this.uploaded.has(message.id)).slice(0,PAGE_SIZE);
+      const now = Date.now();
+      let messages = [...this.queued.values()].filter(message => !this.uploaded.has(message.id)
+        && (this.unconfirmedUploads.get(message.id)?.retryAt ?? 0) <= now).slice(0, PAGE_SIZE);
       if(!messages.length){
         if (!includeScan || !this.scanPrepared) return;
         const scan=this.scans.find(value=>!value.complete);if(!scan)return;
@@ -548,26 +603,40 @@ export class AccountHistorySyncService implements OnDestroy {
         const all=[...byId.values()].sort((a,b)=>(a.at<b.at?-1:a.at>b.at?1:0)||(a.id<b.id?-1:a.id>b.id?1:0)).slice(-PAGE_SIZE);
         if(!all.length){scan.complete=true;continue;}
         const first=all[0];scan.before=first.at;scan.beforeId=first.id;
-        messages=all.map(message=>this.normalized(message)).filter((message):message is ChatMessageVm=>!!message&&!this.uploaded.has(message.id));
+        messages=all.map(message=>this.normalized(message)).filter((message):message is ChatMessageVm=>
+          !!message && !this.uploaded.has(message.id) && !this.queued.has(message.id));
       }
       if(!messages.length)continue;
       for(const message of messages)this.queued.set(message.id,message);
-      messages = await this.completeArchiveMetadata(messages, owner);
+      // A local deletion during the retry delay must invalidate the original
+      // permission check, even if the other API still returns the old row.
+      const guards = new Map(messages.map(row => [row.id, this.unconfirmedUploads.get(row.id)?.guard
+        ?? this.history.messageWriteGuard(owner.userId, row.conversationId, row.id)]));
+      const retained = (id: string) => {
+        if (guards.get(id)?.()) return true;
+        this.dropQueuedCopy(id);
+        return false;
+      };
+      messages = await this.completeArchiveMetadata(messages.filter(row => retained(row.id)), owner, guards);
       owner.assert();
-      const envelopes:AccountHistoryEnvelope[]=[];
+      const sealed:AccountHistoryEnvelope[]=[];
       for(const message of messages){
-        try{envelopes.push(await this.identity.sealHistory(message));owner.assert();}
+        try{sealed.push(await this.identity.sealHistory(message));owner.assert();}
         catch(error){
           owner.assert();
           if(!(error instanceof AccountHistoryUnsupportedMessage))throw error;
-          this.queued.delete(message.id);
+          this.dropQueuedCopy(message.id);
         }
       }
+      const envelopes = sealed.filter(row => retained(row.messageId));
       if(!envelopes.length)continue;
       const response=await firstValueFrom(this.api.post<{accepted:string[]}>('/account/history-sync',{messages:envelopes}).pipe(timeout(this.network.readTimeoutMs())));owner.assert();
       if(!response||!Array.isArray(response.accepted)||response.accepted.some(id=>!envelopes.some(envelope=>envelope.messageId===id)))throw Error('Confirmación de historial inválida.');
-      for(const envelope of envelopes)this.queued.delete(envelope.messageId);
-      for(const id of response.accepted)this.remember(id);
+      const accepted = new Set(response.accepted);
+      for (const envelope of envelopes) {
+        if (accepted.has(envelope.messageId)) this.remember(envelope.messageId);
+        else this.deferUnconfirmed(envelope.messageId, guards.get(envelope.messageId)!);
+      }
     }
   }
 }

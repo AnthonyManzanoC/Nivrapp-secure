@@ -125,7 +125,7 @@ export class HistoryArchiveService implements OnDestroy {
       const records = [...byId.values()].sort(order).slice(-8);
       if (!records.length) { cursor = { chat: cursor.chat + 1 }; continue; }
       const first = records[0], after = { chat: cursor.chat, before: first.at, beforeId: first.id };
-      const messages = records.filter(message => !message.decryptError && !message.deleteAfterRead && (!message.expiresAt || Date.parse(message.expiresAt) > Date.now()) &&
+      const messages = records.filter(message => !message.decryptError && !message.deleteAfterRead && (message.expiresAt == null || Date.parse(message.expiresAt) > Date.now()) &&
         message.payload && message.payload.type !== 'view-once-opened' && /^[a-zA-Z0-9_-]{1,64}$/.test(message.id));
       const text = JSON.stringify(messages);
       if (text.length > 16 * 1024 * 1024) throw Error('El bloque de historial excede el límite local.');
@@ -243,7 +243,14 @@ export class HistoryArchiveService implements OnDestroy {
         if (source === 'account') unverified.add(candidate.id);
         continue;
       }
-      if (server.deleteAfterRead || server.expiresAt && Date.parse(server.expiresAt) <= Date.now()) continue;
+      if (server.deleteAfterRead || candidate.expiresAt != null && !(Date.parse(candidate.expiresAt) > Date.now())) continue;
+      // An invalid expiry must not turn a temporary message into a permanent
+      // local record. Retry the account page with fresh server metadata.
+      if (server.expiresAt != null && !Number.isFinite(Date.parse(server.expiresAt))) {
+        if (source === 'account') unverified.add(candidate.id);
+        continue;
+      }
+      if (server.expiresAt != null && Date.parse(server.expiresAt) <= Date.now()) continue;
       if (candidate.decryptError || candidate.deleteAfterRead || candidate.payload.type === 'view-once-opened'
           || candidate.payload.type === 'system' || candidate.status === 'sending' || /^local[-_]/.test(candidate.id)
           || candidate.payload['__nivraOutbox'] !== undefined) continue;

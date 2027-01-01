@@ -6,7 +6,7 @@
         <div [style.--tab-index]="tabPaths.indexOf(currentTab())"></div>
       </div>
       <a class="rail-brand" routerLink="/app/chats" aria-label="Nivra" title="Nivra">
-        <img class="rail-logo" src="assets/brand/nivra-mark.svg" alt="">
+        <img class="rail-logo" [src]="'assets/brand/launcher-' + launcherIcon() + '.svg'" width="38" height="38" alt="">
         <span>nivra</span>
       </a>
       @if (collapsibleRail) {

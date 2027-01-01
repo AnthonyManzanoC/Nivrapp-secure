@@ -1,6 +1,6 @@
 <div class="search-field" role="search">
   <ion-icon name="search-outline" aria-hidden="true" />
-  <input #searchInput type="search" autocomplete="off" spellcheck="false" maxlength="100"
+  <input #searchInput type="search" enterkeyhint="search" autocomplete="off" spellcheck="false" maxlength="100"
     [attr.aria-label]="'ACCOUNT.SEARCH_SETTINGS' | translate:'Buscar en ajustes'"
     [placeholder]="'ACCOUNT.SEARCH_SETTINGS' | translate:'Buscar en ajustes'"
     [value]="query()" (input)="query.set(searchInput.value)" (keydown.enter)="openFirst($event)"
@@ -13,25 +13,24 @@
   }
 </div>
 @if (searching()) {
-  <p class="search-summary" role="status" aria-live="polite">{{ results().length }} · {{ 'ACCOUNT.SETTINGS_FOUND' | translate:'ajustes encontrados' }}</p>
-  <div class="search-results">
-    @for (section of results(); track section.id) {
-      <button class="search-result" type="button" [attr.aria-controls]="section.id" (click)="openSection.emit(section.id)">
-        <ion-icon [name]="section.icon" aria-hidden="true" />
-        <span>{{ section.labelKey | translate:section.label }}</span>
-        <ion-icon class="arrow" name="chevron-forward-outline" aria-hidden="true" />
-      </button>
-    } @empty {
-      <p class="search-empty">{{ 'ACCOUNT.SEARCH_EMPTY' | translate:'Prueba con otra palabra, como foto, privacidad o notificaciones.' }}</p>
-    }
-  </div>
-} @else {
-  <nav [attr.aria-label]="'ACCOUNT.SECTIONS' | translate:'Secciones de cuenta'">
-    @for (section of sections; track section.id) {
-      <button type="button" [attr.aria-controls]="section.id" (click)="openSection.emit(section.id)">
-        <ion-icon [name]="section.icon" aria-hidden="true" />
-        <span>{{ section.labelKey | translate:section.label }}</span>
-      </button>
-    }
-  </nav>
+  <p class="search-summary" role="status">{{ results().length }} · {{ 'ACCOUNT.SETTINGS_FOUND' | translate:'ajustes encontrados' }}</p>
 }
+<nav [attr.aria-label]="'ACCOUNT.SECTIONS' | translate:'Secciones de cuenta'">
+  @for (group of groups(); track $index) {
+    <div class="settings-group">
+      @for (section of group; track section.id) {
+        <button class="setting" type="button" [class.search-result]="searching()"
+          [attr.data-section]="section.id" [attr.aria-controls]="section.id" (click)="openSection.emit(section.id)">
+          <ion-icon class="setting-icon" [name]="section.icon" aria-hidden="true" />
+          <span>
+            <strong>{{ section.labelKey | translate:section.label }}</strong>
+            <small>{{ section.hintKey | translate:section.hint }}</small>
+          </span>
+          <ion-icon class="arrow" name="chevron-forward-outline" aria-hidden="true" />
+        </button>
+      } @empty {
+        <p class="search-empty">{{ 'ACCOUNT.SEARCH_EMPTY' | translate:'Prueba con otra palabra, como foto, privacidad o notificaciones.' }}</p>
+      }
+    </div>
+  }
+</nav>

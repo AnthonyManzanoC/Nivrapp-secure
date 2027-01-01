@@ -85,6 +85,7 @@ const CALL_RECOVERY_HINT_KEY = 'nivra.callRecoveryHint';
 const TERMINAL_CALL_STATUSES = new Set(['Ended', 'Rejected', 'Cancelled', 'Canceled', 'Missed', 'Busy', 'Failed']);
 const isTerminalCall = (call: CallSession): boolean => Boolean(call.endedAt) || TERMINAL_CALL_STATUSES.has(call.status);
 const MAX_ICE_RESTART_ATTEMPTS = 3;
+const DIRECT_SIGNAL_TYPES = new Set(['accepted', 'ice-restart-request', 'renegotiate-request', 'offer', 'answer', 'ice']);
 const MAX_PENDING_ICE_CANDIDATES = 128;
 const CALL_SIGNAL_POLL_MS = 1_500;
 const ICE_CONFIG_MAX_AGE_MS = 4 * 60_000;
@@ -189,7 +190,7 @@ export class CallsService implements OnDestroy {
   private readonly acceptedPeerInFlight = new Map<string, Promise<void>>();
   private rejoinInFlight: { key: string; promise: Promise<void> } | null = null;
   private relayTimer: number | null = null;
-  private relayInFlight = false;
+  private relayRequested = false;
   private hadDirectConnection = false;
   readonly optimizingConnection = signal(false);
   private groupMigrationCallId: string | null = null;
@@ -1066,7 +1067,13 @@ export class CallsService implements OnDestroy {
       this.setConnectingPhase(true);
       this.error.set('');
       try {
-        await this.connectLiveKitRoom(call, true);
+        // A failed first handoff retains the direct captures and peer. Retry
+        // the handoff itself so success retires the old transport as well.
+        if (this.isDirectRelay(call) && this.peers.size && !this.liveKitRoom) {
+          await this.migrateDirectCallToGroupRoom(call);
+        } else {
+          await this.connectLiveKitRoom(call, true);
+        }
       } catch (error) {
         if (!sameCall() || this.reconcileHealthyConnection(call)) return;
         this.phase.set('failed');
@@ -1509,9 +1516,9 @@ export class CallsService implements OnDestroy {
     room.on(this.livekit!.RoomEvent.LocalTrackPublished, reconcileLocalPublication);
     room.on(this.livekit!.RoomEvent.LocalTrackUnpublished, reconcileLocalPublication);
     const reconcilePublication = () => {
-      if (!isCurrentRoom()) return;
+      if (!isMediaReady()) return;
       this.syncLiveKitLocalTracks();
-      if (isMediaReady()) this.refreshLiveKitRemoteStreams();
+      this.refreshLiveKitRemoteStreams();
     };
     room.on(this.livekit!.RoomEvent.TrackMuted, reconcilePublication);
     room.on(this.livekit!.RoomEvent.TrackUnmuted, reconcilePublication);
@@ -1542,7 +1549,9 @@ export class CallsService implements OnDestroy {
       if (!isCurrentRoom()) return;
       await this.publishLiveKitLocalMedia(room, call, preserveMediaIntent);
       if (!isCurrentRoom()) return;
-      if (!room.isE2EEEnabled || room.state === 'disconnected') throw new Error('No se pudo mantener la conexión cifrada con la sala.');
+      if (!room.isE2EEEnabled || room.state === 'disconnected' || (this.groupMigrationPromise && room.state !== 'connected')) {
+        throw new Error('No se pudo mantener la conexión cifrada con la sala.');
+      }
       this.readyLiveKitRoom = room;
       this.games.transport.attachRoom(room);
       this.syncLiveKitLocalTracks();
@@ -2043,14 +2052,10 @@ export class CallsService implements OnDestroy {
     if (this.isDirectRelay(updated) && !this.isDirectRelay(current) && this.phase() !== 'ringing') {
       this.clearRelayTimer();
       this.clearConnectionWatchdog();
-      this.optimizingConnection.set(true);
       this.setConnectingPhase(true);
-      const stillCurrent = this.currentCallGuard(updated);
       // Keep the fallback poll running: if SignalR is down it delivers the
       // encrypted media-key exchange needed by connectLiveKitRoom itself.
-      void this.migrateDirectCallToGroupRoom(updated).finally(() => {
-        if (stillCurrent()) this.optimizingConnection.set(false);
-      });
+      void this.migrateDirectCallToGroupRoom(updated);
     } else if (!wasGroupCall && this.isGroupCall(updated) && this.phase() !== 'ringing') {
       this.finishAwaitingVideoResponse();
       this.mediaUpgradeRequested.set(false);
@@ -2074,6 +2079,7 @@ export class CallsService implements OnDestroy {
     const previousRemoteStreams = this.remoteStreams();
     const previousRemoteTracks = Object.values(previousRemoteStreams).flatMap((stream) => stream.getTracks());
     this.groupMigrationCallId = call.id;
+    if (this.isDirectRelay(call)) this.optimizingConnection.set(true);
     this.setConnectingPhase();
     this.groupMigrationPromise = (async () => {
       try {
@@ -2084,6 +2090,7 @@ export class CallsService implements OnDestroy {
         }
 
         this.closePeerConnections();
+        this.stopPendingRemoteMedia();
         const activeTrackIds = new Set([
           ...(this.localStream()?.getTracks() ?? []),
           ...Object.values(this.remoteStreams()).flatMap((stream) => stream.getTracks()),
@@ -2125,6 +2132,7 @@ export class CallsService implements OnDestroy {
         this.error.set(error instanceof Error ? error.message : 'No se pudo preparar la sala grupal.');
       } finally {
         if (isCurrent()) {
+          this.optimizingConnection.set(false);
           this.groupMigrationCallId = null;
           this.groupMigrationPromise = null;
         }
@@ -2250,7 +2258,7 @@ export class CallsService implements OnDestroy {
 
   private scheduleDirectRelay(failed = false): void {
     const call = this.activeCall();
-    if (!call || !this.canRequestRelay(call) || this.relayInFlight || this.phase() !== 'connecting') return;
+    if (!call || !this.canRequestRelay(call) || this.relayRequested || this.phase() !== 'connecting') return;
     const immediately = failed && !this.hadDirectConnection;
     if (this.relayTimer !== null && !immediately) return;
     this.clearRelayTimer();
@@ -2270,9 +2278,11 @@ export class CallsService implements OnDestroy {
   }
 
   private async requestDirectRelay(call: CallSession): Promise<void> {
-    if (this.relayInFlight || !this.canRequestRelay(call)) return;
+    if (this.relayRequested || !this.canRequestRelay(call)) return;
     const current = this.currentCallGuard(call);
-    this.relayInFlight = true;
+    // A lost response can still mean the server committed the switch.
+    // Resolve it from call updates instead of posting a second upgrade.
+    this.relayRequested = true;
     try {
       const updated = await firstValueFrom(this.api.post<CallSession>(
         `/calls/${encodeURIComponent(call.id)}/upgrade-to-livekit`,
@@ -2282,8 +2292,6 @@ export class CallsService implements OnDestroy {
     } catch {
       // Continue existing direct recovery. The next state poll also covers a
       // committed switch whose response was lost on the previous network.
-    } finally {
-      if (current()) this.relayInFlight = false;
     }
   }
 
@@ -2874,7 +2882,7 @@ export class CallsService implements OnDestroy {
       }
       return;
     }
-    if (['accepted', 'ice-restart-request', 'renegotiate-request', 'offer', 'answer', 'ice'].includes(signalType)) {
+    if (DIRECT_SIGNAL_TYPES.has(signalType)) {
       if (signalType === 'accepted' && !this.usesRoomTransport(call)) {
         await this.handleAcceptedCallPeer(call, signal.fromUserId);
       } else if (!this.usesRoomTransport(call) && this.phase() !== 'ringing') {
@@ -3153,7 +3161,7 @@ export class CallsService implements OnDestroy {
       return;
     }
     const callCurrent = this.currentCallGuard(call);
-    const isCurrent = () => callCurrent() && this.peers.get(userId) === peer;
+    const isCurrent = () => callCurrent() && !this.usesRoomTransport(this.activeCall()) && this.peers.get(userId) === peer;
     peer.makingOffer = true;
     try {
       // Unified Plan uses transceiver directions. The legacy
@@ -3279,8 +3287,10 @@ export class CallsService implements OnDestroy {
     const peer = this.peers.get(userId);
     if (!peer || peer.connection !== connection || peer.disconnectTimer !== null) return;
     const call = this.activeCall();
-    if (call && this.hadDirectConnection && this.canRequestRelay(call) && !this.relayTimer) {
-      void this.restartIceForPeer(userId);
+    if (call && this.hadDirectConnection && this.canRequestRelay(call)) {
+      // Browsers fire both connection and ICE disconnect events. A second
+      // timer here would roll back the restart offer just before its deadline.
+      if (this.relayTimer === null) void this.restartIceForPeer(userId);
       return;
     }
     peer.disconnectTimer = window.setTimeout(() => {
@@ -3292,7 +3302,7 @@ export class CallsService implements OnDestroy {
     }, 4_000);
   }
 
-  private async restartIceForPeer(userId: string, requestedByPeer = false): Promise<void> {
+  private async restartIceForPeer(userId: string, forceRestart = false): Promise<void> {
     const call = this.activeCall();
     const peer = this.peers.get(userId);
     if (!call || this.usesRoomTransport(call) || !peer || peer.iceRestartInFlight ||
@@ -3301,7 +3311,7 @@ export class CallsService implements OnDestroy {
     }
     const connection = peer.connection;
     const healthy = this.peerConnectionLooksConnected(connection);
-    if (healthy && !requestedByPeer) {
+    if (healthy && !forceRestart) {
       this.reconcileHealthyConnection(call);
       return;
     }
@@ -3336,7 +3346,7 @@ export class CallsService implements OnDestroy {
         // Discard its pending description before generating fresh ICE candidates.
         if (connection.signalingState === 'have-local-offer') {
           await connection.setLocalDescription({ type: 'rollback' });
-          if (!isCurrent() || !requestedByPeer && this.reconcileHealthyConnection(call)) return;
+          if (!isCurrent() || !forceRestart && this.reconcileHealthyConnection(call)) return;
         }
         await this.createAndSendOffer(userId, true);
       } else {
@@ -3591,7 +3601,8 @@ export class CallsService implements OnDestroy {
     const scope = this.callAccountScope();
     const generation = this.callGeneration;
     const isCurrent = () => scope === this.callAccountScope() && generation === this.callGeneration
-      && (signalType === 'left' || this.activeCall()?.id === call.id);
+      && (signalType === 'left' || this.activeCall()?.id === call.id)
+      && (!DIRECT_SIGNAL_TYPES.has(signalType) || !this.usesRoomTransport(this.activeCall()));
     if (!isCurrent()) return null;
     // A cold answer may select a newly linked device. Send the negotiation
     // to that installation, even if our earlier snapshot predates the claim.
@@ -3949,6 +3960,13 @@ export class CallsService implements OnDestroy {
         return;
       }
       for (const peer of this.peers.values()) peer.iceRestartAttempts = 0;
+      // NetworkInformation can report Wi-Fi -> cellular before the browser
+      // reports ICE loss. Start one fresh offer even if the old path still
+      // looks connected. Only an actual loss should start the relay timer.
+      if (this.hadDirectConnection && this.phase() === 'connected' && this.peers.size) {
+        await Promise.all([...this.peers.keys()].map(userId => this.restartIceForPeer(userId, true)));
+        return;
+      }
     }
     await this.retryConnection(false);
   }
@@ -4214,7 +4232,7 @@ export class CallsService implements OnDestroy {
     this.stopSignalPolling();
     this.clearRelayTimer();
     this.hadDirectConnection = false;
-    this.relayInFlight = false;
+    this.relayRequested = false;
     this.optimizingConnection.set(false);
     this.groupMigrationCallId = null;
     this.groupMigrationPromise = null;

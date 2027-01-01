@@ -14,6 +14,11 @@ public static partial class EndpointExtensions
         HttpContext http, INivraStore store, NivraDbContext db, TimeProvider clock,
         IHubContext<NivraHub> hub, CancellationToken ct) => CallCoordination.RunAsync<IResult>(db, async () =>
     {
+        // Reject an existing block without taking a write lock. The second check
+        // inside the transaction must stay to cover a concurrent block on another node.
+        if (await ContactBlockPolicy.BetweenAsync(db, owner, peer, ct))
+            return Error("communication_unavailable", "No se puede abrir este chat.", StatusCodes.Status403Forbidden);
+
         // Both directions and all replicas share the same lock as direct sends and blocks.
         await using var transaction = await CallCoordination.LockAsync(db, ContactBlockPolicy.LockKey(owner, peer), ct);
         if (await ContactBlockPolicy.BetweenAsync(db, owner, peer, ct))

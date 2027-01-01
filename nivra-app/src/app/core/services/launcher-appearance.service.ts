@@ -74,6 +74,7 @@ export class LauncherAppearanceService {
   private destroyed = false;
   private confirmed: AccountAppearance | null = null;
   private physicalIcon: LauncherIconId | null = null;
+  private browserAppearance: AccountAppearance | null = null;
   private applyTask: Promise<unknown> = Promise.resolve();
   private refreshInFlight: { epoch: number; promise: Promise<void> } | null = null;
   private writing = false;
@@ -280,7 +281,10 @@ export class LauncherAppearanceService {
     this.account.set(accountId);
     this.confirmed = this.readCache(accountId);
     this.revision.set(this.confirmed?.revision ?? null);
-    this.selected.set('original');
+    // On the web, the account's validated cache can render immediately.
+    // Native launchers still have to confirm that the icon was applied.
+    const cached = this.runtime.platform === 'web' ? this.confirmed : null;
+    this.selected.set(cached?.icon ?? 'original');
     this.available.set(false);
     this.synced.set(false);
     this.error.set(null);
@@ -288,7 +292,7 @@ export class LauncherAppearanceService {
     this.writing = false;
     this.refreshRequested = false;
     this.refreshInFlight = null;
-    this.applyBrowserMetadata('original', 0);
+    this.applyBrowserMetadata(this.selected(), cached?.revision ?? 0);
     return true;
   }
 
@@ -312,12 +316,13 @@ export class LauncherAppearanceService {
   }
 
   private applyBrowserMetadata(icon: LauncherIconId, revision: number): void {
+    if (this.browserAppearance?.icon === icon && this.browserAppearance.revision === revision) return;
     // Include the server revision in each browser-visible URL. The icon files
     // remain bundled and allowlisted; the query only prompts icon/manifest
     // caches to observe an account change promptly.
     const version = `?v=${revision}`;
     const href = new URL(`assets/brand/launcher-${icon}.png${version}`, this.document.baseURI).href;
-    let icons = Array.from(this.document.head.querySelectorAll<HTMLLinkElement>('link[rel="icon"]'));
+    let icons = Array.from(this.document.head.querySelectorAll<HTMLLinkElement>('link[rel~="icon"]'));
     if (!icons.length) {
       const link = this.document.createElement('link'); link.rel = 'icon'; this.document.head.append(link); icons = [link];
     }
@@ -348,6 +353,7 @@ export class LauncherAppearanceService {
       // HTTP caches from pinning the previous account selection.
       manifest.href = new URL(`assets/brand/manifest-${icon}.webmanifest${version}`, this.document.baseURI).href;
     }
+    this.browserAppearance = { icon, revision };
   }
 
   private async withTimeout(work: () => Promise<unknown>): Promise<unknown> {

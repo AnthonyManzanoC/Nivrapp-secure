@@ -42,6 +42,16 @@ describe('realtime failover and authenticated event scope', () => {
     expect(connection.start).toHaveBeenCalledTimes(1);
     expect(service.connected()).toBeTrue();
   }));
+  it('confirms recovery of a reconnected hub only for the active session', async () => {
+    await service.connect();
+    const reconnected = connection.onreconnected.calls.mostRecent().args[0];
+    pool.reportSuccess.calls.reset();
+    reconnected();
+    expect(pool.reportSuccess).toHaveBeenCalledOnceWith(selected + '/hubs/realtime');
+    auth.sessionGeneration.set(1);
+    reconnected();
+    expect(pool.reportSuccess).toHaveBeenCalledTimes(1);
+  });
   it('does not schedule authentication retries for revoked sessions', fakeAsync(() => {
     auth.ensureFreshSession = jasmine.createSpy().and.resolveTo(false);
     auth.lastRefreshFailedPermanently = () => true;

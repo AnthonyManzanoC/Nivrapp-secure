@@ -10,6 +10,7 @@ import { SignalrService } from '../../core/services/signalr.service';
 import { UnreadTabService } from '../../core/services/unread-tab.service';
 import { ClientCompatibilityService } from '../../core/services/client-compatibility.service';
 import { AppLockService } from '../../core/services/app-lock.service';
+import { LauncherAppearanceService, LauncherIconId } from '../../core/services/launcher-appearance.service';
 import { NivraApiService } from '../../core/services/nivra-api.service';
 import { TranslateService } from '../../core/services/translate.service';
 
@@ -18,11 +19,13 @@ describe('collapsible desktop navigation', () => {
   let previous: string | null;
   let fixture: ComponentFixture<ShellPage> | undefined;
   let native: jasmine.Spy;
+  const icon = signal<LauncherIconId>('original');
 
   beforeEach(async () => {
     previous = localStorage.getItem(key);
     localStorage.removeItem(key);
     native = spyOn(Capacitor, 'isNativePlatform').and.returnValue(false);
+    icon.set('original');
     await TestBed.configureTestingModule({ imports: [ShellPage], providers: [
       provideRouter([]),
       { provide: DeviceAuthorityService, useValue: { authority: signal(null) } },
@@ -32,6 +35,7 @@ describe('collapsible desktop navigation', () => {
       { provide: UnreadTabService, useValue: { unreadChats: signal(2) } },
       { provide: ClientCompatibilityService, useValue: { check: async () => {}, updateRequired: signal(false) } },
       { provide: AppLockService, useValue: { isContentLocked: signal(false) } },
+      { provide: LauncherAppearanceService, useValue: { current: icon } },
       { provide: NivraApiService, useValue: { baseUrl: 'https://fixture.invalid' } },
       { provide: TranslateService, useValue: { instant: (_key: string, fallback: string) => fallback, currentLanguage: signal('es') } },
     ] }).compileComponents();
@@ -59,6 +63,45 @@ describe('collapsible desktop navigation', () => {
     expect(page.querySelectorAll('a.nav-btn').length).toBe(5);
     expect(page.querySelector('a.nav-btn[href="/app/chats"]')?.getAttribute('aria-label')).toContain('2 chats sin leer');
     expect(localStorage.getItem(key)).toBeNull();
+  });
+
+  it('keeps the light sidebar white and the selected destination mint at both desktop widths', () => {
+    // Karma's iframe can be narrower than the desktop breakpoint in headless Chrome.
+    const frame = window.frameElement as HTMLIFrameElement | null;
+    const previousWidth = frame?.style.width ?? '';
+    const wasLight = document.body.classList.contains('nivra-light-theme');
+    if (frame) frame.style.width = '1280px';
+    document.body.classList.add('nivra-light-theme');
+    try {
+      if (!window.matchMedia('(min-width: 769px)').matches) pending('Requires a desktop viewport');
+      fixture = TestBed.createComponent(ShellPage);
+      fixture.componentInstance.currentTab.set('/app/chats');
+      for (const expanded of [false, true]) {
+        fixture.componentInstance.railExpanded.set(expanded);
+        fixture.detectChanges();
+        const rail: HTMLElement = fixture.nativeElement.querySelector('.rail');
+        const selected = getComputedStyle(rail.querySelector('.nav-btn.active')!);
+        expect(getComputedStyle(rail).backgroundColor).toBe('rgb(255, 255, 255)');
+        expect(selected.backgroundColor).toBe('rgb(183, 238, 212)');
+        expect(selected.color).toBe('rgb(9, 62, 49)');
+      }
+    } finally {
+      document.body.classList.toggle('nivra-light-theme', wasLight);
+      if (frame) frame.style.width = previousWidth;
+    }
+  });
+
+  it('tracks the effective account icon in both rail layouts without recreating the shell', () => {
+    const shell = render();
+    const logo: HTMLImageElement = shell.nativeElement.querySelector('.rail-logo');
+    expect(logo.getAttribute('src')).toBe('assets/brand/launcher-original.svg');
+    icon.set('emerald');
+    shell.detectChanges();
+    expect(logo.getAttribute('src')).toBe('assets/brand/launcher-emerald.svg');
+    shell.componentInstance.toggleRail();
+    icon.set('ivory');
+    shell.detectChanges();
+    expect(logo.getAttribute('src')).toBe('assets/brand/launcher-ivory.svg');
   });
 
   it('remembers expansion and contraction when the shell is recreated', () => {

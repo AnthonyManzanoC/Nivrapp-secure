@@ -240,6 +240,35 @@ describe('account launcher appearance synchronization', () => {
     expect(page.querySelector<HTMLLinkElement>('link[rel="manifest"]')!.href).toBe('https://nivra.example/assets/brand/manifest-ivory.webmanifest?v=4');
   });
 
+  it('shows only the current web account’s cached icon while its refresh is pending and resets on logout', async () => {
+    runtime.platform = 'web'; runtime.bridge = null;
+    const shortcut = page.createElement('link');
+    shortcut.rel = 'shortcut icon';
+    page.head.append(shortcut);
+    localStorage.setItem(cacheKey(accountA), JSON.stringify({ userId: accountA, icon: 'emerald', revision: 2 }));
+    localStorage.setItem(cacheKey(accountB), JSON.stringify({ userId: accountB, icon: 'ivory', revision: 4 }));
+    const stale = new Subject<AccountAppearance>();
+    api.get.and.returnValues(stale, of(server.get(accountB)!));
+    const service = TestBed.inject(LauncherAppearanceService);
+    expect(service.current()).toBe('emerald');
+    expect(shortcut.href).toContain('launcher-emerald.png?v=2');
+    const pending = service.refresh();
+    await settle();
+    session.set({ user: { id: accountB }, device: { id: 'device-B' } });
+    const next = service.refresh();
+    expect(service.current()).toBe('ivory');
+    expect(shortcut.href).toContain('launcher-ivory.png?v=4');
+    await next;
+    stale.next({ icon: 'emerald', revision: 99 });
+    await pending;
+    expect(service.current()).toBe('ivory');
+    expect(shortcut.href).toContain('launcher-ivory.png?v=4');
+    session.set(null);
+    await service.refresh();
+    expect(service.current()).toBe('original');
+    expect(shortcut.href).toContain('launcher-original.png?v=0');
+  });
+
   it('treats appearance events as authorized refresh hints and ignores their untrusted payload', async () => {
     const service = TestBed.inject(LauncherAppearanceService); await service.refresh();
     server.set(accountA, { icon: 'ivory', revision: 2 });

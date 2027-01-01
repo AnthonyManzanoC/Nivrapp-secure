@@ -10,6 +10,7 @@ async function main() {
   if (process.env.CI !== 'true') throw Error('Run this check only in isolated CI.');
   const root = path.resolve(process.argv[2]);
   const output = path.resolve(process.argv[3]);
+  const settings = process.argv.includes('--settings') ? require('./check-settings.cjs') : null;
   await fs.mkdir(output, { recursive: true });
   const profile = await fs.mkdtemp(path.join(os.tmpdir(), 'nivra-design-'));
   const mime = { '.js':'text/javascript', '.css':'text/css', '.svg':'image/svg+xml', '.png':'image/png', '.wasm':'application/wasm', '.json':'application/json' };
@@ -27,6 +28,7 @@ async function main() {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
   const chrome = spawn(process.env.CHROME_BIN || '/usr/bin/google-chrome', [
+    ...(settings ? ['--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'] : []),
     '--headless=new', '--disable-gpu', '--no-sandbox', '--no-first-run', '--no-default-browser-check',
     '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank',
   ], { stdio:['ignore','ignore','pipe'] });
@@ -58,6 +60,10 @@ async function main() {
       else if (message.method==='Runtime.consoleAPICalled' && message.params.type==='error') errors.push(message.params.args.map(arg=>arg.description||arg.value||arg.type).join(' '));
       else if (message.method==='Fetch.requestPaused') {
         const url=message.params.request.url;
+        if (settings && /^https?:/.test(url) && new URL(url).origin !== base) {
+          void settings.mockRequest(call, base, message.params).catch(error => errors.push(error.message));
+          return;
+        }
         void call(url.startsWith(base) || /^(data|blob):/.test(url)?'Fetch.continueRequest':'Fetch.failRequest',
           {requestId:message.params.requestId,...(url.startsWith(base) || /^(data|blob):/.test(url)?{}:{errorReason:'BlockedByClient'})}).catch(()=>{});
       }
@@ -117,6 +123,10 @@ async function main() {
       await new Promise(resolve => setTimeout(resolve, 620));
       await call('Input.dispatchTouchEvent', {type:'touchEnd',touchPoints:[]});
     };
+    if (settings) {
+      await settings.check({ call, base, viewport, evaluate, waitFor, capture, tap, errors });
+      return;
+    }
     if (process.argv.includes('--public')) {
       for (const [width, height, mobile, theme] of [[390, 844, true, 'light'], [1440, 900, false, 'dark']]) {
         await viewport(width, height, mobile);

@@ -281,7 +281,8 @@ public sealed class NivraHub(
 
                 foreach (var receipt in ownReceipts)
                 {
-                    receipt.DeliveredAt ??= now;
+                    // Opening consumes the card account-wide, but proves delivery only here.
+                    if (receipt.DeviceId == currentUser.DeviceId) receipt.DeliveredAt ??= now;
                     receipt.ReadAt ??= now;
                     receipt.DeletedAt ??= now;
                 }

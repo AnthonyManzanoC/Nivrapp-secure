@@ -11,12 +11,12 @@ describe('automatic account history recovery boundaries',()=>{
   const message:any={id:'msg_history',clientMessageId:'client_history',conversationId:'con_history',senderUserId:'alice',senderDeviceId:'apk1',at:'2026-11-15T10:00:00.000Z',mine:true,payload:{type:'text',text:'Privado'}};
   beforeEach(()=>{
     session=signal({user:{id:'alice'},device:{id:'web'}});generation=signal(1);lockCycle=signal(0);
-    history={readRatchetState:jasmine.createSpy().and.resolveTo(null),commitRatchetState:jasmine.createSpy().and.resolveTo(1),accountKeysForUser:async()=>[],conversations:jasmine.createSpy().and.resolveTo([]),conversationMessagesPage:jasmine.createSpy().and.resolveTo([])};
+    history={messageWriteGuard:()=>()=>true,readRatchetState:jasmine.createSpy().and.resolveTo(null),commitRatchetState:jasmine.createSpy().and.resolveTo(1),accountKeysForUser:async()=>[],conversations:jasmine.createSpy().and.resolveTo([]),conversationMessagesPage:jasmine.createSpy().and.resolveTo([])};
     identity={historyRoot:async()=>'root',openHistory:jasmine.createSpy().and.resolveTo(message),sealHistory:jasmine.createSpy().and.resolveTo({messageId:message.id})};
     archive={importMessages:jasmine.createSpy().and.resolveTo()};
     api={get:jasmine.createSpy().and.returnValue(of({messages:[{messageId:message.id}],next:'9007199254740993',hasMore:false})),post:jasmine.createSpy().and.returnValue(of({accepted:[message.id]}))};
     service=Object.assign(Object.create(AccountHistorySyncService.prototype),{auth:{session,sessionGeneration:generation},lock:{isContentLocked:()=>false,lockCycle},identity,archive,history,api,network:{readTimeoutMs:()=>30_000},
-      running:null,scope:'alice-web',scans:[],scanPrepared:true,scanAt:Date.now(),queued:new Map(),uploaded:new Set(),retryAt:0,nextRestoreAt:0,restoreComplete:false,remoteRestoreRequested:false,recentRemoteIds:new Set<string>(),retriedRemoteIds:new Set<string>(),lastMissingLookup:new Map(),remoteRestoreTimer:null,lastRestoreAt:0,state:signal('idle')});
+      running:null,scope:'alice-web',scans:[],scanPrepared:true,scanAt:Date.now(),queued:new Map(),unconfirmedUploads:new Map(),uploaded:new Set(),retryAt:0,nextRestoreAt:0,restoreComplete:false,remoteRestoreRequested:false,recentRemoteIds:new Set<string>(),retriedRemoteIds:new Set<string>(),lastMissingLookup:new Map(),remoteRestoreTimer:null,lastRestoreAt:0,state:signal('idle')});
   });
   it('queues new readable rows after a completed scan, without echoing receipts or leaking across sessions', async () => {
     const wake = spyOn(service, 'pump').and.resolveTo();
@@ -466,6 +466,31 @@ describe('automatic account history recovery boundaries',()=>{
     expect(history.commitRatchetState.calls.mostRecent().args[3].cursor).toBe('2');
   });
 
+  it('rotates unreadable priority pages so a chat behind the cursor can recover without dropping failed copies', async () => {
+    const ids = Array.from({ length: 17 }, (_, n) => 'copy_' + n);
+    service.syncScope();
+    for (const id of ids) service.prioritizeCopy(id);
+    history.readRatchetState.and.resolveTo({ revision:1, state:{v:1, root:'root', cursor:'700'} });
+    const requested = new Set<string>();
+    api.get.and.callFake((path: string) => {
+      const params = new URL(path, 'https://fixture.test').searchParams;
+      expect(params.get('after')).toBe('700');
+      const batch = params.get('recent')!.split(',');
+      batch.forEach(id => requested.add(id));
+      return of({messages:[], recent:batch.map(messageId => ({messageId})), next:'700', hasMore:false});
+    });
+    identity.openHistory.and.callFake(async (row:AccountHistoryEnvelope) => {
+      if (row.messageId !== ids[0]) throw Error('signature mismatch');
+      return { ...message, id:row.messageId };
+    });
+    for (let turn = 0; turn < 3; turn++) await expectAsync(service.restore('root')).toBeRejected();
+    expect(requested.size).toBe(17);
+    expect([...service.uploaded]).toEqual([ids[0]]);
+    expect(service.recentRemoteIds.size).toBe(16);
+    expect(history.commitRatchetState).not.toHaveBeenCalled();
+    expect(archive.importMessages).toHaveBeenCalledTimes(1);
+  });
+
   it('rejects a priority row the active account did not request before decrypting or moving the cursor', async () => {
     service.recentRemoteIds.add('allowed');
     api.get.and.returnValue(of({ messages: [], recent: [{ messageId: 'unexpected' }], next: '2', hasMore: false }));
@@ -581,6 +606,75 @@ describe('automatic account history recovery boundaries',()=>{
     await expectAsync(service.capture()).toBeRejected();
     expect(service.queued.get(row.id)).toBe(row);
     expect(identity.sealHistory).not.toHaveBeenCalled();
+  });
+
+  it('rechecks only unacknowledged copies after a partial upload without blocking new sends', async () => {
+    let now = Date.now();
+    spyOn(Date, 'now').and.callFake(() => now);
+    history.messageWriteGuard = () => () => true;
+    identity.sealHistory.and.callFake(async (row:any) => ({messageId:row.id}));
+    const first = { ...message, id:'first' };
+    const fresh = { ...message, id:'fresh' };
+    service.queued.set(first.id, first);
+    service.queued.set(message.id, message);
+    api.post.and.returnValues(of({accepted:[first.id]}), of({accepted:[fresh.id]}),
+      of({messages:[{...message, serverReceivedAt:message.at}]}), of({accepted:[message.id]}));
+    await service.capture();
+    expect(api.post).toHaveBeenCalledTimes(1);
+    expect([...service.queued.values()]).toEqual([message]);
+    service.queued.set(fresh.id, fresh);
+    now += 1999;
+    await service.capture();
+    expect([...service.uploaded]).toEqual([first.id, fresh.id]);
+    now++;
+    await service.capture();
+    expect(api.post.calls.allArgs().slice(2)).toEqual([
+      ['/messages/history-recovery', {messageIds:[message.id]}],
+      ['/account/history-sync', {messages:[{messageId:message.id}]}]
+    ]);
+    expect(service.queued.size).toBe(0);
+    expect(service.unconfirmedUploads.size).toBe(0);
+    expect(service.uploaded.has(message.id)).toBeTrue();
+  });
+
+  it('retains the original local deletion fence while an unconfirmed upload waits', async () => {
+    let now = Date.now(), localRevision = 0;
+    spyOn(Date, 'now').and.callFake(() => now);
+    history.messageWriteGuard = () => {
+      const revision = localRevision;
+      return () => revision === localRevision;
+    };
+    api.post.and.returnValue(of({accepted:[]}));
+    service.queued.set(message.id, message);
+    await service.capture();
+    localRevision++;
+    now += 2000;
+    await service.capture();
+    expect(api.post).toHaveBeenCalledTimes(1);
+    expect(identity.sealHistory).toHaveBeenCalledTimes(1);
+    expect(service.unconfirmedUploads.size).toBe(0);
+    expect(service.queued.size).toBe(0);
+  });
+
+  it('stops retrying missing permissions and never resurrects deleted copies', async () => {
+    let now = Date.now();
+    spyOn(Date, 'now').and.callFake(() => now);
+    history.messageWriteGuard = () => () => true;
+    identity.sealHistory.and.callFake(async (row:any) => ({messageId:row.id}));
+    service.queued.set(message.id, message);
+    service.queued.set('deleted', {...message, id:'deleted'});
+    api.post.and.callFake((path:string) => path === '/account/history-sync'
+      ? of({accepted:[]}) : of({messages:[], deletedMessages:[{messageId:'deleted'}]}));
+    await service.capture();
+    for (const wait of [2000, 6000, 15000, 60000]) {
+      now += wait;
+      await service.capture();
+    }
+    expect(api.post).toHaveBeenCalledTimes(4);
+    expect(identity.sealHistory).toHaveBeenCalledTimes(2);
+    expect(service.uploaded.size).toBe(0);
+    expect(service.queued.size).toBe(0);
+    expect(service.unconfirmedUploads.size).toBe(0);
   });
 
   it('retains the exact queued message across a failed archive upload',async()=>{
@@ -735,6 +829,24 @@ describe('root archive shares the guarded history importer',()=>{
     await service.importMessages([rows[7]], 'device');
     expect(replay).toHaveBeenCalledTimes(1);
     expect(publish).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps malformed server expiry pending and excludes a device copy that expired in transit', async () => {
+    const server = { ...candidate, serverReceivedAt: candidate.at, deleteAfterRead: false, receipts: [] };
+    const history = { messageWriteGuard: () => () => true, mergeArchiveMessages: jasmine.createSpy('merge') };
+    const api = { post: jasmine.createSpy('post').and.returnValues(
+      of({ messages: [{ ...server, expiresAt: 'invalid' }], deletedMessages: [] }),
+      of({ messages: [{ ...server, expiresAt: '' }], deletedMessages: [] }),
+      of({ messages: [server], deletedMessages: [] }),
+    ) };
+    const importer: HistoryArchiveService = Object.assign(Object.create(HistoryArchiveService.prototype), {
+      auth: { session: () => ({ user: { id: 'alice' }, device: { id: 'web' } }) },
+      lock: { isContentLocked: () => false }, history, api,
+    });
+    expect(await importer.importMessages([candidate])).toEqual([candidate.id]);
+    expect(await importer.importMessages([candidate])).toEqual([candidate.id]);
+    expect(await importer.importMessages([{ ...candidate, expiresAt: '2020-01-01T00:00:00Z' }], 'device')).toEqual([]);
+    expect(history.mergeArchiveMessages).not.toHaveBeenCalled();
   });
 
   it('cannot restore a server-deleted message or cross a local deletion fence',async()=>{

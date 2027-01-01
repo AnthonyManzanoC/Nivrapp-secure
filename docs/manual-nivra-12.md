@@ -1,8 +1,10 @@
 # Manual de Nivra 12
 
-**Versión 12.0.8 · Android 88 · Windows x64 · Web** · [Estado y pruebas](#estado-y-pruebas) · [Descargas](https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/tag/v12.0.8)
+**Versión 12.0.9 · Android 89 · Windows x64 · Web** · [Estado y pruebas](#estado-y-pruebas) · [Descargas](https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/tag/v12.0.9)
 
 Esta guía cubre la [web de Nivra](https://nivrapp-secure.vercel.app/), Android y Windows. Los nombres pueden variar con el idioma. En el teléfono, toca la barra inferior o desliza la pantalla entre pestañas. El indicador sigue la sección activa. En una pantalla grande, usa la barra lateral y el panel de conversaciones.
+
+En **Cuenta**, toca tu foto o nombre para editar el perfil, **Tus cuentas** para cambiar de sesión o el icono QR para compartir tu pase. Puedes buscar un ajuste y abrirlo en su propia pantalla. Al volver se conserva la búsqueda. En **Dispositivos** puedes revisar accesos y abrir **Vincular por QR**. Para el correo y la frase, entra en **Perfil → Recuperación de cuenta**.
 
 **Si faltan mensajes, conserva la sesión que todavía los muestra.** Antes de cerrar sesión, borrar datos o reinstalar, sigue los pasos de [recuperación del historial](#si-faltan-mensajes-en-un-equipo). Si solo ves un reloj junto al mensaje, revisa primero [los estados de envío](#qué-significan-el-reloj-y-las-marcas).
 
@@ -13,8 +15,8 @@ Esta guía cubre la [web de Nivra](https://nivrapp-secure.vercel.app/), Android 
 ### Instalar o actualizar
 
 - **Web.** Abre el sitio en un navegador actualizado. Usa un perfil normal en tu equipo de confianza. Las ventanas privadas y la limpieza de datos del sitio pueden eliminar la sesión y copias locales.
-- **Android.** Descarga el APK desde [las publicaciones oficiales](https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/latest). Si Android lo solicita, permite instalar desde esa fuente solo durante la instalación. Elige `Nivra-12.0.8-release.apk`. Si el actualizador integrado anterior rechaza la firma, abre el APK oficial desde Descargas e instálalo encima, conservando los datos. El nombre anterior `-debug.apk` enlaza al mismo archivo de producción para clientes antiguos. Comprueba la versión y la suma SHA-256. Si el sistema rechaza una actualización por firma incompatible, conserva la instalación anterior y consulta al operador.
-- **Windows x64.** Usa el archivo terminado en `-Setup.exe` o el ZIP de la misma publicación. El instalador de la versión 12.0.8 carece de firma Authenticode. Si Windows muestra una advertencia, comprueba el origen y la suma antes de continuar. Con PowerShell, ejecuta `Get-FileHash -Algorithm SHA256 -LiteralPath "C:\ruta\al\instalador.exe"` y compara el resultado completo con el archivo de sumas de la publicación.
+- **Android.** Descarga el APK desde [las publicaciones oficiales](https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/latest). Si Android lo solicita, permite instalar desde esa fuente solo durante la instalación. Elige `Nivra-12.0.9-release.apk`. Si el actualizador integrado anterior rechaza la firma, abre el APK oficial desde Descargas e instálalo encima, conservando los datos. El nombre anterior `-debug.apk` enlaza al mismo archivo de producción para clientes antiguos. Comprueba la versión y la suma SHA-256. Si el sistema rechaza una actualización por firma incompatible, conserva la instalación anterior y consulta al operador.
+- **Windows x64.** Usa el archivo terminado en `-Setup.exe` o el ZIP de la misma publicación. El instalador de la versión 12.0.9 carece de firma Authenticode. Si Windows muestra una advertencia, comprueba el origen y la suma antes de continuar. Con PowerShell, ejecuta `Get-FileHash -Algorithm SHA256 -LiteralPath "C:\ruta\al\instalador.exe"` y compara el resultado completo con el archivo de sumas de la publicación.
 - **Actualizaciones.** Revisa **Cuenta** para ver las opciones de tu plataforma. Antes de cambiar de equipo, comprueba tu recuperación, los envíos pendientes y las notas locales. Este proyecto no incluye instalador nativo para iOS.
 
 ### Crear una cuenta o volver a entrar
@@ -52,7 +54,7 @@ En **Cuenta**, busca el ajuste por nombre. En **Apariencia** elige tema, fondo e
 
 ### Preparar la recuperación
 
-- **Acceso.** Verifica un correo desde **Cuenta → Perfil**. Si olvidas la contraseña, abre **¿Olvidaste tu contraseña?** y sigue las instrucciones del correo verificado. Si todavía tienes otra sesión abierta, consérvala mientras revisas las opciones de recuperación.
+- **Acceso.** Verifica un correo desde **Cuenta → Perfil → Recuperación de cuenta**. Si olvidas la contraseña, abre **¿Olvidaste tu contraseña?** y sigue las instrucciones del correo verificado. Si todavía tienes otra sesión abierta, consérvala mientras revisas las opciones de recuperación.
 - **Identidad.** En **Cuenta → Perfil → Recuperación de cuenta**, guarda la frase de 24 palabras en orden, fuera de Nivra y en un lugar privado. Puede ser necesaria para recuperar la identidad después de cambiar la contraseña o perder tus equipos. No la pegues en un mensaje ni la envíes a soporte.
 - **Historial.** Recuperar el acceso y las llaves permite abrir las copias autorizadas que se conserven. Si desaparecieron todas las copias o todas las llaves necesarias, no se puede reconstruir el contenido. Las notas de Bóveda tienen almacenamiento local independiente.
 
@@ -161,7 +163,7 @@ Anota la plataforma, versión, hora con zona horaria, red, si la pantalla estaba
 
 El cliente web, los instaladores y los servicios de la API se distribuyen por separado. Actualizar el cliente no actualiza los dos servicios. El despliegue manual corresponde al operador.
 
-**Versión 12.0.8.** Prepara una copia recuperable antes de servir tráfico y evita mezclar API anteriores con cuentas ya migradas. Revisa las [instrucciones para la actualización](release-12.0.8.md). Comprueba que los nodos comparten la firma de sesiones, la base de datos y la configuración de llamadas. El paso de contraseña antigua a credencial derivada se confirma cuando se valida el acceso. Verifica la entrada con ID, alias y arroba y la recuperación desde un segundo equipo. Para comprobarlo en una API local con datos desechables y avisos externos desactivados, ejecuta `node checks/check-credential-migration.mjs PUERTO --disposable-db`. Esta prueba crea dos cuentas temporales en esa base.
+**Versión 12.0.9.** Prepara una copia recuperable antes de servir tráfico y evita mezclar API anteriores con cuentas ya migradas. Revisa las [instrucciones para la actualización](release-12.0.9.md). Comprueba que los nodos comparten la firma de sesiones, la base de datos y la configuración de llamadas. El paso de contraseña antigua a credencial derivada se confirma cuando se valida el acceso. Verifica la entrada con ID, alias y arroba y la recuperación desde un segundo equipo. Para comprobarlo en una API local con datos desechables y avisos externos desactivados, ejecuta `node checks/check-credential-migration.mjs PUERTO --disposable-db`. Esta prueba crea dos cuentas temporales en esa base.
 
 **Versión 12.0.7.** Respalda PostgreSQL y despliega el mismo commit en las dos API. La migración automática `20261230010000_DirectFirstContact` agrega `awaiting_first_contact` en `conversation_participants`. Los chats anteriores siguen visibles. Hasta actualizar ambas API, una réplica antigua podría seguir mostrando los nuevos chats vacíos al destinatario. Verifica con dos cuentas de prueba que buscar y abrir sea privado, que una llamada o mensaje confirmado muestre el chat y que una apertura simultánea reutilice la conversación.
 
@@ -197,6 +199,8 @@ Comprueba que ambos servicios ejecutan el mismo commit de `main`. Si un servicio
 Los mensajes privados usan cifrado de extremo a extremo con Double Ratchet y un intercambio híbrido X25519 y ML-KEM-768. La integración es propia de Nivra y queda pendiente una auditoría independiente. Los servicios necesitan datos operativos para enrutar entregas, avisos y llamadas. No presupongas anonimato ni ausencia de metadatos. Revisa [identidad y recuperación](account-identity-recovery-9.1.0.md) y [preparación de seguridad](../nivra-app/docs/security-production-readiness.md) antes de cambiar la configuración.
 
 ## Estado y pruebas
+
+La [versión 12.0.9](release-12.0.9.md) pasó 2.203 pruebas en Chrome, 114 unitarias de Android, 29 en el emulador y 21 de coherencia de las versiones. El APK firmado se instaló sobre 12.0.8 y abrió sin cambiar la fecha original de instalación. En cuatro clientes con PostgreSQL se verificaron 32 mensajes con todas las sesiones conectadas y 38 en el ensayo con cortes. La prueba de restauración en un navegador vacío usó almacenamiento y cifrado reales con respuestas simuladas. Para comprobar la entrega en reposo prolongado se necesitan teléfonos físicos.
 
 La [versión 12.0.8](release-12.0.8.md) pasó 2.170 pruebas en Chrome, 114 unitarias de Android y 28 en el emulador de Android 16. La actualización sobre 12.0.7 conservó la fecha de instalación y la aplicación abrió. Se comprobaron el historial antiguo con operaciones pendientes en SQLite, las llamadas y los avisos nativos en una instalación de laboratorio separada. También pasaron 335 controles de la API sobre autenticación, llamadas, historial, notificaciones y seguridad, 100 pruebas de integración y escritorio, 24 del canal de actualizaciones y 21 de los paquetes.
 

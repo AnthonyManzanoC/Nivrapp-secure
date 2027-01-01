@@ -157,8 +157,32 @@ public static class MessageDeliveryChecks
             Check(restored.Receipts.Single(row=>row.UserId==peerUser&&row.DeviceId==peerDevice).DeliveredAt is not null,
                 "delivered status comes from the recipient acknowledgement rather than local send success");
         }
+        // A pre-existing envelope for a second installation must still be
+        // retrieved when its owner has already read the message elsewhere.
+        const string siblingDevice = "dev-lab-bob-client-two";
+        await Mutate(async db =>
+        {
+            var original = await db.Messages.SingleAsync(m => m.Id == messageId);
+            original.Recipients.Add(new() { UserId = peerUser, DeviceId = siblingDevice, Ciphertext = Binary(48) });
+            original.Receipts.Add(new() { UserId = peerUser, DeviceId = siblingDevice });
+        });
         using(var read=await Post("bob-hybrid",$"/messages/{messageId}/receipt",new ReceiptRequest(ReceiptKind.Read,false)))
             Check(read.StatusCode==HttpStatusCode.OK,"recipient can confirm read after persisted delivery");
+        async Task<MessageResponse?> SiblingPending()
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, "/messages/pending?take=100");
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", tokens["bob-client-two"]);
+            using var response = await client.SendAsync(request);
+            response.EnsureSuccessStatusCode();
+            return (await response.Content.ReadFromJsonAsync<List<MessageResponse>>(json))!.SingleOrDefault(row => row.Id == messageId);
+        }
+        var waiting = await SiblingPending();
+        Check(waiting is not null && waiting.Recipients.Single().DeviceId == siblingDevice &&
+              waiting.Receipts.Any(row => row.DeviceId == siblingDevice && row.ReadAt != null && row.DeliveredAt == null),
+            "a public read syncs account state without acknowledging an offline installation's encrypted copy");
+        using (var delivery = await Post("bob-client-two", "/messages/sync/ack", new MessageSyncAckRequest([messageId])))
+            Check((await delivery.Content.ReadFromJsonAsync<MessageSyncAckResponse>(json))?.Acknowledged == 1 &&
+                  await SiblingPending() is null, "only a real sibling delivery takes that device's copy out of pending");
         // Exercise the production HTTP/transaction/deduplication boundary under
         // bounded parallel load. Frames are synthetic opaque protocol fixtures;
         // the separate WASM tests exercise actual hybrid encryption.
@@ -195,6 +219,25 @@ public static class MessageDeliveryChecks
             Check(await db.MessagePushOutbox.CountAsync(row=>persistedIds.Contains(row.MessageId)&&row.RecipientUserId==peerUser)==loadMessages,
                 "each committed load message has one atomically persisted receiving-user notification job");
         }
+        // A delayed client may still send a public receipt after a privacy
+        // change. Neither the live event nor later history may disclose it.
+        var delayedRead = persistedIds[26];
+        await Mutate(async db => (await db.Users.SingleAsync(u => u.Id == peerUser)).PrivacySettings.ReadReceipts = false);
+        try
+        {
+            using var sender = await ConversationInboxChecks.Connect(client.BaseAddress!, tokens["alice-hybrid"]);
+            using var late = await Post("bob-hybrid", $"/messages/{delayedRead}/receipt", new ReceiptRequest(ReceiptKind.Read, false));
+            late.EnsureSuccessStatusCode();
+            Check((await ConversationInboxChecks.DrainThroughBarrier(sender, target => target == "message.receipt"))
+                .All(item => item.GetProperty("messageId").GetString() != delayedRead), "disabled receipts suppress late public read events");
+            await Mutate(async db =>
+            {
+                var row = (await db.Messages.SingleAsync(m => m.Id == delayedRead)).Receipts.Single(r => r.DeviceId == peerDevice);
+                Check(row.ReadAt == null && row.AccountReadAt != null && row.DeliveredAt != null,
+                    "a late read stays private while confirming only the reading device's delivery");
+            });
+        }
+        finally { await Mutate(async db => (await db.Users.SingleAsync(u => u.Id == peerUser)).PrivacySettings.ReadReceipts = true); }
         var privateReadId = persistedIds[24];
         var oneViewId = persistedIds[25];
         await Mutate(async db => (await db.Messages.SingleAsync(row => row.Id == oneViewId)).DeleteAfterRead = true);

@@ -31,11 +31,19 @@ export const API_POOL_RUNTIME = new InjectionToken<ApiPoolRuntime>('API_POOL_RUN
 });
 
 interface Readiness {
-  status: string; failoverProtocol: number; callProtocol: number; minimumCallProtocol: number;
+  status: string; version?: string; failoverProtocol: number; callProtocol: number; minimumCallProtocol: number;
   apiFailoverReady?: boolean; sharedStorageReady?: boolean; realtimeSharedReady?: boolean; durableSigningKeyReady?: boolean;
   multiInstanceReady: boolean; clusterFingerprint: string; push?: { fcm?: boolean; webPush?: boolean };
 }
 const fingerprintPattern = /^[a-f0-9]{64}$/;
+// A matching cluster pin proves shared infrastructure, not the API contract.
+// Older replicas can accept a read and remove another installation's pending
+// delivery. Avoid silently downgrading a session to such a replica.
+function supportsDeviceReceipts(version: unknown): boolean {
+  if (typeof version !== 'string' || !/^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(version)) return false;
+  const [major, minor, patch] = version.split('.').map(Number);
+  return major > 12 || (major === 12 && (minor > 0 || patch >= 9));
+}
 // A verified standby may need time to wake on the first request.
 const standbyProbeTimeoutMs = 22_000;
 export function apiOrigin(value: string): string | null {
@@ -64,6 +72,8 @@ export class ApiEndpointPool {
   private preparation: Promise<void> | null = null;
   private preparedAt = 0;
   private candidateCursor = 0;
+  private standby: {active: string; pin: string; result: Promise<string | null>} | null = null;
+  private nextSlowCheck = 0;
   private lastSuccessfulOrigin = '';
   private lastSuccessfulAt = 0;
   private successSequence = 0;
@@ -134,7 +144,7 @@ export class ApiEndpointPool {
     const sequence = this.successSequence;
     if (active !== this.primary) {
       const health = await this.probe(active, this.network.probeTimeoutMs());
-      if (this.compatible(health) || (!health && sequence !== this.successSequence)) return;
+      if (this.eligibleStandby(health) || (!health && sequence !== this.successSequence)) return;
       await this.recover(`${active}/health/ready`);
       return;
     }
@@ -144,7 +154,7 @@ export class ApiEndpointPool {
     // Never interrupt a healthy node just because a background readiness check failed.
     const preferred = apiOrigin(this.runtime.preferred || '');
     if (preferred && preferred !== this.primary && this.origins.includes(preferred) && this.clusterFingerprint()) {
-      if (this.compatible(await this.probe(preferred))) this.activate(preferred);
+      if (this.eligibleStandby(await this.probe(preferred))) this.activate(preferred);
     }
     // Select a usable node before login/refresh/write requests, including a first install
     // while the primary is suspended. A compiled pin is independent of primary uptime.
@@ -174,22 +184,88 @@ export class ApiEndpointPool {
       if (health) this.rememberPrimary(health);
     }
     if (!this.clusterFingerprint()) return false;
-    const candidates = this.origins.filter(origin => origin !== failed);
-    const ordered = [...candidates.slice(this.candidateCursor), ...candidates.slice(0, this.candidateCursor)];
-    let probes = 0;
-    for (const origin of ordered) {
-      if (origin === failed || (this.failedUntil.get(origin) || 0) > this.runtime.now()) continue;
-      if (probes++ >= 3) break;
-      this.candidateCursor = candidates.length ? (candidates.indexOf(origin) + 1) % candidates.length : 0;
-      const health = await this.probe(origin, standbyProbeTimeoutMs);
-      if (origin === this.primary && health) this.rememberPrimary(health);
-      if (this.compatible(health)) { this.activate(origin); return true; }
-      // No response during a cold start is inconclusive. The shared
-      // recovery backoff already spaces retries; keep the longer quarantine
-      // for a server that actually reported incompatible infrastructure.
-      if (health) this.failedUntil.set(origin, this.runtime.now() + 60000);
+    return this.selectStandby(failed, () => true);
+  }
+
+  // A slow directory or acknowledgement lookup can keep the entire encrypted
+  // outbox waiting. Do not quarantine the serving node, delay other requests,
+  // or cancel the lookup unless another trusted node is actually ready.
+  async checkSlowRead(url: string, pending: () => boolean): Promise<boolean> {
+    const active = this.originOf(url);
+    if (!active || !pending()) return false;
+    if (active !== this.current()) return true;
+    if (this.recovery) return this.recovery;
+    if (!this.clusterFingerprint() || this.origins.length < 2 || !this.network.onlineHint()) return false;
+    if (!this.standby && this.runtime.now() < Math.max(this.nextSlowCheck, this.recoveryNotBefore)) return false;
+    this.nextSlowCheck = this.runtime.now() + 60_000;
+    return this.selectStandby(active, pending);
+  }
+
+  private async selectStandby(active: string, pending: () => boolean): Promise<boolean> {
+    const pin = this.clusterFingerprint();
+    if (!this.standby || this.standby.active !== active || this.standby.pin !== pin) {
+      const result = this.findStandby(active).finally(() => {
+        if (this.standby?.result === result) this.standby = null;
+      });
+      this.standby = { active, pin, result };
     }
-    return false;
+    const origin = await this.standby.result;
+    if (!pending() || pin !== this.clusterFingerprint()) return false;
+    if (this.current() !== active) return true;
+    if (!origin) return false;
+    this.activate(origin);
+    return true;
+  }
+
+  // Give the preferred standby a head start. A suspended node must not serially
+  // consume the entire chat deadline before we even contact the next one.
+  private findStandby(active: string): Promise<string | null> {
+    const candidates = this.origins.filter(origin => origin !== active);
+    const queue = [...candidates.slice(this.candidateCursor), ...candidates.slice(0, this.candidateCursor)]
+      .filter(origin => (this.failedUntil.get(origin) || 0) <= this.runtime.now()).slice(0, 3);
+    if (!queue.length) return Promise.resolve(null);
+    return new Promise(resolve => {
+      let pending = 0;
+      let done = false;
+      let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+      const next = () => {
+        if (timer !== undefined) globalThis.clearTimeout(timer);
+        if (done) return;
+        const origin = queue.shift();
+        if (!origin) {
+          if (!pending) resolve(null);
+          return;
+        }
+        this.candidateCursor = (candidates.indexOf(origin) + 1) % candidates.length;
+        pending++;
+        if (queue.length) timer = globalThis.setTimeout(next, 750);
+        void this.probe(origin, standbyProbeTimeoutMs).then(health => {
+          pending--;
+          if (done) return;
+          // A returning primary can revoke the old standby's authority. Do
+          // not let another probe in this race reuse the previous pin.
+          if (origin === this.primary && health) {
+            const previous = this.clusterFingerprint();
+            this.rememberPrimary(health);
+            if (previous !== this.clusterFingerprint()) {
+              done = true;
+              if (timer !== undefined) globalThis.clearTimeout(timer);
+              resolve(null);
+              return;
+            }
+          }
+          if (this.eligibleStandby(health)) {
+            done = true;
+            if (timer !== undefined) globalThis.clearTimeout(timer);
+            resolve(origin);
+            return;
+          }
+          if (health) this.failedUntil.set(origin, this.runtime.now() + 60_000);
+          next();
+        });
+      };
+      next();
+    });
   }
 
   private rememberPrimary(health: Readiness): void {
@@ -220,6 +296,9 @@ export class ApiEndpointPool {
       && fingerprintPattern.test(value.clusterFingerprint)
       && (value.apiFailoverReady === true || (value.apiFailoverReady === undefined
         && value.sharedStorageReady === true && value.realtimeSharedReady === true && value.durableSigningKeyReady === true)));
+  }
+  private eligibleStandby(value: Readiness | null): boolean {
+    return this.compatible(value) && supportsDeviceReceipts(value?.version);
   }
   private compatible(value: Readiness | null): boolean {
     return this.validReady(value) && value.clusterFingerprint === this.clusterFingerprint();

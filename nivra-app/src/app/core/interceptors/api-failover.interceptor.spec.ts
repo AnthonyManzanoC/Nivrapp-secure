@@ -77,6 +77,55 @@ describe('transport failover request semantics', () => {
       expect(recover).toHaveBeenCalledTimes(1);
     }
   });
+  it('replays only read-only key, history and receipt lookups after a failed host', async () => {
+    const lookups = ['/messages/sent-status','/messages/history-recovery','/messages/sync/read-state','/ratchet/olm/directory','/keys/batch'];
+    for (const path of [...lookups, '/messages/sync/read', '/ratchet/olm/devices/phone/prekey']) {
+      selected = primary;
+      const body = { clientMessageId:'stable', deviceIds:['phone'] };
+      const handler = jasmine.createSpy('next').and.callFake((req:HttpRequest<unknown>) => req.url.startsWith(primary)
+        ? throwError(() => new HttpErrorResponse({ status:503 })) : of(new HttpResponse({body:[]})));
+      const result = run(new HttpRequest('POST',primary + path,body),handler);
+      if (lookups.includes(path)) {
+        expect(await result).toBeInstanceOf(HttpResponse);
+        expect(handler).toHaveBeenCalledTimes(2);
+        expect(handler.calls.mostRecent().args[0].body).toBe(body);
+      } else {
+        await expectAsync(result).toBeRejected();
+        expect(handler).toHaveBeenCalledTimes(1);
+      }
+    }
+  });
+
+  it('checks a stalled receipt lookup early, never a pending message send or a consumed prekey', fakeAsync(() => {
+    const check = jasmine.createSpy('check').and.callFake(async () => {selected=backup; return true;});
+    (TestBed.inject(ApiEndpointPool) as any).checkSlowRead = check;
+    const handler = jasmine.createSpy('next').and.callFake((req:HttpRequest<unknown>) => req.url.startsWith(primary)
+      ? NEVER : of(new HttpResponse({body:{messageId:'id'}})));
+    const send = (path:string) => TestBed.runInInjectionContext(() => apiFailoverInterceptor(
+      new HttpRequest('POST',primary + path,{clientMessageId:'stable'}),handler).subscribe());
+    const pending = send('/conversations/id/messages/ratchet');
+    const claim = send('/ratchet/olm/devices/phone/prekey');
+    const read = send('/messages/sent-status');
+    tick(4999); expect(check).not.toHaveBeenCalled();
+    tick(1); expect(check).toHaveBeenCalledTimes(1);
+    expect(read.closed).toBeTrue();
+    expect(handler.calls.allArgs().map(([arg])=>arg.url).filter(url=>url.startsWith(backup))).toEqual([backup+'/messages/sent-status']);
+    expect(pending.closed).toBeFalse();
+    expect(claim.closed).toBeFalse();
+    pending.unsubscribe(); claim.unsubscribe();
+  }));
+
+  it('retains the original read on a slow single node when no standby is ready', fakeAsync(() => {
+    (TestBed.inject(ApiEndpointPool) as any).checkSlowRead = async () => false;
+    const body = new Subject<HttpResponse<unknown>>();
+    let result: unknown;
+    void run(request('POST','/messages/history-recovery'),()=>body).then(value=>result=value);
+    tick(10000);
+    body.next(new HttpResponse({body:[]})); flushMicrotasks();
+    expect(result).toBeInstanceOf(HttpResponse);
+    expect(recover).not.toHaveBeenCalled();
+  }));
+
   it('does not replay an identified message when recovery crosses an account transition', async () => {
     recover.and.callFake(async()=>{generation++;selected=backup;return true;});
     const body={clientMessageId:'stable-message',recipients:[]};
@@ -150,7 +199,7 @@ describe('transport failover request semantics', () => {
 
 describe('authenticated HTTP chain with a real endpoint pool', () => {
   const primary = 'https://primary.test', backup = 'https://backup.test', pin = 'a'.repeat(64);
-  const ready = { status: 'ok', failoverProtocol: 1, apiFailoverReady: true, multiInstanceReady: false, clusterFingerprint: pin,
+  const ready = { status: 'ok', version: '12.0.9', failoverProtocol: 1, apiFailoverReady: true, multiInstanceReady: false, clusterFingerprint: pin,
     callProtocol: 2, minimumCallProtocol: 2, sharedStorageReady: true, realtimeSharedReady: true,
     durableSigningKeyReady: true, push: { fcm: false, webPush: true } };
   let api: NivraApiService, pool: ApiEndpointPool, http: HttpTestingController, probes: jasmine.Spy;

@@ -1,18 +1,4 @@
-.security-overview { padding: 24px; background: linear-gradient(115deg, color-mix(in srgb, var(--nivra-brand) 7%, transparent), transparent 70%), var(--nivra-panel-solid); }
-.security-overview-heading { display: flex; align-items: center; gap: 14px; margin-bottom: 22px; }
-.security-overview-heading h2 { margin: 0 0 5px; font-size: 21px; letter-spacing: -.025em; }
-.security-overview-heading p, .device-access-copy { margin: 0; color: var(--nivra-muted); line-height: 1.55; font-size: 14px; }
-.security-overview-mark { width: 48px; height: 48px; flex: 0 0 48px; display: grid; place-items: center; color: var(--nivra-brand-2); border: 1px solid var(--nivra-line); border-radius: 16px; background: var(--nivra-panel-solid); font-size: 25px; }
-.security-shortcuts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
-.security-shortcuts button { min-width: 0; padding: 15px; border: 1px solid var(--nivra-line); border-radius: 14px; display: flex; align-items: center; gap: 12px; text-align: start; color: var(--nivra-text); background: var(--nivra-panel-solid); transition: border-color .18s ease, background .18s ease; }
-.security-shortcuts button:hover { border-color: var(--nivra-brand-2); background: color-mix(in srgb, var(--nivra-brand) 5%, var(--nivra-panel-solid)); }
-.security-shortcuts button > ion-icon:first-child { flex: 0 0 22px; color: var(--nivra-brand-2); font-size: 22px; }
-.security-shortcuts button > ion-icon:last-child { margin-inline-start: auto; color: var(--nivra-muted); flex-shrink: 0; }
-.security-shortcuts button span { min-width: 0; display: grid; gap: 5px; }
-.security-shortcuts strong { font-size: 14px; font-weight: 650; }
-.security-shortcuts small { color: var(--nivra-muted); font-size: 12px; overflow-wrap: anywhere; }
-:host-context([dir="rtl"]) .security-shortcuts button > ion-icon:last-child { transform: rotate(180deg); }
-.account-section { scroll-margin-block-start: 18px; }
+.device-access-copy { margin: 0; color: var(--nivra-muted); line-height: 1.55; font-size: 14px; }
 .devices-panel .device-row { display: grid; grid-template-columns: 42px minmax(0, 1fr) auto; }
 .device-access-icon { width: 42px; height: 42px; display: grid; place-items: center; border-radius: 13px; color: var(--nivra-soft); background: var(--nivra-panel-2); font-size: 23px; }
 .device-access-info { display: grid; gap: 5px; }
@@ -27,9 +13,118 @@
 .device-revoke-sheet p { color: var(--nivra-muted); line-height: 1.6; font-size: 14px; margin: 12px 0 24px; }
 .device-revoke-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
 @media (max-width: 680px) {
-  .security-overview { padding: 18px; }
-  .security-shortcuts { grid-template-columns: 1fr; gap: 8px; }
-  .security-shortcuts button { min-height: 72px; }
   .devices-panel .device-row { grid-template-columns: 42px minmax(0, 1fr); }
   .devices-panel .device-row > ion-button, .current-device-label { grid-column: 2; justify-self: start; margin: 0; }
+}
+
+.settings-home, .settings-detail {
+  max-width: 740px;
+  margin-inline: auto;
+  min-width: 0;
+  color: var(--nivra-text);
+  overflow-wrap: anywhere;
+}
+.settings-home { display: grid; gap: 16px; }
+.settings-home[hidden], .settings-home [hidden] { display: none !important; }
+.settings-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 58px;
+}
+.settings-toolbar h1 {
+  margin: 0;
+  min-width: 0;
+  flex: 1;
+  font-size: clamp(26px, 4vw, 32px);
+  letter-spacing: -.03em;
+  color: var(--nivra-text);
+  font-weight: 700;
+  line-height: 1.22;
+}
+.settings-detail-header {
+  position: sticky;
+  top: var(--ion-safe-area-top, env(safe-area-inset-top, 0px));
+  z-index: 9;
+  padding-block: 6px;
+  border-bottom: 1px solid var(--nivra-line);
+  margin-bottom: 14px;
+  background: var(--nivra-bg);
+}
+.settings-detail-header h1 { font-size: clamp(21px, 4vw, 26px); font-weight: 650; outline: none; }
+.settings-home button, .settings-links a, .settings-action, .settings-row {
+  color: var(--nivra-text);
+  background: transparent;
+  border: 0;
+  text-align: start;
+  text-decoration: none;
+  cursor: pointer;
+  font: inherit;
+  line-height: 1.35;
+  min-width: 0;
+  transition: background-color .16s ease;
+}
+.settings-action {
+  display: grid; place-items: center; width: 44px; height: 44px;
+  padding: 0; border-radius: 50%;
+}
+.settings-action ion-icon { font-size: 24px; }
+.settings-action ion-spinner { width: 22px; height: 22px; color: var(--nivra-muted); }
+.settings-back { margin-inline-start: -6px; }
+.settings-identity, .settings-links, .settings-row, .account-section {
+  border: 1px solid var(--nivra-line);
+  border-radius: 16px;
+  background: var(--nivra-panel-solid);
+}
+.settings-identity, .settings-links { overflow: clip; }
+.settings-identity { background: linear-gradient(115deg,color-mix(in srgb,var(--nivra-brand) 8%,transparent),transparent 80%),var(--nivra-panel-solid); }
+.settings-profile, .settings-accounts, .settings-links :is(a,button), .settings-row {
+  display: flex; align-items: center; gap: 16px; width: 100%; min-height: 56px;
+  padding: 12px 18px;
+}
+.settings-profile { padding-block: 20px; }
+.settings-avatar {
+  display: grid; place-items: center; width: 70px; height: 70px; flex-shrink: 0;
+  border-radius: 50%; background: color-mix(in srgb, var(--nivra-brand) 13%,var(--nivra-panel-solid));
+  color: var(--nivra-brand-2); font-size: 23px; font-weight: 650; overflow: hidden;
+}
+.settings-avatar img { width: 100%; height: 100%; object-fit: cover; }
+.settings-name { min-width: 0; flex: 1; display: grid; gap: 3px; }
+.settings-name strong { font-size: clamp(18px, 3vw, 21px); line-height: 1.25; }
+.settings-name > span { color: var(--nivra-muted); font-size: 15px; }
+.settings-name small, .settings-edit { color: var(--nivra-brand-2); font-weight: 600; font-size: 14px; }
+.settings-edit { display: flex; align-items: center; gap: 6px; }
+.settings-edit ion-icon { font-size: 20px; }
+.settings-identity .settings-accounts, .settings-links > * + * { border-top: 1px solid var(--nivra-line); }
+.settings-accounts ion-icon, .settings-links ion-icon, .settings-row ion-icon { flex-shrink: 0; font-size: 23px; color: var(--nivra-brand-2); }
+.settings-accounts ion-icon:last-child, .settings-links ion-icon:last-child, .settings-row ion-icon:last-child { margin-inline-start: auto; font-size: 18px; color: var(--nivra-muted); }
+.settings-links .logout-action, .settings-links .logout-action ion-icon { color: var(--nivra-danger); }
+.settings-home :is(a,button):focus-visible, .settings-action:focus-visible, .settings-row:focus-visible {
+  outline: 2px solid var(--nivra-brand-2); outline-offset: -3px;
+}
+@media (hover: hover) {
+  .settings-home :is(a,button):hover, .settings-action:hover, .settings-row:hover { background-color: color-mix(in srgb,var(--nivra-brand) 8%,transparent); }
+}
+:host-context([dir="rtl"]) :is(.settings-back ion-icon, ion-icon[name="chevron-forward-outline"]) { transform: rotate(180deg); }
+.account-section { display: block; min-width: 0; }
+.account-section-body { padding: 20px; display: grid; grid-template-columns: minmax(0,1fr); gap: 16px; min-width: 0; }
+.account-section-body > *, .account-section :is(label,select,.toggle-row span) { min-width: 0; max-width: 100%; }
+.account-section .toggle-row > span, .account-section label > span:first-child { color: var(--nivra-text); }
+.account-section .toggle-row small { color: var(--nivra-muted); line-height: 1.45; }
+.account-section .toggle-row ion-toggle { flex-shrink: 0; }
+.account-section .device-row { flex-wrap: wrap; gap: 12px; }
+.account-section .device-row > div { min-width: 0; overflow-wrap: anywhere; }
+.account-section ion-button { max-width: 100%; white-space: normal; }
+.account-section h2 { margin: 0; font-size: 18px; }
+@media(max-width:600px) {
+  .settings-home { gap: 12px; }
+  .account-section-body { padding: 14px; }
+  .settings-avatar { width: 58px; height: 58px; }
+  .settings-profile, .settings-accounts, .settings-links :is(a,button), .settings-row { padding-inline: 14px; gap: 12px; }
+  .settings-edit { font-size: 0; gap: 0; }
+  .settings-edit ion-icon { font-size: 23px; }
+}
+@media(prefers-reduced-motion: no-preference) {
+  .settings-detail > section { animation: account-reveal .16s ease-out; }
+  @keyframes account-reveal { from { opacity: .65; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
 }

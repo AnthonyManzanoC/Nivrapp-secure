@@ -6,7 +6,7 @@ import { environment as productionEnvironment } from '../../../environments/envi
 describe('API endpoint pool isolation and failover', () => {
   const primary = 'https://primary.nivra.test', backup = 'https://backup.nivra.test', third = 'https://third.nivra.test';
   const pin = 'a'.repeat(64);
-  const ready = (overrides = {}) => ({ status: 'ok', failoverProtocol: 1, callProtocol: 2, minimumCallProtocol: 2,
+  const ready = (overrides = {}) => ({ status: 'ok', version: '12.0.9', failoverProtocol: 1, callProtocol: 2, minimumCallProtocol: 2,
     sharedStorageReady: true, realtimeSharedReady: true, durableSigningKeyReady: true,
     multiInstanceReady: true, clusterFingerprint: pin, push: { fcm: true, webPush: true }, ...overrides });
   const mockStandbyResponse = () => {
@@ -43,6 +43,25 @@ describe('API endpoint pool isolation and failover', () => {
     ]);
   });
 
+  it('skips a reachable old standby with the right pin before any credentials or chat retries', async () => {
+    build('', pin);
+    fetcher.and.callFake(async (url: string) => url.startsWith(primary)
+      ? new Response('', { status: 503 })
+      : new Response(JSON.stringify(ready({ version: url.startsWith(backup) ? '12.0.6' : '12.0.10' }))));
+    await pool.prepare();
+    expect(pool.current()).toBe(third);
+    expect(pool.isTrustedUrl(backup)).toBeFalse();
+  });
+
+  it('keeps the primary instead of falling through to incompatible or unversioned replicas', async () => {
+    build('', pin);
+    fetcher.and.callFake(async (url: string) => new Response(JSON.stringify(ready({
+      version: url.startsWith(backup) ? '12.0.1' : undefined,
+    }))));
+    expect(await pool.recover(primary + '/messages/sync')).toBeFalse();
+    expect(pool.current()).toBe(primary);
+  });
+
   it('waits for a slow verified standby before sending a first mutation after a detected outage', fakeAsync(() => {
     build('', pin);
     fetcher.and.callFake(async (url: string) => {
@@ -67,6 +86,7 @@ describe('API endpoint pool isolation and failover', () => {
     void pool.prepare();
     flushMicrotasks();
     fetcher.and.callFake(async (url: string) => {
+      if (url === third + '/health/ready') return new Response('', {status: 503});
       if (url === backup + '/health/ready') await new Promise(resolve => setTimeout(resolve, 6000));
       return mockStandbyResponse();
     });
@@ -77,6 +97,56 @@ describe('API endpoint pool isolation and failover', () => {
     tick(4500);
     expect(fetcher).toHaveBeenCalledWith(backup + '/calls/start', jasmine.objectContaining({ method: 'POST' }));
   }));
+
+  it('can reach the third node while the second is suspended without letting a late probe switch it back', fakeAsync(() => {
+    build('', pin);
+    let release!: (response: Response) => void;
+    fetcher.and.callFake((url: string) => url.startsWith(backup)
+      ? new Promise<Response>(resolve => release = resolve)
+      : Promise.resolve(mockStandbyResponse()));
+    void pool.recover(primary + '/messages');
+    tick(749); expect(fetcher).toHaveBeenCalledTimes(1);
+    tick(1); expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(pool.current()).toBe(third);
+    release(mockStandbyResponse() as any); flushMicrotasks();
+    expect(pool.current()).toBe(third);
+    expect(pool.isTrustedUrl(backup)).toBeFalse();
+  }));
+
+  it('shares and limits background standby checks and ignores a finished read', async () => {
+    build('', pin);
+    let release!: (response: Response) => void;
+    let pending = true;
+    fetcher.and.callFake(() => new Promise<Response>(resolve => release = resolve));
+    const queries = Array.from({length:10}, () => pool.checkSlowRead(primary + '/keys/batch', () => pending));
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    pending = false;
+    release(new Response(JSON.stringify(ready())));
+    expect((await Promise.all(queries)).some(Boolean)).toBeFalse();
+    expect(pool.current()).toBe(primary);
+    expect(await pool.checkSlowRead(primary + '/messages/sent-status', () => true)).toBeFalse();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    now += 61000;
+    fetcher.and.rejectWith(new TypeError('suspended'));
+    expect(await pool.checkSlowRead(primary + '/messages/sent-status', () => true)).toBeFalse();
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(pool.current()).toBe(primary);
+  });
+
+  it('does not reuse the old cluster pin after a returning primary disables sharing', async () => {
+    build(pin);
+    await pool.prepare();
+    expect(await pool.recover(primary + '/messages')).toBeTrue();
+    expect(pool.current()).toBe(backup);
+    now += 61000;
+    fetcher.and.callFake(async (url: string) => url.startsWith(primary)
+      ? new Response(JSON.stringify({ failoverProtocol: 1, clusterFingerprint: null }))
+      : new Response('', { status: 503 }));
+    expect(await pool.recover(backup + '/messages')).toBeFalse();
+    expect(pool.clusterFingerprint()).toBe('');
+    expect(pool.current()).toBe(primary);
+    expect(pool.isTrustedUrl(backup + '/messages')).toBeFalse();
+  });
 
   it('rejects unpinned origin, userinfo, insecure remote transport and origin-prefix tricks', () => {
     build();

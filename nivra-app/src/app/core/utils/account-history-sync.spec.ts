@@ -31,7 +31,7 @@ describe('root-backed account history',()=>{
   });
   it('never archives one-view/deleted-after-read or expired messages, and handles large payloads without base64 stack overflow',async()=>{
     const root=await createAccountIdentity('alice');
-    for(const patch of [{deleteAfterRead:true},{expiresAt:'2020-01-01T00:00:00Z'},{decryptError:true},{payload:{type:'view-once-opened'}}])await expectAsync(sealAccountHistory(root,{...message,...patch})).toBeRejected();
+    for(const patch of [{deleteAfterRead:true},{expiresAt:'2020-01-01T00:00:00Z'},{expiresAt:'invalid'},{expiresAt:''},{decryptError:true},{payload:{type:'view-once-opened'}}])await expectAsync(sealAccountHistory(root,{...message,...patch})).toBeRejected();
     const large={...message,payload:{type:'text',text:'a'.repeat(120000)}};
     expect((await openAccountHistory(root,await sealAccountHistory(root,large))).payload).toEqual(large.payload);
   });

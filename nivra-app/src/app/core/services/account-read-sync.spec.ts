@@ -206,6 +206,7 @@ describe('account read synchronization', () => {
     expect(service.isUnreadMessage(service.messagesByConversation().other[0])).toBeTrue();
     expect(service.isUnreadMessage(service.messagesByConversation().chat[0])).toBeFalse();
     expect(service.messagesByConversation().chat[0].receipts[0].readAt).toBe(at);
+    expect(service.messagesByConversation().chat[0].receipts[0].deliveredAt).toBeNull();
   });
 
   it('reads only the displayed message and syncs it within the account while public read receipts are off', async () => {

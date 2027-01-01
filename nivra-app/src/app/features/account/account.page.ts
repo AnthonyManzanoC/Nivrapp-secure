@@ -1,13 +1,13 @@
 import { TransientNoticeDirective } from '../../shared/transient-notice.directive';
 import { CommonModule } from '@angular/common';
-import { AfterViewInit, Component, ElementRef, NgZone, OnDestroy, OnInit, ViewChild, computed, effect, inject, signal } from '@angular/core';
+import { Component, ElementRef, HostListener, NgZone, OnDestroy, OnInit, ViewChild, computed, effect, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { NotificationCheckComponent } from '../guide/notification-check.component';
-import { ACCOUNT_SEARCH_SECTIONS } from './account-navigation.component';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { Subject, Subscription, from, of } from 'rxjs';
 import { catchError, debounceTime, map, switchMap } from 'rxjs/operators';
 import {
+  type BackButtonEvent,
   IonButton,
   IonContent,
   IonIcon,
@@ -19,7 +19,7 @@ import {
   IonToggle,
 } from '@ionic/angular/standalone';
 import { addIcons } from 'ionicons';
-import { backspaceOutline, cameraOutline, checkmarkCircleOutline, checkmarkOutline, chevronForwardOutline, closeOutline, copyOutline, createOutline, fingerPrintOutline, imageOutline, keypadOutline, lockClosedOutline, logOutOutline, moonOutline, notificationsOffOutline, notificationsOutline, personAddOutline, phonePortraitOutline, qrCodeOutline, refreshOutline, scanOutline, shareSocialOutline, shieldCheckmarkOutline, sunnyOutline, trashOutline, warningOutline } from 'ionicons/icons';
+import { arrowBackOutline, bookOutline, cloudDownloadOutline, swapHorizontalOutline, backspaceOutline, cameraOutline, checkmarkCircleOutline, checkmarkOutline, chevronForwardOutline, closeOutline, copyOutline, createOutline, fingerPrintOutline, imageOutline, keypadOutline, lockClosedOutline, logOutOutline, moonOutline, notificationsOffOutline, notificationsOutline, personAddOutline, phonePortraitOutline, qrCodeOutline, refreshOutline, scanOutline, shareSocialOutline, shieldCheckmarkOutline, sunnyOutline, trashOutline, warningOutline } from 'ionicons/icons';
 import { AccountService, accountMessageDuration } from '../../core/services/account.service';
 import { AuthService } from '../../core/services/auth.service';
 import { LiveDeviceLinkComponent } from './live-device-link.component';
@@ -42,7 +42,7 @@ import { RecoveryEmailComponent, RecoveryEmailState } from '../../shared/recover
 import { LauncherAppearanceComponent } from '../../shared/launcher-appearance.component';
 import { AccountSwitcherComponent } from '../../shared/account-switcher.component';
 import { NIVRA_PUBLIC_SITE_URL } from '../../core/release';
-import { AccountNavigationComponent, type AccountSectionId } from './account-navigation.component';
+import { ACCOUNT_SEARCH_SECTIONS, AccountNavigationComponent, type AccountSectionId } from './account-navigation.component';
 import { AccountIdentityRecoveryComponent } from './account-identity-recovery.component';
 import { DeviceAuthorityComponent } from './device-authority.component';
 import { DeviceAuthorityService } from '../../core/services/device-authority.service';
@@ -56,6 +56,8 @@ interface ProfileDraft {
   isDiscoverable: boolean; allowStoryReposts: boolean;
 }
 
+type SettingsScreen = AccountSectionId | 'account-switch' | 'account-recovery' | 'account-updates';
+
 @Component({
   selector: 'app-account',
   standalone: true,
@@ -63,7 +65,7 @@ interface ProfileDraft {
   templateUrl: './account.page.html',
   styleUrls: ['./account.page.scss', './account-security.scss'],
 })
-export class AccountPage implements OnInit, AfterViewInit, OnDestroy {
+export class AccountPage implements OnInit, OnDestroy {
   @ViewChild('accountSurface') private accountSurface?: ElementRef<HTMLElement>;
   readonly auth = inject(AuthService);
   readonly account = inject(AccountService);
@@ -224,7 +226,7 @@ export class AccountPage implements OnInit, AfterViewInit, OnDestroy {
   readonly pinSlots = [0, 1, 2, 3];
 
   constructor() {
-    addIcons({ backspaceOutline, cameraOutline, checkmarkCircleOutline, checkmarkOutline, chevronForwardOutline, closeOutline, copyOutline, createOutline, fingerPrintOutline, imageOutline, keypadOutline, lockClosedOutline, logOutOutline, moonOutline, notificationsOffOutline, notificationsOutline, personAddOutline, phonePortraitOutline, qrCodeOutline, refreshOutline, scanOutline, shareSocialOutline, shieldCheckmarkOutline, sunnyOutline, trashOutline, warningOutline });
+    addIcons({ arrowBackOutline, bookOutline, cloudDownloadOutline, swapHorizontalOutline, backspaceOutline, cameraOutline, checkmarkCircleOutline, checkmarkOutline, chevronForwardOutline, closeOutline, copyOutline, createOutline, fingerPrintOutline, imageOutline, keypadOutline, lockClosedOutline, logOutOutline, moonOutline, notificationsOffOutline, notificationsOutline, personAddOutline, phonePortraitOutline, qrCodeOutline, refreshOutline, scanOutline, shareSocialOutline, shieldCheckmarkOutline, sunnyOutline, trashOutline, warningOutline });
     effect(() => {
       const scope = this.currentScope();
       const draft = this.privacyDraft();
@@ -251,15 +253,8 @@ export class AccountPage implements OnInit, AfterViewInit, OnDestroy {
     });
   }
 
-  ngAfterViewInit(): void {
-    const openFragment = (fragment: string | null) => {
-      if (ACCOUNT_SEARCH_SECTIONS.some(section => section.id === fragment)) this.openAccountSectionById(fragment as AccountSectionId);
-    };
-    openFragment(this.route?.snapshot.fragment || null);
-    this.fragmentSub = this.route?.fragment?.subscribe(openFragment);
-  }
-
   async ngOnInit(): Promise<void> {
+    this.fragmentSub = this.route?.fragment?.subscribe(fragment => this.showSection(fragment));
     this.initializeTheme();
     this.listenForAliasChecks();
     await this.reload();
@@ -268,6 +263,7 @@ export class AccountPage implements OnInit, AfterViewInit, OnDestroy {
   ngOnDestroy(): void {
     this.active = false;
     this.fragmentSub?.unsubscribe();
+    if (this.settingsFrame !== undefined) cancelAnimationFrame(this.settingsFrame);
     this.aliasCheckSub?.unsubscribe();
     if (this.noticeTimer !== null) {
       window.clearTimeout(this.noticeTimer);
@@ -583,14 +579,18 @@ export class AccountPage implements OnInit, AfterViewInit, OnDestroy {
     });
   }
 
-  async setProfilePhotoVisibility(value: string): Promise<void> {
+  async setProfilePhotoVisibility(value: string, select?: HTMLSelectElement): Promise<void> {
+    const scope = this.currentScope();
     const visibility = this.normalizeVisibility(value);
     if (!this.account.privacy() || this.account.privacy()?.profilePhotoVisibility === visibility) return;
     await this.run(async () => {
       await this.account.updatePrivacy({ profilePhotoVisibility: visibility });
+      if (!this.isCurrent(scope)) return;
       this.appSettings.set('profilePhotoVisibility', visibility);
       this.notice = this.t('ACCOUNT.PHOTO_PRIVACY_UPDATED', 'Privacidad de la foto actualizada en todos tus dispositivos.');
     });
+    // Keep the control and its explanatory text consistent if saving failed.
+    if (select && this.isCurrent(scope)) select.value = this.account.privacy()?.profilePhotoVisibility || 'contacts';
   }
 
   patchPrivacy(key: keyof PrivacySettings, value: boolean | number | string | null): void {
@@ -1090,16 +1090,79 @@ export class AccountPage implements OnInit, AfterViewInit, OnDestroy {
       || (!!device.hardwareId && device.hardwareId === current.device.hardwareId));
   }
 
-  openAccountSectionById(id: AccountSectionId): void {
-    const section = this.accountSurface?.nativeElement.querySelector<HTMLDetailsElement>(`details[id="${id}"]`);
-    if (section) this.openAccountSection(section);
+  readonly activeSection = signal<SettingsScreen | null>(null);
+  private menuScrollTop = 0;
+  private settingsFrame?: number;
+  private focusReturn?: HTMLElement;
+
+  private validSection(fragment: string | null): fragment is SettingsScreen {
+    return fragment === 'account-switch' || fragment === 'account-recovery'
+      || (fragment === 'account-updates' && (this.desktopUpdates.supported || this.androidUpdates.supported))
+      || ACCOUNT_SEARCH_SECTIONS.some(section => section.id === fragment);
   }
 
-  openAccountSection(section: HTMLDetailsElement): void {
-    section.open = true;
-    section.querySelector('summary')?.focus({ preventScroll: true });
-    section.scrollIntoView({ block: 'start', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+  sectionTitle(id: SettingsScreen): string {
+    if (id === 'account-switch') return this.t('ACCOUNTS.TITLE', 'Tus cuentas');
+    if (id === 'account-recovery') return this.t('ACCOUNT.PROFILE_RECOVERY', 'Recuperación de cuenta');
+    if (id === 'account-updates') return this.t('UPDATE.ACCOUNT_TITLE', 'Actualizaciones de Nivra');
+    if (id === 'account-identity' && this.identityMode() !== 'ghost') return this.t('ACCOUNT.IDENTITY_PUBLIC', 'Público controlado');
+    const row = ACCOUNT_SEARCH_SECTIONS.find(item => item.id === id);
+    return row ? this.t(row.labelKey, row.label) : this.t('ACCOUNT.TITLE', 'Cuenta');
   }
+
+  private showSection(fragment: string | null): void {
+    const next = this.validSection(fragment) ? fragment : null;
+    const previous = this.activeSection();
+    if (next === previous) return;
+    const root = this.accountSurface?.nativeElement;
+    if (previous === 'account-link') void this.stopQrScanner();
+    if (!previous && root) {
+      const focused = document.activeElement;
+      this.focusReturn = focused instanceof HTMLElement && root.contains(focused) ? focused : undefined;
+      this.menuScrollTop = root.scrollTop;
+    }
+    this.activeSection.set(next);
+    if (this.settingsFrame !== undefined) cancelAnimationFrame(this.settingsFrame);
+    this.settingsFrame = requestAnimationFrame(() => {
+      this.settingsFrame = undefined;
+      if (!this.active || this.activeSection() !== next) return;
+      const surface = this.accountSurface?.nativeElement;
+      if (!surface) return;
+      const y = next ? 0 : this.menuScrollTop;
+      if (surface.scrollTop || y) surface.scrollTop = y;
+      const target = next ? surface.querySelector<HTMLElement>('#settings-heading')
+        : this.focusReturn?.isConnected ? this.focusReturn
+        : surface.querySelector<HTMLElement>(`[data-section="${previous}"]`);
+      target?.focus({ preventScroll: true });
+    });
+  }
+
+  openAccountSectionById(id: SettingsScreen): void {
+    if (!this.validSection(id) || this.activeSection() === id) return;
+    void this.router.navigate(['/app/account'], {
+      fragment: id, queryParamsHandling: 'preserve',
+      state: { nivraSettings: id },
+    });
+  }
+
+  backToSettings(): void {
+    const current = this.activeSection();
+    if (!current) return;
+    if (window.history.state?.nivraSettings === current && window.history.length > 1) {
+      window.history.back();
+    } else {
+      // A deep link may have come from Chats, the guide or outside the app.
+      void this.router.navigate(['/app/account'], { replaceUrl: true, queryParamsHandling: 'preserve' });
+    }
+  }
+
+  @HostListener('document:ionBackButton', ['$event'])
+  onSettingsBack(event: Event): void {
+    if (this.activeSection() && /^\/app\/account\/?(?:[?#]|$)/.test(this.router.url)) {
+      (event as BackButtonEvent).detail.register(10, () => this.ngZone.run(() => this.backToSettings()));
+    }
+  }
+
 
   requestDeviceRevocation(device: NivraDevice): void {
     if (this.saving || !this.active || this.isCurrentDevice(device)

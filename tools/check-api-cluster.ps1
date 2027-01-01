@@ -1,6 +1,7 @@
 param(
     [string[]]$ApiBaseUrl = @('https://nivrapp-secure.onrender.com', 'https://nivrapp-secure-eaqi.onrender.com', 'https://nivra-webapp-secure.onrender.com'),
     [ValidateRange(1,2147483647)][int]$ExpectedCallProtocol = 2,
+    [ValidatePattern('\A[0-9]+\.[0-9]+\.[0-9]+\z')][string]$ExpectedVersion,
     [ValidatePattern('(?-i)\A[0-9a-f]{64}\z')][string]$ExpectedClusterFingerprint
 )
 $ErrorActionPreference = 'Stop'
@@ -42,6 +43,18 @@ $rows = foreach ($base in $ApiBaseUrl) {
     }
 }
 $rows | Format-Table Api,Version,Database,ApiFailover,MultiInstance,Storage,Redis,DurableKey,Fcm,WebPush,Groups,Relay,Protocol,Pin,Milliseconds -AutoSize | Out-String -Width 230 | Write-Output
+if (@($rows | Where-Object { $_.Version } | Select-Object -ExpandProperty Version -Unique).Count -gt 1) {
+    Write-Warning 'Mixed API versions. Shared infrastructure alone does not guarantee compatible authentication, message delivery and history recovery.'
+}
+if ($ExpectedVersion) {
+    $mismatch = @($rows | Where-Object { $_.Version -cne $ExpectedVersion })
+    if ($mismatch.Count) {
+        foreach ($entry in $mismatch) {
+            Write-Warning ($entry.Api + ': expected ' + $ExpectedVersion + ', reported ' + $entry.Version)
+        }
+        exit 3
+    }
+}
 $pins = @($rows | Where-Object { $_.Pin } | Select-Object -ExpandProperty ClusterFingerprint -Unique)
 $coreReadyRows = @($rows | Where-Object { Test-CoreReadiness $_ })
 if ($ExpectedClusterFingerprint) {

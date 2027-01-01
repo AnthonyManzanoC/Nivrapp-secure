@@ -95,6 +95,56 @@ describe('chat history recovery and loading continuity', () => {
     expect(service.selectConversation).toHaveBeenCalledOnceWith('bob_chat');
   });
 
+  it('confirms only readable messages belonging to this device, and confirms the gap after repair', async () => {
+    const service = linkedHarness();
+    service.ackDelivered = (ChatService.prototype as any).ackDelivered.bind(service);
+    const incoming = envelope('gap');
+    const sibling = envelope('sibling');
+    sibling.recipients[0].deviceId = 'alice-other';
+    const delivered = { ...envelope('done'), receipts: [{ userId: 'alice', deviceId: 'alice-browser', deliveredAt: '2026-10-01T12:00:00Z' }] };
+    const decrypt = service.decryptOwnRecipientPayload;
+    service.decryptOwnRecipientPayload = async (...args: any[]) => args[4].id === 'gap' ? null : decrypt(...args);
+    service.sendReceipt = jasmine.createSpy().and.resolveTo();
+    await service.ingestMessageBatch([incoming, sibling, delivered], true);
+    expect(service.sendReceipt).not.toHaveBeenCalled();
+    expect(service.pendingHistoryEnvelopes.has('gap')).toBeTrue();
+    await service.ingestMessageBatch([incoming, envelope('ok'), sibling, delivered], false);
+    expect(service.api.post.calls.allArgs()).toEqual([['/messages/sync/ack', { messageIds: ['ok'] }]]);
+    service.decryptOwnRecipientPayload = decrypt;
+    await service.ingestMessageBatch([incoming], false);
+    expect(service.api.post.calls.mostRecent().args).toEqual(['/messages/sync/ack', { messageIds: ['gap'] }]);
+    const rows = service.messagesByConversation().chat.filter((row: any) => row.id === 'gap');
+    expect(rows.length).toBe(1);
+    expect(rows[0].decryptError).toBeFalse();
+  });
+
+  it('splits long delivery confirmations and stops at an account switch', async () => {
+    const service = harness();
+    const rows = Array.from({ length: 501 }, (_, index) => envelope('replay-' + index));
+    await service.ackDelivered([...rows, rows[0]]);
+    expect(service.api.post.calls.allArgs().map((args: any[]) => args[1].messageIds.length)).toEqual([500, 1]);
+    expect(service.api.post.calls.mostRecent().args[1].messageIds).toEqual(['replay-500']);
+    service.api.post.calls.reset();
+    service.api.post.and.callFake(() => { service.auth.session.set(session('bob')); return of({}); });
+    await service.ackDelivered(rows);
+    expect(service.api.post).toHaveBeenCalledTimes(1);
+  });
+
+  it('revisits original envelopes when no archive has been uploaded for the selected chat', fakeAsync(() => {
+    const service = linkedHarness();
+    service.accountArchive = { revisitConversation: jasmine.createSpy() };
+    service.network = { onlineHint: () => true };
+    service.selectedMessages = () => service.messagesByConversation().chat;
+    service.messagesByConversation.set({ chat: [{ ...message('missing'), decryptError: true }, message('present')] });
+    service.api.post.and.returnValue(of({ messages: [envelope('missing')], deletedMessages: [] }));
+    service.revisitHistory('other');
+    service.revisitHistory('chat');
+    service.revisitHistory('chat');
+    tick(350); flushMicrotasks();
+    expect(service.api.post).toHaveBeenCalledOnceWith('/messages/history-recovery', { messageIds: ['missing'] });
+    expect(service.selectedMessages().find((item: any) => item.id === 'missing').decryptError).toBeFalse();
+  }));
+
   it('repairs a read-before-delivery gap by ID without reading the next message', fakeAsync(() => {
     const service = linkedHarness();
     service.api.post.and.returnValue(of({ messages: [envelope('read'), envelope('new'), envelope('other', 'private')], deletedMessages: [] }));
@@ -241,16 +291,23 @@ describe('chat history recovery and loading continuity', () => {
     const service = harness(); useRealIngestion(service); enableAutomaticRecovery(service);
     service.messagesByConversation.set({ chat: [{ ...message(), decryptError: true }] });
     service.invalidateKeyDirectories = jasmine.createSpy();
+    service.textOutbox = { resumeNetwork: jasmine.createSpy() };
     service.resumeSoftSync = jasmine.createSpy().and.resolveTo();
     void service.retryRecoveredHistory(); flushMicrotasks();
     expect(service.localHistoryCheckState()).toBe('unavailable');
     service.api.post.and.returnValue(of({ messages: [envelope('old')], deletedMessages: [] }));
     void service.handleRealtimeConnected(); void service.handleRealtimeConnected(); tick(400); flushMicrotasks();
-    expect(service.api.post).toHaveBeenCalledTimes(2);
+    const expected = [
+      ['/messages/history-recovery', { messageIds: ['old'] }],
+      ['/messages/history-recovery', { messageIds: ['old'] }],
+      ['/messages/sync/ack', { messageIds: ['old'] }],
+    ];
+    expect(service.textOutbox.resumeNetwork).toHaveBeenCalled();
+    expect(service.api.post.calls.allArgs()).toEqual(expected);
     expect(service.messagesByConversation().chat[0].payload.text).toBe('Recovered old');
     expect(service.localHistoryCheckState()).toBe('idle');
     void service.handleRealtimeConnected(); tick(400); flushMicrotasks();
-    expect(service.api.post).toHaveBeenCalledTimes(2);
+    expect(service.api.post.calls.allArgs()).toEqual(expected);
   }));
 
   it('removes the protected bubble when a recovered envelope proves to be an edit, retaining the delivery', async () => {
@@ -267,7 +324,7 @@ describe('chat history recovery and loading continuity', () => {
     service.upsertMessage(placeholder, { persist: false });
     expect(service.messagesByConversation().chat.map((row: any) => row.payload.text)).toEqual(['Revised']);
     expect(service.hasUnreadableHistory()).toBeFalse();
-    expect(service.api.post).not.toHaveBeenCalled();
+    expect(service.api.post).toHaveBeenCalledOnceWith('/messages/sync/ack', { messageIds: ['edit'] });
     expect(service.deviceHistory.markHistoryReadable).toHaveBeenCalledTimes(1);
   });
 
@@ -279,8 +336,9 @@ describe('chat history recovery and loading continuity', () => {
     void service.retryRecoveredHistory(); flushMicrotasks();
     expect(service.localHistoryCheckState()).toBe('retryable');
     tick(2500); flushMicrotasks();
-    expect(service.api.post).toHaveBeenCalledTimes(2);
-    expect(service.api.post.calls.allArgs().every((args: any[]) => args[0] === '/messages/history-recovery')).toBeTrue();
+    expect(service.api.post.calls.allArgs().map((args: any[]) => args[0])).toEqual([
+      '/messages/history-recovery', '/messages/history-recovery', '/messages/sync/ack',
+    ]);
     expect(service.deviceHistory.requestHistory).not.toHaveBeenCalled();
     expect(service.messagesByConversation().chat[0].decryptError).toBeFalse();
     expect(service.localHistoryCheckState()).toBe('idle');
@@ -293,7 +351,10 @@ describe('chat history recovery and loading continuity', () => {
     void service.retryRecoveredHistory(); flushMicrotasks(); tick(30_000);
     expect(service.api.post).toHaveBeenCalledTimes(1);
     online = true; service.wakeHistoryRecovery(); tick(400); flushMicrotasks();
-    expect(service.api.post).toHaveBeenCalledTimes(2); expect(service.localHistoryCheckState()).toBe('idle');
+    expect(service.api.post.calls.allArgs().map((args: any[]) => args[0])).toEqual([
+      '/messages/history-recovery', '/messages/history-recovery', '/messages/sync/ack',
+    ]);
+    expect(service.localHistoryCheckState()).toBe('idle');
   }));
 
   it('limits automatic HTTP attempts and does not repeatedly decrypt when an original key is missing', fakeAsync(() => {
@@ -405,7 +466,10 @@ describe('chat history recovery and loading continuity', () => {
     service.messagesByConversation.set({ chat: [{ ...message('old-cache'), decryptError: true }, recent] });
     service.api.post.and.returnValue(of({ messages: [envelope('old-cache'), envelope('not-requested')], deletedMessages: [] }));
     await service.retryRecoveredHistory();
-    expect(service.api.post).toHaveBeenCalledOnceWith('/messages/history-recovery', { messageIds: ['old-cache'] });
+    expect(service.api.post.calls.allArgs()).toEqual([
+      ['/messages/history-recovery', { messageIds: ['old-cache'] }],
+      ['/messages/sync/ack', { messageIds: ['old-cache'] }],
+    ]);
     const recovered = service.messagesByConversation().chat.find((item: any) => item.id === 'old-cache');
     expect(recovered.decryptError).toBeFalse(); expect(recovered.payload.text).toBe('Recovered old-cache');
     expect(service.messagesByConversation().chat).toContain(recent);
@@ -474,7 +538,10 @@ describe('chat history recovery and loading continuity', () => {
     service.messagesByConversation.set({ chat: Array.from({ length: 201 }, (_value, index) => ({ ...message(`old-${index}`), decryptError: true })) });
     service.api.post.and.callFake((_url: string, body: { messageIds: string[] }) => of({ messages: body.messageIds.map(id => envelope(id)), deletedMessages: [] }));
     await service.retryRecoveredHistory();
-    const requests = service.api.post.calls.allArgs().map((args: any[]) => args[1].messageIds as string[]);
+    const batches = (path: string) => service.api.post.calls.allArgs().filter((args: any[]) => args[0] === path)
+      .map((args: any[]) => args[1].messageIds as string[]);
+    const requests = batches('/messages/history-recovery');
+    expect(batches('/messages/sync/ack')).toEqual(requests);
     expect(requests.map((ids: string[]) => ids.length)).toEqual([100, 100, 1]);
     expect(new Set(requests.flat()).size).toBe(201);
     expect(service.messagesByConversation().chat.every((item: any) => !item.decryptError)).toBeTrue();

@@ -9,6 +9,7 @@ import { SignalrService } from '../../core/services/signalr.service';
 import { UnreadTabService } from '../../core/services/unread-tab.service';
 import { ClientCompatibilityService } from '../../core/services/client-compatibility.service';
 import { AppLockService } from '../../core/services/app-lock.service';
+import { LauncherAppearanceService } from '../../core/services/launcher-appearance.service';
 import { NivraApiService } from '../../core/services/nivra-api.service';
 import { TranslateService } from '../../core/services/translate.service';
 import { AccountSessionSummary } from '../../core/services/account-sessions.service';
@@ -45,6 +46,7 @@ describe('saved-account navigation shortcut', () => {
       { provide: SignalrService, useValue: { connected: signal(true) } }, { provide: UnreadTabService, useValue: { unreadChats: signal(0) } },
       { provide: ClientCompatibilityService, useValue: { check: jasmine.createSpy('check').and.resolveTo(), updateRequired: signal(false) } },
       { provide: AppLockService, useValue: { isContentLocked: locked } },
+      { provide: LauncherAppearanceService, useValue: { current: signal('original') } },
       { provide: NivraApiService, useValue: { baseUrl: 'https://fixture.invalid' } },
       { provide: TranslateService, useValue: { instant: (_key: string, fallback: string) => fallback, currentLanguage: signal('es') } },
     ] }).compileComponents();

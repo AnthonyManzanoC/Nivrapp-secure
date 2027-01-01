@@ -49,7 +49,7 @@ export async function sealAccountHistory(secret: AccountIdentitySecret, message:
   const receivedAt = Date.parse(message.at);
   const clientMessageId = message.clientMessageId ?? message.id;
   if (message.decryptError || message.deleteAfterRead || !message.payload || message.payload.type === 'view-once-opened'
-    || message.expiresAt && Date.parse(message.expiresAt) <= Date.now() || !Number.isFinite(receivedAt)
+    || message.expiresAt != null && !(Date.parse(message.expiresAt) > Date.now()) || !Number.isFinite(receivedAt)
     || ![message.id, message.conversationId, message.senderUserId, message.senderDeviceId].every(value => typeof value === 'string' && identifier.test(value)) || message.id.length > 64
     || typeof clientMessageId !== 'string' || !clientMessageId.trim() || clientMessageId.length > 128) {
     throw new AccountHistoryUnsupportedMessage('Este mensaje no puede guardarse en el historial.');

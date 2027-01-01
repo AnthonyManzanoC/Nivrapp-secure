@@ -179,6 +179,120 @@ describe('call session isolation', () => {
     (service as any).cleanup({ remember: false });
   }));
 
+  it('keeps healthy direct media off LiveKit even if the connected event is late', fakeAsync(() => {
+    const remote = connectPair();
+    const credentials = spyOn<any>(service, 'liveKitCredentialsForCall');
+    const connect = spyOn<any>(service, 'connectLiveKitRoom');
+    tick(4_999);
+    remote.connection.iceConnectionState = 'connected';
+    tick(15_000);
+    expect(service.phase()).toBe('connected');
+    expect(api.post).not.toHaveBeenCalled();
+    expect(credentials).not.toHaveBeenCalled();
+    expect(connect).not.toHaveBeenCalled();
+    (service as any).cleanup({ remember: false });
+  }));
+
+  it('reconciles a lost upgrade response from polling without repeating the POST', fakeAsync(() => {
+    const migrate = spyOn<any>(service, 'migrateDirectCallToGroupRoom').and.resolveTo();
+    api.post.and.returnValue(throwError(() => ({ status: 0 })));
+    connectPair();
+    tick(5_000);
+    void (service as any).applyActiveCallUpdate(directRelayFixture());
+    (service as any).scheduleDirectRelay(true);
+    tick(50);
+    expect(api.post).toHaveBeenCalledTimes(1);
+    expect(migrate).not.toHaveBeenCalled();
+    void (service as any).applyActiveCallUpdate(directRelayFixture('me', true));
+    flushMicrotasks();
+    expect(migrate).toHaveBeenCalledTimes(1);
+    (service as any).cleanup({ remember: false });
+  }));
+
+  for (const recovers of [true, false]) {
+    it(`restarts ICE once on a double disconnect and ${recovers ? 'stays direct on recovery' : 'upgrades after 5s'}`, fakeAsync(() => {
+      const remote = connectPair();
+      const restart = spyOn<any>(service, 'createAndSendOffer').and.resolveTo();
+      spyOn<any>(service, 'migrateDirectCallToGroupRoom').and.resolveTo();
+      api.post.and.returnValue(of(directRelayFixture('me', true)));
+      (service as any).setConnectedPhase();
+      remote.connection.connectionState = remote.connection.iceConnectionState = 'disconnected';
+      (service as any).schedulePeerDisconnectRecovery('peer', remote.connection);
+      (service as any).handlePeerIceState('peer', remote.connection);
+      tick(4_999);
+      expect(restart).toHaveBeenCalledOnceWith('peer', true);
+      expect(api.post).not.toHaveBeenCalled();
+      if (recovers) {
+        remote.connection.connectionState = remote.connection.iceConnectionState = 'connected';
+        (service as any).handlePeerIceState('peer', remote.connection);
+      }
+      tick(1);
+      expect(api.post).toHaveBeenCalledTimes(recovers ? 0 : 1);
+      expect((service as any).usesRoomTransport(service.activeCall())).toBe(!recovers);
+      (service as any).cleanup({ remember: false });
+    }));
+  }
+
+  it('restarts ICE on a new network before a disconnect event without charging for a healthy path', fakeAsync(() => {
+    const remote = connectPair();
+    const restart = spyOn<any>(service, 'createAndSendOffer').and.resolveTo();
+    remote.connection.connectionState = remote.connection.iceConnectionState = 'connected';
+    (service as any).setConnectedPhase();
+    void (service as any).recoverAfterNetworkChange(true);
+    tick(5_001);
+    expect(restart).toHaveBeenCalledOnceWith('peer', true);
+    expect(service.phase()).toBe('connected');
+    expect(api.post).not.toHaveBeenCalled();
+    (service as any).cleanup({ remember: false });
+  }));
+
+  it('drops a pending direct offer if the encrypted room takes over before delivery', async () => {
+    const direct = directRelayFixture();
+    service.activeCall.set(direct);
+    let finish!: (value: string) => void;
+    spyOn<any>(service, 'encryptCallSignalForUser').and.returnValue(new Promise<string>(resolve => finish = resolve));
+    const pending = (service as any).sendCallSignal(direct, 'peer', 'offer', {});
+    service.activeCall.set(directRelayFixture('me', true));
+    finish('delayed-offer');
+    await pending;
+    expect(api.post).not.toHaveBeenCalled();
+  });
+
+  it('keeps direct tracks through a failed room join and retires the peer only after a successful retry', async () => {
+    const remote = connectPair();
+    const local = document.createElement('canvas').captureStream();
+    const camera = local.getVideoTracks()[0];
+    const pending = document.createElement('canvas').captureStream();
+    const pendingCamera = pending.getVideoTracks()[0];
+    service.localStream.set(local);
+    (service as any).pendingRemoteStreams.set('peer', pending);
+    const relay = directRelayFixture('me', true);
+    relay.type = 'Video';
+    const connect = spyOn<any>(service, 'connectLiveKitRoom').and.rejectWith(new Error('offline'));
+    await (service as any).applyActiveCallUpdate(relay);
+    await (service as any).groupMigrationPromise;
+    expect(service.phase()).toBe('failed');
+    expect(remote.connection.close).not.toHaveBeenCalled();
+    expect(camera.readyState).toBe('live');
+    expect(pendingCamera.readyState).toBe('live');
+    const disconnect = jasmine.createSpy().and.resolveTo();
+    connect.and.callFake(async () => {
+      expect(service.optimizingConnection()).toBeTrue();
+      expect(remote.connection.close).not.toHaveBeenCalled();
+      (service as any).liveKitRoom = { disconnect, removeAllListeners: jasmine.createSpy() };
+      (service as any).setConnectedPhase();
+    });
+    await service.retryConnection();
+    expect(remote.connection.close).toHaveBeenCalledTimes(1);
+    expect((service as any).pendingRemoteStreams.size).toBe(0);
+    expect(pendingCamera.readyState).toBe('ended');
+    expect(camera.readyState).toBe('live');
+    expect(service.optimizingConnection()).toBeFalse();
+    service.releaseLocalResources();
+    expect(disconnect).toHaveBeenCalledTimes(1);
+    expect(camera.readyState).toBe('ended');
+  });
+
   it('publishes the existing direct microphone and camera without reacquiring either', async () => {
     const call = directRelayFixture('me', true);
     call.type = 'Video';
@@ -2279,6 +2393,33 @@ describe('call session isolation', () => {
       (service as any).liveKitRoom = null;
       alice.stop();
       bob.stop();
+    }
+  });
+
+  it('reconciles a late third participant, departure and rejoin without replacing the other group camera', () => {
+    const cameras = Array.from({ length: 3 }, () => document.createElement('canvas').captureStream().getVideoTracks()[0]);
+    const participant = (identity: string, camera: MediaStreamTrack) => ({
+      identity, trackPublications: new Map([['camera', { source: 'camera', track: { mediaStreamTrack: camera } }]]),
+    });
+    const participants = new Map([['alice', participant('alice', cameras[0])]]);
+    (service as any).liveKitRoom = { remoteParticipants: participants };
+    try {
+      (service as any).refreshLiveKitRemoteStreams();
+      const alice = service.remoteStreams()['alice'];
+      participants.set('bob', participant('bob', cameras[1]));
+      (service as any).refreshLiveKitRemoteStreams();
+      expect(service.remoteStreams()['bob'].getVideoTracks()).toEqual([cameras[1]]);
+      participants.delete('bob');
+      (service as any).refreshLiveKitRemoteStreams();
+      expect(Object.keys(service.remoteStreams())).toEqual(['alice']);
+      participants.set('bob', participant('bob', cameras[2]));
+      (service as any).refreshLiveKitRemoteStreams();
+      (service as any).removeLiveKitRemoteTrack('bob', { mediaStreamTrack: cameras[1] });
+      expect(service.remoteStreams()['bob'].getVideoTracks()).toEqual([cameras[2]]);
+      expect(service.remoteStreams()['alice']).toBe(alice);
+    } finally {
+      (service as any).liveKitRoom = null;
+      cameras.forEach(camera => camera.stop());
     }
   });
 

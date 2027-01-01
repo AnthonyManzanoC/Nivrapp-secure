@@ -1,9 +1,16 @@
 import { HttpErrorResponse, HttpHandlerFn, HttpRequest, HttpResponse } from '@angular/common/http';
 import { inject } from '@angular/core';
-import { catchError, from, switchMap, tap, throwError, timeout, TimeoutError } from 'rxjs';
+import { catchError, EMPTY, finalize, from, switchMap, takeUntil, tap, throwError, timeout, TimeoutError, timer } from 'rxjs';
 import { ApiEndpointPool } from '../services/api-endpoint-pool.service';
 import { AuthService } from '../services/auth.service';
 import { NetworkPolicyService } from '../services/network-policy.service';
+
+// Each of these POST endpoints only reads data. Exclude writes such as
+// claiming a one-time prekey, marking a message read or sending ciphertext.
+const chatQueries = new Set([
+  '/keys/batch', '/ratchet/olm/directory', '/messages/sent-status',
+  '/messages/history-recovery', '/messages/sync/read-state',
+]);
 
 export function apiFailoverInterceptor(req: HttpRequest<unknown>, next: HttpHandlerFn) {
   const pool = inject(ApiEndpointPool);
@@ -22,8 +29,9 @@ export function apiFailoverInterceptor(req: HttpRequest<unknown>, next: HttpHand
   // Resolution verifies an identifier without creating or rotating a session.
   const resolvingLogin = req.method === 'POST' && path === '/auth/login'
     && (req.body as { resolveOnly?: unknown } | null)?.resolveOnly === true;
-  const safe = resolvingLogin || req.method === 'GET' || req.method === 'HEAD'
-    || (req.method === 'POST' && (path === '/keys/batch' || path === '/auth/credential')) || idempotentMessage;
+  const chatRead = req.method === 'POST' && chatQueries.has(path);
+  const safe = resolvingLogin || req.method === 'GET' || req.method === 'HEAD' || chatRead
+    || (req.method === 'POST' && path === '/auth/credential') || idempotentMessage;
   // Downloads and uploads keep their own progress/limits; small read requests cannot hang forever.
   let smallBody = req.body == null;
   if (!smallBody && !(req.body instanceof Blob || req.body instanceof ArrayBuffer || req.body instanceof FormData)) {
@@ -44,7 +52,20 @@ export function apiFailoverInterceptor(req: HttpRequest<unknown>, next: HttpHand
   const claimingCall = req.method === 'POST' && /^\/calls\/(?:start|[^/]+\/claim)$/.test(path);
   return from(pool.prepareForRequest(claimingCall || (req.method === 'POST' && path.startsWith('/auth/')))).pipe(switchMap(() => {
     const target = pool.rewrite(req.url);
-    return send(target).pipe(catchError(error => {
+    const standbySelected = Symbol('verified standby');
+    let pending = true;
+    const initial = send(target);
+    const response = chatRead && limited ? initial.pipe(
+      takeUntil(timer(network.probeTimeoutMs()).pipe(
+        switchMap(() => from(pool.checkSlowRead(target, () => pending && sameSession()))),
+        switchMap(changed => changed ? throwError(() => standbySelected) : EMPTY),
+      )),
+      finalize(() => { pending = false; }),
+    ) : initial;
+    return response.pipe(catchError(error => {
+      if (error === standbySelected) {
+        return sameSession() ? send(pool.rewrite(req.url)) : throwError(() => new Error('Session changed'));
+      }
       if (error instanceof TimeoutError) network.recordTimeout();
       const oldHybridNode = hybridWrite && error instanceof HttpErrorResponse && error.status === 404 && !error.error?.code;
       if (!sameSession() || !(oldHybridNode || error instanceof TimeoutError || (error instanceof HttpErrorResponse

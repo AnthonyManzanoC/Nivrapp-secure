@@ -773,7 +773,6 @@ export class ChatService implements OnDestroy {
       for (const deleted of bootstrap.deletedMessages ?? []) this.applyMessageDeleted(deleted);
       await this.ingestMessageBatch(messages, false, context, historyGenerations);
       if (!current()) return;
-      await this.ackDelivered(messages);
       void this.refreshPresenceForConversations().catch(() => undefined);
       const firstBootstrap = !this.hasBootstrappedSession;
       this.hasBootstrappedSession = true;
@@ -861,8 +860,6 @@ export class ChatService implements OnDestroy {
         if (!current()) return false;
         await this.ingestMessageBatch(sync.messages ?? [], false, context, historyGenerations);
         if (!current()) return false;
-        await this.ackDelivered(sync.messages ?? []);
-        if (!current()) return false;
         // Old APIs remain usable, but cannot certify a stable composite scan.
         // Leave its cursor intact until the updated backend is deployed.
         if (typeof sync.hasMore !== 'boolean') return false;
@@ -900,6 +897,9 @@ export class ChatService implements OnDestroy {
 
   private async handleRealtimeConnected(): Promise<void> {
     this.invalidateKeyDirectories();
+    // A SignalR rejoin is often the only connectivity event after Android
+    // wakes or a server restarts. The browser can stay online throughout.
+    this.textOutbox?.resumeNetwork?.();
     // A completed HTTP cursor may be well past a protected row, even when
     // reconnecting without a browser "online" event. Recheck its exact ID.
     if (this.hasUnreadableHistory()) this.wakeHistoryRecovery(true);
@@ -1403,7 +1403,7 @@ export class ChatService implements OnDestroy {
     let status: { messageId?: string } | null;
     try {
       status = await firstValueFrom(this.api.post<{ messageId?: string } | null>('/messages/sent-status',
-        { conversationId, clientMessageId: entry.clientMessageId }).pipe(timeout(8000)));
+        { conversationId, clientMessageId: entry.clientMessageId }).pipe(timeout(this.chatReadTimeoutMs())));
     } catch (error) {
       // Older API nodes lack this optional route. The regular send continues
       // with its original idempotency key, never with a new message identity.
@@ -2579,7 +2579,6 @@ export class ChatService implements OnDestroy {
     retryMissing(answered);
     if (!envelopes.length) return;
     if (envelopes.some(row => !this.conversations().some(chat => chat.id === row.conversationId))) this.networkRecovery?.wake();
-    await this.ackDelivered(envelopes);
   }
 
   private async fetchHistoryBatch(batch: string[], expected: ReadonlyMap<string, string>, context: ChatSendContext,
@@ -2723,6 +2722,8 @@ export class ChatService implements OnDestroy {
         ...state, [message.conversationId]: (state[message.conversationId] ?? []).filter(row => row.id !== message.id || !row.decryptError),
       }));
     }
+    const acknowledgeLive = markDelivered && !decryptError && !this.isViewOnceOpened(vm)
+      && this.needsDeviceReceipt(message, ingestContext);
     if (payload.type === 'reaction') {
       this.applyReactionPayload(
         payload,
@@ -2733,16 +2734,16 @@ export class ChatService implements OnDestroy {
         message.senderDeviceId,
       );
       this.persistExistingMessage(this.stringPayload(payload, 'targetMessageId'));
-      if (markDelivered && !vm.mine) {
-        void this.sendReceipt(message.id, 'Delivered');
+      if (acknowledgeLive) {
+        void this.sendReceipt(message.id, 'Delivered').catch(() => undefined);
       }
       return !decryptError;
     }
     if (payload.type === 'edit') {
       this.applyEditPayload(payload, message.conversationId, message.senderUserId);
       this.persistExistingMessage(this.stringPayload(payload, 'targetMessageId'));
-      if (markDelivered && !vm.mine) {
-        void this.sendReceipt(message.id, 'Delivered');
+      if (acknowledgeLive) {
+        void this.sendReceipt(message.id, 'Delivered').catch(() => undefined);
       }
       return !decryptError;
     }
@@ -2755,14 +2756,14 @@ export class ChatService implements OnDestroy {
         });
         this.removeLocalMessage(message.conversationId, targetMessageId);
       }
-      if (markDelivered && !vm.mine) {
-        void this.sendReceipt(message.id, 'Delivered');
+      if (acknowledgeLive) {
+        void this.sendReceipt(message.id, 'Delivered').catch(() => undefined);
       }
       return !decryptError;
     }
     this.upsertMessage(vm);
-    if (markDelivered && !vm.mine) {
-      void this.sendReceipt(message.id, 'Delivered');
+    if (acknowledgeLive) {
+      void this.sendReceipt(message.id, 'Delivered').catch(() => undefined);
     }
     return !decryptError;
   }
@@ -2813,7 +2814,11 @@ export class ChatService implements OnDestroy {
     const ids = this.selectedMessages().filter(row => row.conversationId === conversationId && row.decryptError
       && !row.deleteAfterRead && !this.isExpiredMessage(row) && !this.removedHistoryMessageIds.has(row.id)).map(row => row.id);
     if (!ids.length) return;
-    this.accountArchive.revisitConversation(session.user.id, session.device.id, ids);
+    this.accountArchive?.revisitConversation(session.user.id, session.device.id, ids);
+    // A missing backup is common on first contact. Re-fetch the original
+    // authorized envelopes, including gaps older than the HTTP cursor. This
+    // shares live hint deduplication and lets a simultaneous import win.
+    this.queueLinkedMessages(conversationId, ids.slice(-50));
   }
 
   private wakeHistoryRecovery(reconnected = false): void {
@@ -2941,16 +2946,25 @@ export class ChatService implements OnDestroy {
 
   private async ingestMessageBatch(messages: MessageResponse[], markDelivered: boolean, context = this.captureSendContext(), historyGenerations: ReadonlyMap<string, number> = new Map(this.conversationHistoryGenerations)): Promise<boolean> {
     let hadDecryptError = false;
+    const delivered: MessageResponse[] = [];
     let index = 0;
     for (const message of messages ?? []) {
       if (!this.isSendContextCurrent(context)) return false;
-      hadDecryptError = !(await this.ingestMessage(message, markDelivered, historyGenerations.get(message.conversationId) ?? 0)) || hadDecryptError;
+      const generation = historyGenerations.get(message.conversationId) ?? 0;
+      const opened = await this.ingestMessage(message, markDelivered, generation);
       if (!this.isSendContextCurrent(context)) return false;
+      if (!opened) hadDecryptError = true;
+      else if (!markDelivered && !this.discardHistoryEnvelope(message, generation)
+        && this.needsDeviceReceipt(message, context)) delivered.push(message);
       if (++index % 8 === 0) {
         await this.yieldToMainThread();
         if (!this.isSendContextCurrent(context)) return false;
       }
     }
+    // A receipt is evidence for this device. An unreadable placeholder is
+    // retried, including on chat open, and acknowledged only once it opens.
+    // Keep slow or unavailable receipt endpoints out of the message path.
+    if (delivered.length) void this.ackDelivered(delivered).catch(() => undefined);
     this.reconcileHistoryReadability();
     return !hadDecryptError;
   }
@@ -4068,19 +4082,23 @@ export class ChatService implements OnDestroy {
     };
   }
 
+  private needsDeviceReceipt(message: MessageResponse, context: ChatSendContext): boolean {
+    return message.senderUserId !== context.userId
+      && message.recipients?.some(recipient => recipient.userId === context.userId && recipient.deviceId === context.deviceId)
+      && !message.receipts?.some(receipt => receipt.userId === context.userId && receipt.deviceId === context.deviceId
+        && (receipt.deliveredAt || receipt.deletedAt));
+  }
+
   private async ackDelivered(messages: MessageResponse[]): Promise<void> {
-    const current = this.auth.session();
-    if (!current) {
-      return;
+    const context = this.captureSendContext();
+    const ids = [...new Set(messages.filter(message => this.needsDeviceReceipt(message, context)
+      && !this.pendingHistoryEnvelopes.has(message.id) && !this.discardHistoryEnvelope(message)).map(message => message.id))];
+    // The API accepts at most 500 IDs. A full keyring replay may span several pages.
+    for (let start = 0; start < ids.length && this.isSendContextCurrent(context); start += 500) {
+      const messageIds = ids.slice(start, start + 500).filter(id => !this.removedHistoryMessageIds?.has(id));
+      if (messageIds.length) await firstValueFrom(this.api.post('/messages/sync/ack', { messageIds })
+        .pipe(timeout(this.chatReadTimeoutMs()))).catch(() => null);
     }
-    const ids = messages
-      .filter((message) => message.senderUserId !== current.user.id)
-      .filter((message) => message.recipients.some((recipient) => recipient.userId === current.user.id))
-      .map((message) => message.id);
-    if (!ids.length) {
-      return;
-    }
-    await firstValueFrom(this.api.post('/messages/sync/ack', { messageIds: ids }).pipe(timeout(this.chatReadTimeoutMs()))).catch(() => null);
   }
 
   private async sendReceipt(messageId: string, kind: 'Delivered' | 'Read' | 'Deleted', options: { opened?: boolean } = {}): Promise<void> {
@@ -4253,7 +4271,14 @@ export class ChatService implements OnDestroy {
     const opening = message.deleteAfterRead && evidence.opened && !this.isViewOnceOpened(message);
     const knownReadAt = message.receipts?.find(receipt => receipt.userId === evidence.userId && receipt.deviceId === evidence.deviceId)?.readAt;
     if (!opening && knownReadAt && Date.parse(knownReadAt) <= Date.parse(evidence.at)) return message;
-    const read = this.withLocalReadReceipt(message, evidence.userId, evidence.deviceId, evidence.at);
+    // A linked session's read clears our badge even before we can open the envelope.
+    // It does not establish a delivery timestamp on this installation.
+    const read: ChatMessageVm = {
+      ...message, status: message.mine ? message.status : 'visto',
+      receipts: mergeReceiptEvidence(message.receipts ?? [], [
+        { userId: evidence.userId, deviceId: evidence.deviceId, readAt: evidence.at },
+      ]),
+    };
     return opening ? this.viewOnceTombstone(read, evidence.at, { deletedByUserId: evidence.userId, deviceId: evidence.deviceId }) : read;
   }
 

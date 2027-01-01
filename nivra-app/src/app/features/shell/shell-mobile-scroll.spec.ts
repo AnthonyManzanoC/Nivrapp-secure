@@ -9,6 +9,7 @@ import { SignalrService } from '../../core/services/signalr.service';
 import { UnreadTabService } from '../../core/services/unread-tab.service';
 import { ClientCompatibilityService } from '../../core/services/client-compatibility.service';
 import { AppLockService } from '../../core/services/app-lock.service';
+import { LauncherAppearanceService } from '../../core/services/launcher-appearance.service';
 import { NivraApiService } from '../../core/services/nivra-api.service';
 import { TranslateService } from '../../core/services/translate.service';
 import { DeviceAuthorityService } from '../../core/services/device-authority.service';
@@ -36,6 +37,7 @@ describe('mobile navigation double tap returns the active tab to its beginning',
       { provide: AppLockService, useValue: { isContentLocked: locked } }, { provide: NivraApiService, useValue: { baseUrl: 'https://fixture.invalid' } },
       { provide: TranslateService, useValue: { instant: (_key: string, fallback: string) => fallback, currentLanguage: signal('es') } },
       { provide: DeviceAuthorityService, useValue: { authority: signal(null) } },
+      { provide: LauncherAppearanceService, useValue: { current: signal('original') } },
     ] }).compileComponents();
     fixture = TestBed.createComponent(ShellPage); fixture.detectChanges(); router = TestBed.inject(Router);
   });
