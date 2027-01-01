@@ -15,7 +15,9 @@ if ([string]::IsNullOrWhiteSpace($ArtifactDirectory)) { $ArtifactDirectory = Joi
 $artifactDirectory = (Resolve-Path -LiteralPath $ArtifactDirectory).Path
 $metadataPath = Join-Path $workspacePath 'Nivra.Api\android-release.json'
 $metadata = Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json
-$apkName = "Nivra-$Version-debug.apk"
+$apkName = "Nivra-$Version-release.apk"
+$legacyApkName = "Nivra-$Version-debug.apk"
+$legacyApkPath = Join-Path $artifactDirectory $legacyApkName
 $apkPath = Join-Path $artifactDirectory $apkName
 $setupName = "Nivra-$Version-Setup.exe"
 $setupPath = Join-Path $artifactDirectory $setupName
@@ -26,10 +28,13 @@ if ($apk.Length -ne $metadata.size -or (Get-FileHash -LiteralPath $apkPath -Algo
 # Windows PowerShell 5.1 can serialize Get-Content's provider metadata as an
 # object and decode BOM-less UTF-8 as ANSI. GitHub requires a plain UTF-8 string.
 $notes = [IO.File]::ReadAllText((Join-Path $artifactDirectory "Nivra-$Version-release-notes.md"), [Text.Encoding]::UTF8)
-$assetPaths = @($apkPath, $setupPath, (Join-Path $artifactDirectory "Nivra-$Version-win32-x64.zip"), (Join-Path $artifactDirectory "Nivra-$Version-SHA256.txt"), $metadataPath, $updateManifestPath)
+$assetPaths = @($apkPath, $setupPath, (Join-Path $artifactDirectory "Nivra-$Version-win32-x64.zip"), $legacyApkPath, (Join-Path $artifactDirectory "Nivra-$Version-SHA256.txt"), $metadataPath, $updateManifestPath)
 foreach ($asset in $assetPaths) { if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) { throw 'A required release artifact is missing.' } }
 $checksumLines = @(Get-Content -LiteralPath (Join-Path $artifactDirectory "Nivra-$Version-SHA256.txt"))
-foreach ($binaryPath in $assetPaths[0..2]) {
+if ((Get-FileHash -LiteralPath $legacyApkPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $metadata.sha256) {
+  throw 'The legacy download alias differs from the release APK.'
+}
+foreach ($binaryPath in $assetPaths[0..3]) {
   $binaryName = [IO.Path]::GetFileName($binaryPath)
   $binaryHash = (Get-FileHash -LiteralPath $binaryPath -Algorithm SHA256).Hash.ToLowerInvariant()
   if ($checksumLines -notcontains "$binaryHash  $binaryName") { throw 'The checksum manifest differs from the release binaries. Run verify-release.ps1 first.' }
@@ -69,7 +74,7 @@ if ($updateManifest.publishedAt -isnot [string] -or
     -not [DateTimeOffset]::TryParse($updateManifest.publishedAt, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$publishedAt)) {
   throw 'The app update manifest needs a valid UTC publication timestamp.'
 }
-Assert-UpdateArtifact -Entry $updateManifest.android -Path $apkPath -ExpectedUrl "https://nivrapp-secure.vercel.app/downloads/$apkName"
+Assert-UpdateArtifact -Entry $updateManifest.android -Path $apkPath -ExpectedUrl "https://nivrapp-secure.vercel.app/downloads/$legacyApkName"
 Assert-UpdateArtifact -Entry $updateManifest.windows -Path $setupPath -ExpectedUrl "https://nivrapp-secure.vercel.app/downloads/$setupName"
 if (-not (Test-JsonInteger $updateManifest.android.versionCode) -or
     $updateManifest.android.versionCode -le 0 -or $updateManifest.android.versionCode -gt [int]::MaxValue -or

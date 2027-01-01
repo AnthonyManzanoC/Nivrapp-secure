@@ -23,6 +23,7 @@ import { environment } from '../../../environments/environment';
 import { NativeSecureVaultService } from './native-secure-vault.service';
 import { ChatLaunchCacheService } from './chat-launch-cache.service';
 import { authErrorMessage } from '../utils/auth-error';
+import { loginProof, resolvedProof } from '../utils/login-credential';
 import { normalizeNivraNumber } from '../utils/nivra-number';
 import { AccountSessionsService } from './account-sessions.service';
 import { NativeOnboardingService } from './native-onboarding.service';
@@ -446,15 +447,21 @@ export class AuthService implements OnDestroy {
     try {
       const device = await this.deviceProfile();
       if (!isCurrent()) return;
-      let identity: { alias: string; userId: string; deviceId?: string | null; identityKey?: string | null; ratchetRegistered?: boolean } | undefined;
+      const identifier = normalizeNivraNumber(normalizedAlias) || `@${normalizedAlias.replace(/^@/, '')}`;
+      let proof = await loginProof(this.api, password, mode === 'register' ? 'new' : 'login', identifier);
+      if (!isCurrent()) return;
+      type Identity = { alias: string; userId: string; deviceId?: string | null; identityKey?: string | null; ratchetRegistered?: boolean; authSalt?: string | null };
+      let identity: Identity | undefined;
       if (mode === 'login') {
-        identity = await firstValueFrom(this.api.post<{ alias: string; userId: string; deviceId?: string | null; identityKey?: string | null; ratchetRegistered?: boolean }>('/auth/login', {
-          alias: normalizeNivraNumber(normalizedAlias) || `@${normalizedAlias.replace(/^@/, '')}`, password, deviceName: device.name,
+        identity = await firstValueFrom(this.api.post<Identity>('/auth/login', {
+          alias: identifier, ...proof, deviceName: device.name,
           hardwareId: device.hardwareId, keyBundle: null, resolveOnly: true,
         }, { skipAuth: true }));
         if (!isCurrent()) return;
         if (!identity || typeof identity.alias !== 'string' || !/^[A-Za-z0-9_.-]{3,32}$/.test(identity.alias)
           || ('userId' in identity && (typeof identity.userId !== 'string' || !identity.userId.trim()))) throw new Error('No se pudo comprobar la identidad de tu cuenta. Actualiza Nivra.');
+        proof = await resolvedProof(proof, password, identity.authSalt);
+        if (!isCurrent()) return;
         normalizedAlias = identity.alias;
       }
       // Older servers resolve only aliases. Keep login usable, but never infer
@@ -474,7 +481,7 @@ export class AuthService implements OnDestroy {
       }
       const payload = {
         alias: mode === 'login' ? `@${normalizedAlias}` : normalizedAlias,
-        password,
+        ...proof,
         deviceName: device.name,
         hardwareId: device.hardwareId,
         displayName: mode === 'register' ? displayName.trim() || normalizedAlias : undefined,
@@ -508,8 +515,10 @@ export class AuthService implements OnDestroy {
       const keys = await this.crypto.createDeviceKeys();
       const device = await this.deviceProfile();
       if (!isCurrent()) return;
+      const proof = await loginProof(this.api, password, 'new');
+      if (!isCurrent()) return;
       const auth = await firstValueFrom(this.api.post<AuthSession>('/auth/register-private', {
-        password, deviceName: device.name, hardwareId: device.hardwareId, keyBundle: keys.keyBundle,
+        ...proof, deviceName: device.name, hardwareId: device.hardwareId, keyBundle: keys.keyBundle,
       }, { skipAuth: true }));
       if (!isCurrent()) return;
       await this.completeAuth(auth, keys, isCurrent, true);

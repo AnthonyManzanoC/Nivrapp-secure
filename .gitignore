@@ -29,4 +29,7 @@ android/app/build/
 tools/jdk/
 *.keystore
 *.jks
+*.p12
+*.dpapi.xml
+*.lineage
 Nivra.Desktop/dist-*/

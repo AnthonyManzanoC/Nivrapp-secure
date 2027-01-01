@@ -211,6 +211,13 @@ describe('add-account production flow integration', () => {
     const login = page.submitAlias();
     // The device profile is asynchronous even on web; wait for the request.
     await new Promise(resolve => setTimeout(resolve, 0));
+    const params = http.expectOne(`${origin}/auth/credential`);
+    expect(params.request.headers.has('Authorization')).toBeFalse();
+    expect(params.request.body).toEqual({purpose:'login', alias:'@bob'});
+    params.flush({}, {status:404, statusText:'Not Found'});
+    await new Promise(resolve => setTimeout(resolve, 0));
+    http.expectOne(`${origin}/client/compatibility`).flush({version:'12.0.7',minimumCallProtocol:2});
+    await new Promise(resolve => setTimeout(resolve, 0));
     const resolve = http.expectOne(`${origin}/auth/login`);
     expect(resolve.request.body.resolveOnly).toBeTrue();
     expect(resolve.request.headers.has('Authorization')).toBeFalse();

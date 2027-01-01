@@ -35,8 +35,9 @@ describe('API endpoint pool isolation and failover', () => {
   afterEach(() => TestBed.resetTestingModule());
 
   it('prefers the available production API and retains the pinned standby', () => {
-    expect(productionEnvironment.apiBaseUrl).toBe('https://nivra-webapp-secure.onrender.com');
+    expect(productionEnvironment.apiBaseUrl).toBe('https://nivrapp-secure.onrender.com');
     expect(productionEnvironment.apiEndpoints).toEqual([
+      'https://nivrapp-secure.onrender.com',
       'https://nivra-webapp-secure.onrender.com',
       'https://nivrapp-secure-eaqi.onrender.com',
     ]);

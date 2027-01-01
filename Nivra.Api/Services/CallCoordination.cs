@@ -80,7 +80,26 @@ public static class CallCoordination
             .OrderByDescending(call => call.StartedAt).FirstOrDefaultAsync(cancellationToken);
 
     public static bool UsesLiveKit(CallSession call, ConversationRecord? conversation) =>
-        conversation?.Type == ConversationType.Group || call.ParticipantUserIds.Count > 2;
+        conversation?.Type == ConversationType.Group || call.ParticipantUserIds.Count > 2 || DirectRelayActive(call);
+
+    private static bool DirectRelayCapable(CallSession call) =>
+        call.MediaEncryption == "livekit-e2ee-v1" && call.Status == CallStatus.Active && call.EndedAt is null &&
+        call.ParticipantUserIds.Count == 2 && call.ParticipantSessions.Count == 2 &&
+        call.ParticipantUserIds.All(id => call.ParticipantSessions.TryGetValue(id, out var owner) &&
+            owner.SupportsEncryptedRelay && !string.IsNullOrEmpty(owner.ClientSessionId));
+
+    public static bool DirectRelayActive(CallSession call) =>
+        DirectRelayCapable(call) && call.ParticipantSessions.Values.All(owner => owner.EncryptedRelayActive);
+
+    public static bool TryUpgradeDirect(CallSession call, string userId, string deviceId, string? sessionId)
+    {
+        if (userId != call.InitiatorUserId || !IsOwner(call, userId, deviceId, sessionId) || !DirectRelayCapable(call))
+            return false;
+        // Keep the same two owners, call ID and hangup semantics. Replays select the same room.
+        foreach (var id in call.ParticipantUserIds)
+            call.ParticipantSessions[id] = call.ParticipantSessions[id] with { EncryptedRelayActive = true };
+        return true;
+    }
 
     public static Task<bool> HasRemovedGroupParticipantAsync(NivraDbContext db, string? conversationId,
         string userId, CancellationToken ct, string? peerUserId = null) => conversationId is null ? Task.FromResult(false) :

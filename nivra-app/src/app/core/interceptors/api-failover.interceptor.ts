@@ -19,8 +19,11 @@ export function apiFailoverInterceptor(req: HttpRequest<unknown>, next: HttpHand
     && typeof messageBody?.clientMessageId === 'string' && messageBody.clientMessageId.length > 0 && messageBody.clientMessageId.length <= 128;
   const sameSession = () => auth.sessionGeneration?.() === generation
     && auth.session()?.user.id === session?.user.id && auth.session()?.device.id === session?.device.id;
-  const safe = req.method === 'GET' || req.method === 'HEAD'
-    || (req.method === 'POST' && path === '/keys/batch') || idempotentMessage;
+  // Resolution verifies an identifier without creating or rotating a session.
+  const resolvingLogin = req.method === 'POST' && path === '/auth/login'
+    && (req.body as { resolveOnly?: unknown } | null)?.resolveOnly === true;
+  const safe = resolvingLogin || req.method === 'GET' || req.method === 'HEAD'
+    || (req.method === 'POST' && (path === '/keys/batch' || path === '/auth/credential')) || idempotentMessage;
   // Downloads and uploads keep their own progress/limits; small read requests cannot hang forever.
   let smallBody = req.body == null;
   if (!smallBody && !(req.body instanceof Blob || req.body instanceof ArrayBuffer || req.body instanceof FormData)) {
@@ -39,7 +42,7 @@ export function apiFailoverInterceptor(req: HttpRequest<unknown>, next: HttpHand
     return limited ? response.pipe(timeout({ each: network.requestTimeoutMs(req.method, path) })) : response;
   };
   const claimingCall = req.method === 'POST' && /^\/calls\/(?:start|[^/]+\/claim)$/.test(path);
-  return from(pool.prepareForRequest(claimingCall)).pipe(switchMap(() => {
+  return from(pool.prepareForRequest(claimingCall || (req.method === 'POST' && path.startsWith('/auth/')))).pipe(switchMap(() => {
     const target = pool.rewrite(req.url);
     return send(target).pipe(catchError(error => {
       if (error instanceof TimeoutError) network.recordTimeout();

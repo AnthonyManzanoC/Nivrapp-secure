@@ -543,7 +543,7 @@ export interface CallSession {
   initiatorDeviceId?: string | null;
   initiatorSessionId?: string | null;
   mediaEncryption?: string | null;
-  participantSessions?: Record<string, { deviceId: string; clientSessionId?: string | null }>;
+  participantSessions?: Record<string, { deviceId: string; clientSessionId?: string | null; supportsEncryptedRelay?: boolean; encryptedRelayActive?: boolean }>;
   type: 'Voice' | 'Video' | string;
   status: 'Ringing' | 'Active' | 'Ended' | 'Missed' | 'Failed' | string;
   participantUserIds: string[];

@@ -31,8 +31,11 @@ describe('account recovery form', () => {
   });
   it('clears sensitive form values after successful password reset', async () => {
     const form = page('token=' + token); form.password = form.confirmation = 'strong-test-password';
+    api.post.and.returnValues(of({protocol:'nivra-auth-v1',salt:null}),of({message:'Actualizado'}));
     await form.submit();
-    expect(api.post).toHaveBeenCalledWith('/auth/recovery/complete', { token, newPassword: 'strong-test-password' }, { skipAuth: true });
+    expect(api.post).toHaveBeenCalledWith('/auth/recovery/complete',
+      { token, newPassword:'', authKey:jasmine.any(String), authSalt:jasmine.any(String) }, { skipAuth: true });
+    expect(JSON.stringify(api.post.calls.allArgs())).not.toContain('strong-test-password');
     expect(form.completed).toBeTrue(); expect(form.token + form.password + form.confirmation).toBe('');
   });
   it('displays expired-link errors without claiming a password changed', async () => {

@@ -595,6 +595,7 @@ export class CallsPage {
   uiPhase(): string {
     if (!this.calls.activeCall()) return this.tr('CALLS.READY', 'Lista para llamar');
     if (this.calls.phase() === 'failed') return this.tr('CALLS.DISCONNECTED', 'Sin conexión');
+    if (this.calls.optimizingConnection?.()) return this.tr('CALLS.OPTIMIZING_CONNECTION', 'Optimizando conexión…');
     if (this.isReconnecting()) return this.tr('CALLS.RECONNECTING', 'Reconectando…');
     if (this.calls.phase() === 'connecting') return this.tr('SHELL.CONNECTING', 'Conectando');
     if (this.calls.mediaUpgradeRequested()) return this.tr('CALLS.VIDEO_REQUEST', 'Invitación a video');

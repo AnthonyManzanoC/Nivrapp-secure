@@ -7,6 +7,7 @@ import { IonContent, IonButton, IonSpinner } from '@ionic/angular/standalone';
 import { firstValueFrom } from 'rxjs';
 import { TranslateService } from '../../core/services/translate.service';
 import { TranslatePipe } from '../../core/pipes/translate.pipe';
+import { loginProof } from '../../core/utils/login-credential';
 import { NivraApiService } from '../../core/services/nivra-api.service';
 
 @Component({
@@ -53,8 +54,12 @@ export class RecoveryPage {
     if (!this.token && this.identifier.trim().length < 3) { this.error = this.t('IDENTIFIER_ERROR', 'Ingresa tu ID Nivra o tu alias.'); return; }
     this.busy = true;
     try {
-      const response = await firstValueFrom(this.api.post<{ message: string }>(`/auth/recovery/${this.token ? 'complete' : 'request'}`,
-        this.token ? { token: this.token, newPassword: this.purpose === 'verify-email' ? null : this.password } : { identifier: this.identifier.trim() }, { skipAuth: true }));
+      const token = this.token;
+      const { password: newPassword, ...proof } = token && this.purpose !== 'verify-email'
+        ? await loginProof(this.api, this.password, 'new') : { password: null };
+      if (token !== this.token) return;
+      await firstValueFrom(this.api.post<{ message: string }>(`/auth/recovery/${token ? 'complete' : 'request'}`,
+        token ? { token, newPassword, ...proof } : { identifier: this.identifier.trim() }, { skipAuth: true }));
       this.notice = this.token ? this.t('SUCCESS', 'Listo. Ya puedes volver a Nivra.') : this.t('SENT', 'Si la cuenta tiene un correo verificado, recibirá un enlace para continuar.');
       if (this.token) { this.completed = true; this.token = ''; this.password = ''; this.confirmation = ''; }
     } catch (error: any) {

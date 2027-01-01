@@ -24,7 +24,7 @@ import { NativeScreenShareService } from './native-screen-share.service';
 import { CALL_CAMERA_PREFERENCES, cameraFailureMessage, canRetryCameraCapture, captureCallMedia } from './call-media-capture';
 
 // Public SDK source identifiers; using them does not load the media SDK.
-const LIVEKIT_TRACK_SOURCE = { Camera: 'camera' as Track.Source, ScreenShare: 'screen_share' as Track.Source,
+const LIVEKIT_TRACK_SOURCE = { Microphone: 'microphone' as Track.Source, Camera: 'camera' as Track.Source, ScreenShare: 'screen_share' as Track.Source,
   ScreenShareAudio: 'screen_share_audio' as Track.Source };
 
 interface PeerState {
@@ -188,6 +188,10 @@ export class CallsService implements OnDestroy {
   private connectionError = '';
   private readonly acceptedPeerInFlight = new Map<string, Promise<void>>();
   private rejoinInFlight: { key: string; promise: Promise<void> } | null = null;
+  private relayTimer: number | null = null;
+  private relayInFlight = false;
+  private hadDirectConnection = false;
+  readonly optimizingConnection = signal(false);
   private groupMigrationCallId: string | null = null;
   private groupMigrationPromise: Promise<void> | null = null;
   private readonly groupRoomRevisions = new Map<string, number>();
@@ -217,10 +221,10 @@ export class CallsService implements OnDestroy {
       if (call?.id) {
         void this.pollPersistedSignals(call.id);
       }
-      const directPeersHealthy = !this.isGroupCall(call) &&
+      const directPeersHealthy = !this.usesRoomTransport(call) &&
         this.peers.size > 0 &&
         [...this.peers.values()].every((peer) => this.peerConnectionLooksConnected(peer.connection));
-      if (this.phase() !== 'connected' || (!this.isGroupCall(call) && !directPeersHealthy)) {
+      if (this.phase() !== 'connected' || (!this.usesRoomTransport(call) && !directPeersHealthy)) {
         void this.recoverAfterNetworkChange();
       }
     }
@@ -480,6 +484,7 @@ export class CallsService implements OnDestroy {
         roomMode: groupCall ? 'GroupRoom' : 'Direct',
         clientSessionId: this.callSignalSessionId,
         clientProtocol: NIVRA_CALL_PROTOCOL,
+        supportsEncryptedRelay: !groupCall && !!this.groupCrypto.supported?.(),
         mediaEncryption: 'livekit-e2ee-v1',
       }));
       const normalized = this.withGroupRoomMetadata(call, conversationId, groupCall);
@@ -543,7 +548,7 @@ export class CallsService implements OnDestroy {
       this.clearRingTimeout();
       void this.nativeDevice.clearIncomingCall(call.id);
       const claimed = this.activeCall()!;
-      if (this.isGroupCall(claimed)) {
+      if (this.usesRoomTransport(claimed)) {
         await this.connectLiveKitRoom(claimed);
         return;
       }
@@ -563,7 +568,7 @@ export class CallsService implements OnDestroy {
 
   private async connectDirectAnswer(call: CallSession, rejoined = false): Promise<void> {
     const sameCall = this.currentCallGuard(call);
-    const current = () => sameCall() && !this.isGroupCall(this.activeCall());
+    const current = () => sameCall() && !this.usesRoomTransport(this.activeCall());
     await Promise.all([this.loadIceConfiguration(), this.prepareMedia(call.type === 'Video')]);
     if (!current()) return;
     this.clearConnectionWatchdog();
@@ -824,7 +829,7 @@ export class CallsService implements OnDestroy {
     this.clearRingTimeout();
     this.addHistory(call);
     try {
-      if (this.isGroupCall(call)) {
+      if (this.usesRoomTransport(call)) {
         await this.connectLiveKitRoom(call);
         return;
       }
@@ -844,7 +849,7 @@ export class CallsService implements OnDestroy {
     if (!call) return;
     const current = this.currentCallGuard(call);
     try {
-      if (this.isGroupCall(call) && this.liveKitRoom) {
+      if (this.usesRoomTransport(call) && this.liveKitRoom) {
         await (this.liveKitRoom.localParticipant as unknown as {
           setMicrophoneEnabled: (enabled: boolean, options?: AudioCaptureOptions) => Promise<unknown>;
         }).setMicrophoneEnabled(!next, CALL_AUDIO_PROCESSING);
@@ -882,7 +887,7 @@ export class CallsService implements OnDestroy {
     try {
       if (next && this.screenSharing()) await this.stopScreenShare();
       if (generation !== this.mediaGeneration || this.activeCall()?.id !== call.id) return;
-      if (this.isGroupCall(call) && this.liveKitRoom) {
+      if (this.usesRoomTransport(call) && this.liveKitRoom) {
         await this.setLiveKitCameraEnabled(this.liveKitRoom, !next, call.id);
         if (generation !== this.mediaGeneration || this.activeCall()?.id !== call.id) return;
         this.syncLiveKitLocalTracks();
@@ -898,7 +903,7 @@ export class CallsService implements OnDestroy {
       this.broadcastControl('camera', next ? 'off' : 'on');
     } catch (error) {
       if (generation !== this.mediaGeneration || this.activeCall()?.id !== call.id) return;
-      if (this.isGroupCall(call) && this.liveKitRoom) {
+      if (this.usesRoomTransport(call) && this.liveKitRoom) {
         this.localStream()?.getVideoTracks().forEach(track => { track.enabled = false; });
         await this.setLiveKitCameraEnabled(this.liveKitRoom, false, call.id).catch(() => undefined);
         this.syncLiveKitLocalTracks();
@@ -932,11 +937,11 @@ export class CallsService implements OnDestroy {
 
     this.mediaUpgradeInFlight.set(true);
     this.error.set('');
-    const groupCall = this.isGroupCall(call);
+    const roomTransport = this.usesRoomTransport(call);
     const generation = this.mediaGeneration;
     this.mediaUpgradeNotice.set('');
     try {
-      if (groupCall) {
+      if (roomTransport) {
         const participant = this.liveKitRoom?.localParticipant as unknown as {
           setCameraEnabled?: (enabled: boolean) => Promise<unknown>;
         } | undefined;
@@ -971,7 +976,7 @@ export class CallsService implements OnDestroy {
       this.rememberGroupRoom(updated);
       this.addHistory(updated);
 
-      if (!groupCall) {
+      if (!this.isGroupCall(call)) {
         const remoteUserId = this.otherParticipantIds(updated)[0];
         const remoteVideo = remoteUserId && this.remoteStates()[remoteUserId]?.['camera'] !== 'off' ? this.remoteStreams()[remoteUserId]?.getVideoTracks()
           .some((track) => track.readyState === 'live' && track.enabled && !track.muted) : false;
@@ -986,7 +991,7 @@ export class CallsService implements OnDestroy {
       if (generation !== this.mediaGeneration || this.activeCall()?.id !== call.id) {
         return;
       }
-      if (groupCall) {
+      if (roomTransport) {
         const participant = this.liveKitRoom?.localParticipant as unknown as {
           setCameraEnabled?: (enabled: boolean) => Promise<unknown>;
         } | undefined;
@@ -1025,7 +1030,7 @@ export class CallsService implements OnDestroy {
       return false;
     }
     if (this.isNativePlatform()) return this.nativeScreen.supported();
-    if (this.isGroupCall(call)) {
+    if (this.usesRoomTransport(call)) {
       const participant = this.liveKitRoom?.localParticipant as unknown as { setScreenShareEnabled?: (enabled: boolean, options?: unknown) => Promise<unknown> } | undefined;
       return typeof participant?.setScreenShareEnabled === 'function' || Boolean(this.displayMediaApi());
     }
@@ -1050,12 +1055,12 @@ export class CallsService implements OnDestroy {
 
   async retryConnection(resetDeadline = true): Promise<void> {
     const call = this.activeCall();
-    if (!call || this.phase() === 'ringing' || this.networkRecoveryInFlight) {
+    if (!call || this.phase() === 'ringing' || this.networkRecoveryInFlight || this.optimizingConnection()) {
       return;
     }
     if (this.reconcileHealthyConnection(call)) return;
     const sameCall = this.currentCallGuard(call);
-    if (this.isGroupCall(call)) {
+    if (this.usesRoomTransport(call)) {
       this.cancelRoomRecovery();
       this.networkRecoveryInFlight = true;
       this.setConnectingPhase(true);
@@ -1072,7 +1077,7 @@ export class CallsService implements OnDestroy {
 
     // Migration preserves the call ID. A late direct retry must not restart
     // capture, send an acceptance or fail the newly connected encrypted room.
-    const isCurrent = () => sameCall() && !this.isGroupCall(this.activeCall());
+    const isCurrent = () => sameCall() && !this.usesRoomTransport(this.activeCall());
     this.networkRecoveryInFlight = true;
     this.error.set('');
     this.setConnectingPhase(true);
@@ -1121,7 +1126,7 @@ export class CallsService implements OnDestroy {
         this.directPathChangedDuringRetry = false;
         // A recovered network can arrive while credentials for the old path
         // are still failing. Coalesce that edge, never race two SDP offers.
-        if (changed && this.phase() === 'failed' && !this.isGroupCall(this.activeCall())) {
+        if (changed && this.phase() === 'failed' && !this.usesRoomTransport(this.activeCall())) {
           void this.recoverAfterNetworkChange(true);
         }
       }
@@ -1224,7 +1229,7 @@ export class CallsService implements OnDestroy {
     this.screenShareNotice.set(this.isNativePlatform()
       ? 'Se compartirá el audio de las aplicaciones que permitan su captura.'
       : 'Recuerda marcar Compartir audio en la ventana del navegador. Algunas ventanas o sistemas no ofrecen esta opción.');
-    if (!this.isNativePlatform() && this.isGroupCall(call) && this.liveKitRoom) {
+    if (!this.isNativePlatform() && this.usesRoomTransport(call) && this.liveKitRoom) {
       const room = this.liveKitRoom;
       const participant = this.liveKitRoom.localParticipant as unknown as {
         setScreenShareEnabled?: (enabled: boolean, options?: unknown) => Promise<unknown>;
@@ -1273,7 +1278,7 @@ export class CallsService implements OnDestroy {
     screenTrack.contentHint = 'detail';
     this.screenShareStream = displayStream;
     screenTrack.onended = () => { if (this.screenShareStream === displayStream) void this.stopScreenShare(); };
-    if (this.isGroupCall(call) && this.liveKitRoom) {
+    if (this.usesRoomTransport(call) && this.liveKitRoom) {
       const room = this.liveKitRoom;
       try {
         await room.localParticipant.publishTrack(screenTrack, { source: LIVEKIT_TRACK_SOURCE.ScreenShare, name: 'Pantalla', simulcast: false });
@@ -1312,7 +1317,7 @@ export class CallsService implements OnDestroy {
     const generation = this.mediaGeneration;
     const screenStream = this.screenShareStream;
 
-    if (this.liveKitRoom && this.isGroupCall(call)) {
+    if (this.liveKitRoom && this.usesRoomTransport(call)) {
       if (screenStream) {
         for (const track of screenStream.getTracks()) await this.liveKitRoom.localParticipant.unpublishTrack(track).catch(() => undefined);
       }
@@ -1500,7 +1505,7 @@ export class CallsService implements OnDestroy {
     room.on(this.livekit!.RoomEvent.ParticipantDisconnected, () => {
       if (isMediaReady()) this.refreshLiveKitRemoteStreams();
     });
-    const reconcileLocalPublication = () => { if (isCurrentRoom()) this.syncLiveKitLocalTracks(); };
+    const reconcileLocalPublication = () => { if (isMediaReady()) this.syncLiveKitLocalTracks(); };
     room.on(this.livekit!.RoomEvent.LocalTrackPublished, reconcileLocalPublication);
     room.on(this.livekit!.RoomEvent.LocalTrackUnpublished, reconcileLocalPublication);
     const reconcilePublication = () => {
@@ -1555,7 +1560,7 @@ export class CallsService implements OnDestroy {
   private handleRoomDisconnect(reason?: DisconnectReason): void {
     const call = this.activeCall();
     const code = this.livekit?.DisconnectReason;
-    if (!call || !this.isGroupCall(call)) return;
+    if (!call || !this.usesRoomTransport(call)) return;
     if (code && reason !== undefined && [
       code.PARTICIPANT_REMOVED, code.DUPLICATE_IDENTITY, code.ROOM_DELETED, code.ROOM_CLOSED, code.CLIENT_INITIATED,
     ].includes(reason)) {
@@ -1582,7 +1587,7 @@ export class CallsService implements OnDestroy {
   private ownsEncryptedRoom(call: CallSession): boolean {
     const userId = this.currentUserId();
     const owner = userId ? call.participantSessions?.[userId] : undefined;
-    return !!userId && this.isGroupCall(call) && !isTerminalCall(call) && call.mediaEncryption === 'livekit-e2ee-v1' &&
+    return !!userId && this.usesRoomTransport(call) && !isTerminalCall(call) && call.mediaEncryption === 'livekit-e2ee-v1' &&
       call.participantUserIds.includes(userId) && owner?.deviceId === this.currentDeviceId() &&
       owner?.clientSessionId === this.callSignalSessionId;
   }
@@ -1634,8 +1639,17 @@ export class CallsService implements OnDestroy {
   private async publishLiveKitLocalMedia(room: Room, call: CallSession, preserveMediaIntent: boolean): Promise<void> {
     const cameraWanted = call.type === 'Video' && (!preserveMediaIntent || !this.cameraOff());
     const microphoneWanted = !preserveMediaIntent || !this.muted();
+    // Retain the captures already consented to on P2P until the encrypted
+    // publications are ready. Never request a new camera during a relay switch.
+    const captures = preserveMediaIntent && this.isDirectRelay(call) && this.peers.size ? this.localStream() : null;
+    const audio = captures?.getAudioTracks().find(track => track.readyState === 'live' && track.enabled);
+    const video = captures?.getVideoTracks().find(track => track.readyState === 'live' && track.enabled);
     try {
-      await room.localParticipant.setMicrophoneEnabled(microphoneWanted, CALL_AUDIO_PROCESSING);
+      if (audio && microphoneWanted) {
+        await room.localParticipant.publishTrack(audio, { source: LIVEKIT_TRACK_SOURCE.Microphone });
+      } else {
+        await room.localParticipant.setMicrophoneEnabled(microphoneWanted, CALL_AUDIO_PROCESSING);
+      }
     } catch (error) {
       if (this.activeCall()?.id !== call.id || this.liveKitRoom !== room) return;
       if (!microphoneWanted || (room.state !== 'connected' && room.state !== 'reconnecting')) throw error;
@@ -1666,9 +1680,16 @@ export class CallsService implements OnDestroy {
       this.cameraOff.set(true);
       return;
     }
-    if (cameraWanted) {
+    // Group publication can briefly report cameraOff while the microphone
+    // attaches. Only a direct relay depends on an already active camera.
+    if (cameraWanted && (!captures || !this.cameraOff())) {
       try {
-        await this.setLiveKitCameraEnabled(room, true, call.id);
+        if (captures && !this.screenSharing()) {
+          if (!video) { this.cameraOff.set(true); return; }
+          await room.localParticipant.publishTrack(video, { source: LIVEKIT_TRACK_SOURCE.Camera, simulcast: false });
+        } else if (!captures) {
+          await this.setLiveKitCameraEnabled(room, true, call.id);
+        }
         if (this.activeCall()?.id === call.id && this.liveKitRoom === room) this.cameraOff.set(false);
       } catch (error) {
         if (this.activeCall()?.id !== call.id || this.liveKitRoom !== room) return;
@@ -1717,6 +1738,7 @@ export class CallsService implements OnDestroy {
   private async liveKitCredentialsForCall(call: CallSession, allowGroupLookup = true): Promise<LiveKitRoomTokenResponse> {
     const query = `?clientSessionId=${encodeURIComponent(this.callSignalSessionId)}`;
     const current = this.currentCallGuard(call);
+    if (this.isDirectRelay(call)) allowGroupLookup = false;
     const callCredentials = await this.readCallSetup<LiveKitRoomTokenResponse>(
       `/calls/${encodeURIComponent(call.id)}/room-token${query}`,
       () => {
@@ -1889,6 +1911,7 @@ export class CallsService implements OnDestroy {
       }
     }
     const preserved = new Set(this.screenShareStream?.getTracks() ?? []);
+    if (this.optimizingConnection()) this.localStream()?.getTracks().forEach(track => preserved.add(track));
     // The SDK's default disconnect stops externally supplied projection tracks.
     // Keep the existing consented capture; replace only SDK-owned mic/camera tracks.
     try { await room.disconnect(false); }
@@ -1970,7 +1993,7 @@ export class CallsService implements OnDestroy {
       return;
     }
     if (current.status === 'Active' && nextCall.status === 'Ringing') return;
-    if (!this.isGroupCall(current)) {
+    if (!this.usesRoomTransport(current)) {
       for (const userId of this.otherParticipantIds(current)) {
         const previous = current.participantSessions?.[userId];
         const next = nextCall.participantSessions?.[userId];
@@ -1980,6 +2003,9 @@ export class CallsService implements OnDestroy {
       }
     }
 
+    // A poll already in transit when call.updated arrived may still carry the
+    // previous P2P roster. A committed relay stays active until hangup.
+    if (this.isDirectRelay(current) && !this.isDirectRelay(nextCall) && !this.isGroupCall(nextCall)) return;
     const wasGroupCall = this.isGroupCall(current);
     const participantUserIds = [...new Set([
       ...(current.participantUserIds ?? []),
@@ -2003,6 +2029,7 @@ export class CallsService implements OnDestroy {
       this.rememberGroupRoom(updated);
       this.addHistory(updated);
     }
+    if (this.phase() === 'connecting' && this.peers.size) this.scheduleDirectRelay();
     if (this.phase() === 'calling' && updated.status === 'Active' &&
         this.otherParticipantIds(updated).some((userId) => Boolean(updated.participantSessions?.[userId]))) {
       this.clearRingTimeout();
@@ -2013,7 +2040,18 @@ export class CallsService implements OnDestroy {
       this.cameraOff.set(true);
     }
 
-    if (!wasGroupCall && this.isGroupCall(updated) && this.phase() !== 'ringing') {
+    if (this.isDirectRelay(updated) && !this.isDirectRelay(current) && this.phase() !== 'ringing') {
+      this.clearRelayTimer();
+      this.clearConnectionWatchdog();
+      this.optimizingConnection.set(true);
+      this.setConnectingPhase(true);
+      const stillCurrent = this.currentCallGuard(updated);
+      // Keep the fallback poll running: if SignalR is down it delivers the
+      // encrypted media-key exchange needed by connectLiveKitRoom itself.
+      void this.migrateDirectCallToGroupRoom(updated).finally(() => {
+        if (stillCurrent()) this.optimizingConnection.set(false);
+      });
+    } else if (!wasGroupCall && this.isGroupCall(updated) && this.phase() !== 'ringing') {
       this.finishAwaitingVideoResponse();
       this.mediaUpgradeRequested.set(false);
       this.mediaUpgradeNotice.set('');
@@ -2026,7 +2064,7 @@ export class CallsService implements OnDestroy {
     if (this.groupMigrationCallId === call.id && this.groupMigrationPromise) {
       return this.groupMigrationPromise;
     }
-    if (this.liveKitRoom || !this.isGroupCall(call)) {
+    if (this.liveKitRoom || !this.usesRoomTransport(call)) {
       return;
     }
 
@@ -2073,6 +2111,12 @@ export class CallsService implements OnDestroy {
           .forEach((track) => track.stop());
         this.localStream.set(previousLocal);
         this.remoteStreams.set(previousRemoteStreams);
+        if (this.isDirectRelay(call)) {
+          this.clearConnectionWatchdog();
+          this.phase.set('failed');
+          this.setConnectionError('No se pudo optimizar la conexión. Toca Reintentar para continuar la llamada.');
+          return;
+        }
         if ([...this.peers.values()].some((peer) => this.peerConnectionLooksConnected(peer.connection))) {
           this.setConnectedPhase();
         } else {
@@ -2176,6 +2220,71 @@ export class CallsService implements OnDestroy {
         initials: this.initials(label),
       };
     });
+  }
+
+  // Transport changes never turn a two-person call into a group. Both owners
+  // must have advertised support and the server must have committed the switch.
+  private isDirectRelay(call: CallSession | null | undefined): boolean {
+    return !!call && call.status === 'Active' && call.mediaEncryption === 'livekit-e2ee-v1' &&
+      call.participantUserIds?.length === 2 && !this.isGroupCall(call) &&
+      call.participantUserIds.every(id => call.participantSessions?.[id]?.encryptedRelayActive === true);
+  }
+
+  private usesRoomTransport(call: CallSession | null | undefined): boolean {
+    return this.isGroupCall(call) || this.isDirectRelay(call);
+  }
+
+  private canRequestRelay(call: CallSession): boolean {
+    const local = call.participantSessions?.[call.initiatorUserId];
+    return call.initiatorUserId === this.currentUserId() && call.status === 'Active' && !call.endedAt &&
+      local?.deviceId === this.currentDeviceId() && local?.clientSessionId === this.callSignalSessionId &&
+      call.mediaEncryption === 'livekit-e2ee-v1' && !this.usesRoomTransport(call) &&
+      call.participantUserIds.length === 2 && call.participantUserIds.every(id =>
+        call.participantSessions?.[id]?.supportsEncryptedRelay === true) && !!this.groupCrypto.supported?.();
+  }
+
+  private clearRelayTimer(): void {
+    if (this.relayTimer !== null) window.clearTimeout(this.relayTimer);
+    this.relayTimer = null;
+  }
+
+  private scheduleDirectRelay(failed = false): void {
+    const call = this.activeCall();
+    if (!call || !this.canRequestRelay(call) || this.relayInFlight || this.phase() !== 'connecting') return;
+    const immediately = failed && !this.hadDirectConnection;
+    if (this.relayTimer !== null && !immediately) return;
+    this.clearRelayTimer();
+    const current = this.currentCallGuard(call);
+    const timer = window.setTimeout(() => {
+      if (!current() || this.relayTimer !== timer) return;
+      this.relayTimer = null;
+      const latest = this.activeCall();
+      if (!latest || !this.canRequestRelay(latest) || this.phase() !== 'connecting' ||
+          this.reconcileHealthyConnection(latest) || navigator.onLine === false) return;
+      // A claim can precede the microphone permission. Do not spend relay
+      // minutes for a call whose peers have not attempted ICE yet.
+      if (!this.peers.size || this.mediaPreparation) return;
+      void this.requestDirectRelay(latest);
+    }, immediately ? 0 : 5_000);
+    this.relayTimer = timer;
+  }
+
+  private async requestDirectRelay(call: CallSession): Promise<void> {
+    if (this.relayInFlight || !this.canRequestRelay(call)) return;
+    const current = this.currentCallGuard(call);
+    this.relayInFlight = true;
+    try {
+      const updated = await firstValueFrom(this.api.post<CallSession>(
+        `/calls/${encodeURIComponent(call.id)}/upgrade-to-livekit`,
+        { clientSessionId: this.callSignalSessionId },
+      ).pipe(timeout(CALL_READ_BUDGET_MS)));
+      if (current() && updated.id === call.id && this.isDirectRelay(updated)) await this.applyActiveCallUpdate(updated);
+    } catch {
+      // Continue existing direct recovery. The next state poll also covers a
+      // committed switch whose response was lost on the previous network.
+    } finally {
+      if (current()) this.relayInFlight = false;
+    }
   }
 
   isGroupCall(call: CallSession | null | undefined): boolean {
@@ -2305,6 +2414,7 @@ export class CallsService implements OnDestroy {
     try {
       const claimed = await firstValueFrom(this.api.post<CallSession>(`/calls/${encodeURIComponent(call.id)}/claim`, {
         clientSessionId: this.callSignalSessionId,
+        supportsEncryptedRelay: !!this.groupCrypto.supported?.(),
       }));
       if (!isCurrent()) return false;
       onClaimed?.(claimed);
@@ -2341,6 +2451,7 @@ export class CallsService implements OnDestroy {
     try {
       const resumed = await firstValueFrom(this.api.post<CallSession>(`/calls/${encodeURIComponent(candidate.id)}/resume`, {
         clientSessionId: this.callSignalSessionId,
+        supportsEncryptedRelay: !!this.groupCrypto.supported?.(),
       }));
       if (!isCurrent()) return;
       if (isTerminalCall(resumed)) {
@@ -2441,7 +2552,13 @@ export class CallsService implements OnDestroy {
     this.error.set('');
     this.mediaUpgradeNotice.set('');
     try {
-      await this.restoreDirectMediaTrack('video', false);
+      if (this.isDirectRelay(call)) {
+        if (!this.liveKitRoom) throw new Error('Esperando la conexión cifrada.');
+        await this.setLiveKitCameraEnabled(this.liveKitRoom, true, call.id);
+        this.syncLiveKitLocalTracks();
+      } else {
+        await this.restoreDirectMediaTrack('video', false);
+      }
       if (generation !== this.mediaGeneration || this.activeCall()?.id !== call.id || this.isGroupCall(this.activeCall())) return;
       this.cameraOff.set(false);
       this.localStream()?.getVideoTracks().forEach((track) => { track.enabled = true; });
@@ -2453,7 +2570,10 @@ export class CallsService implements OnDestroy {
       this.broadcastControl('camera', 'on');
     } catch (error) {
       if (generation === this.mediaGeneration && this.activeCall()?.id === call.id && !this.isGroupCall(this.activeCall())) {
-        await this.removeDirectVideoTrack();
+        if (this.isDirectRelay(call) && this.liveKitRoom) {
+          await this.setLiveKitCameraEnabled(this.liveKitRoom, false, call.id).catch(() => undefined);
+          this.syncLiveKitLocalTracks();
+        } else await this.removeDirectVideoTrack();
         if (generation !== this.mediaGeneration || this.activeCall()?.id !== call.id) return;
         this.cameraOff.set(true);
         this.error.set(this.videoUpgradeError(error));
@@ -2755,13 +2875,13 @@ export class CallsService implements OnDestroy {
       return;
     }
     if (['accepted', 'ice-restart-request', 'renegotiate-request', 'offer', 'answer', 'ice'].includes(signalType)) {
-      if (signalType === 'accepted' && !this.isGroupCall(call)) {
+      if (signalType === 'accepted' && !this.usesRoomTransport(call)) {
         await this.handleAcceptedCallPeer(call, signal.fromUserId);
-      } else if (!this.isGroupCall(call) && this.phase() !== 'ringing') {
+      } else if (!this.usesRoomTransport(call) && this.phase() !== 'ringing') {
         if (signalType === 'ice-restart-request' || signalType === 'renegotiate-request') {
           if (this.shouldCreateOfferTo(signal.fromUserId)) {
             await this.loadIceConfiguration();
-            if (!senderCurrent() || this.isGroupCall(this.activeCall())) return;
+            if (!senderCurrent() || this.usesRoomTransport(this.activeCall())) return;
             if (signalType === 'ice-restart-request') {
               await this.restartIceForPeer(signal.fromUserId, true);
             } else {
@@ -2846,7 +2966,7 @@ export class CallsService implements OnDestroy {
     }
     const isCurrent = this.currentCallGuard(call);
     for (const userId of this.otherParticipantIds(call).filter((id) => !onlyUserId || id === onlyUserId)) {
-      if (!isCurrent() || this.isGroupCall(this.activeCall())) return;
+      if (!isCurrent() || this.usesRoomTransport(this.activeCall())) return;
       this.ensurePeerConnection(userId);
       if (createOffers && this.shouldCreateOfferTo(userId)) {
         await this.createAndSendOffer(userId);
@@ -2863,7 +2983,7 @@ export class CallsService implements OnDestroy {
       this.closePeerConnectionForUser(userId);
     }
     await this.establishCallPeers(userId);
-    if (!isCurrent() || this.isGroupCall(this.activeCall())) return;
+    if (!isCurrent() || this.usesRoomTransport(this.activeCall())) return;
     const accepted = this.peers.get(userId);
     if (accepted) accepted.acceptanceHandled = true;
   }
@@ -2874,7 +2994,7 @@ export class CallsService implements OnDestroy {
     const isCurrent = () => {
       const current = this.activeCall();
       const session = current?.participantSessions?.[userId];
-      return sameCall() && !this.isGroupCall(current) && (!source ||
+      return sameCall() && !this.usesRoomTransport(current) && (!source ||
         (source.deviceId === session?.deviceId && source.clientSessionId === session?.clientSessionId));
     };
     if (!isCurrent()) return Promise.resolve();
@@ -2924,7 +3044,8 @@ export class CallsService implements OnDestroy {
     });
     const call = this.activeCall();
     const callCurrent = call ? this.currentCallGuard(call) : () => false;
-    const peerCurrent = () => callCurrent() && this.peers.get(userId)?.connection === connection;
+    const peerCurrent = () => callCurrent() && !this.usesRoomTransport(this.activeCall()) && this.peers.get(userId)?.connection === connection;
+    this.scheduleDirectRelay();
     this.peers.set(userId, {
       connection,
       pendingIce: [],
@@ -3071,7 +3192,7 @@ export class CallsService implements OnDestroy {
             !call ||
             !currentPeer ||
             currentPeer.connection !== connection ||
-            this.isGroupCall(call) ||
+            this.usesRoomTransport(call) ||
             this.phase() === 'ringing'
           ) {
             return;
@@ -3094,7 +3215,7 @@ export class CallsService implements OnDestroy {
           if (currentPeer?.connection === connection) {
             currentPeer.negotiationQueued = false;
             if (currentPeer.negotiationPending && connection.signalingState === 'stable' && !currentPeer.makingOffer &&
-                !currentPeer.iceRestartInFlight && this.activeCall() && this.phase() !== 'ringing' && !this.isGroupCall(this.activeCall())) {
+                !currentPeer.iceRestartInFlight && this.activeCall() && this.phase() !== 'ringing' && !this.usesRoomTransport(this.activeCall())) {
               this.queuePeerNegotiation(userId, connection);
             }
           }
@@ -3105,7 +3226,7 @@ export class CallsService implements OnDestroy {
 
   private async renegotiateDirectPeers(): Promise<void> {
     const call = this.activeCall();
-    if (!call || this.isGroupCall(call)) {
+    if (!call || this.usesRoomTransport(call)) {
       return;
     }
     for (const userId of this.otherParticipantIds(call)) {
@@ -3157,6 +3278,11 @@ export class CallsService implements OnDestroy {
   private schedulePeerDisconnectRecovery(userId: string, connection: RTCPeerConnection): void {
     const peer = this.peers.get(userId);
     if (!peer || peer.connection !== connection || peer.disconnectTimer !== null) return;
+    const call = this.activeCall();
+    if (call && this.hadDirectConnection && this.canRequestRelay(call) && !this.relayTimer) {
+      void this.restartIceForPeer(userId);
+      return;
+    }
     peer.disconnectTimer = window.setTimeout(() => {
       peer.disconnectTimer = null;
       if (this.peers.get(userId) === peer &&
@@ -3169,7 +3295,7 @@ export class CallsService implements OnDestroy {
   private async restartIceForPeer(userId: string, requestedByPeer = false): Promise<void> {
     const call = this.activeCall();
     const peer = this.peers.get(userId);
-    if (!call || this.isGroupCall(call) || !peer || peer.iceRestartInFlight ||
+    if (!call || this.usesRoomTransport(call) || !peer || peer.iceRestartInFlight ||
         peer.connection.connectionState === 'closed' || this.phase() === 'ringing') {
       return;
     }
@@ -3182,6 +3308,7 @@ export class CallsService implements OnDestroy {
     if (!healthy) {
       this.clearPeerDisconnectTimer(peer);
       this.setConnectingPhase(true);
+      if (connection.iceConnectionState === 'failed' || connection.connectionState === 'failed') this.scheduleDirectRelay(true);
     }
     const createsOffer = this.shouldCreateOfferTo(userId);
     if (createsOffer && (peer.makingOffer || peer.isSettingRemoteAnswerPending ||
@@ -3200,7 +3327,7 @@ export class CallsService implements OnDestroy {
       return;
     }
     const callCurrent = this.currentCallGuard(call);
-    const isCurrent = () => callCurrent() && !this.isGroupCall(this.activeCall()) && this.peers.get(userId) === peer;
+    const isCurrent = () => callCurrent() && !this.usesRoomTransport(this.activeCall()) && this.peers.get(userId) === peer;
     peer.iceRestartAttempts += 1;
     peer.iceRestartInFlight = true;
     try {
@@ -3249,7 +3376,7 @@ export class CallsService implements OnDestroy {
     const callCurrent = () => {
       const latest = this.activeCall();
       const owner = latest?.participantSessions?.[signal.fromUserId];
-      return sameCall() && !!latest && !this.isGroupCall(latest) &&
+      return sameCall() && !!latest && !this.usesRoomTransport(latest) &&
         this.otherParticipantIds(latest).includes(signal.fromUserId) &&
         (!signal.fromClientSessionId || !owner || signal.fromClientSessionId === owner.clientSessionId);
     };
@@ -3617,7 +3744,7 @@ export class CallsService implements OnDestroy {
     }
     const generation = this.mediaGeneration;
     const callId = this.activeCall()?.id;
-    const isCurrent = () => generation === this.mediaGeneration && Boolean(callId) && this.activeCall()?.id === callId && !this.isGroupCall(this.activeCall());
+    const isCurrent = () => generation === this.mediaGeneration && Boolean(callId) && this.activeCall()?.id === callId && !this.usesRoomTransport(this.activeCall());
     if (!isCurrent()) throw new Error('La llamada terminó antes de activar el dispositivo.');
     const existing = this.localStream()?.getTracks().find(item => item.kind === kind && item.readyState === 'live' && !item.muted);
     let captured: MediaStream;
@@ -3641,7 +3768,7 @@ export class CallsService implements OnDestroy {
         video: kind === 'video' ? CALL_CAMERA_PREFERENCES : false,
       }, isCurrent);
     }
-    if (generation !== this.mediaGeneration || !callId || this.activeCall()?.id !== callId || this.isGroupCall(this.activeCall())) {
+    if (generation !== this.mediaGeneration || !callId || this.activeCall()?.id !== callId || this.usesRoomTransport(this.activeCall())) {
       captured.getTracks().forEach((item) => item.stop());
       throw new Error('La llamada terminó antes de activar el dispositivo.');
     }
@@ -3812,7 +3939,7 @@ export class CallsService implements OnDestroy {
     if (!call || ['ringing', 'calling', 'idle', 'ended', 'rejected'].includes(this.phase()) || navigator.onLine === false) {
       return;
     }
-    if (this.isGroupCall(call)) {
+    if (this.usesRoomTransport(call)) {
       await this.recoverInterruptedRoom();
       return;
     }
@@ -3827,7 +3954,7 @@ export class CallsService implements OnDestroy {
   }
 
   private publishRemoteStreamIfConnected(userId: string, connection: RTCPeerConnection): void {
-    if (this.peers.get(userId)?.connection !== connection) return;
+    if (this.peers.get(userId)?.connection !== connection || this.usesRoomTransport(this.activeCall())) return;
     const stream = this.pendingRemoteStreams.get(userId) ?? this.remoteStreams()[userId] ?? new MediaStream();
     // Reused transceivers need not emit another ontrack during an audio/video upgrade.
     for (const receiver of connection.getReceivers()) {
@@ -3860,12 +3987,15 @@ export class CallsService implements OnDestroy {
     if (this.reconnecting()) this.stopRingingTone();
     else this.startRingingTone('connecting');
     this.scheduleConnectionWatchdog(this.activeCall()?.id);
+    this.scheduleDirectRelay();
   }
 
   private setConnectedPhase(): void {
     if (!this.activeCall()) {
       return;
     }
+    this.clearRelayTimer();
+    if (!this.usesRoomTransport(this.activeCall())) this.hadDirectConnection = true;
     if (this.phase() !== 'connected') {
       this.phase.set('connected');
     }
@@ -3886,7 +4016,7 @@ export class CallsService implements OnDestroy {
 
   private reconcileHealthyConnection(call: CallSession): boolean {
     if (this.activeCall()?.id !== call.id) return false;
-    const healthy = this.isGroupCall(call) ? this.readyLiveKitRoom === this.liveKitRoom &&
+    const healthy = this.usesRoomTransport(call) ? this.readyLiveKitRoom === this.liveKitRoom &&
       this.liveKitRoom?.state === 'connected' && this.liveKitRoom.isE2EEEnabled
       : this.otherParticipantIds(call).length > 0 && this.otherParticipantIds(call).every(userId => {
         const peer = this.peers.get(userId);
@@ -3914,7 +4044,7 @@ export class CallsService implements OnDestroy {
       if (watchdogGeneration !== this.connectionWatchdogGeneration) return;
       this.connectionRecoveryTimer = null;
       if (!isCurrent() || this.phase() !== 'connecting' || this.reconcileHealthyConnection(call)) return;
-      if (this.callActionInFlight || this.mediaPreparation || this.acceptedPeerInFlight.size) {
+      if (this.optimizingConnection() || this.callActionInFlight || this.mediaPreparation || this.acceptedPeerInFlight.size) {
         // A first-time permission prompt or slow key lookup can outlast the
         // only automatic retry. Give negotiation another window once ready.
         this.clearConnectionWatchdog();
@@ -3928,7 +4058,7 @@ export class CallsService implements OnDestroy {
       this.connectionFailureTimer = null;
       if (isCurrent() && this.phase() === 'connecting') {
         if (this.reconcileHealthyConnection(call)) return;
-        if (this.callActionInFlight || this.mediaPreparation || this.networkRecoveryInFlight ||
+        if (this.optimizingConnection() || this.callActionInFlight || this.mediaPreparation || this.networkRecoveryInFlight ||
             this.acceptedPeerInFlight.size || this.roomIsReconnecting()) {
           this.clearConnectionWatchdog();
           this.scheduleConnectionWatchdog(callId);
@@ -4082,6 +4212,10 @@ export class CallsService implements OnDestroy {
     this.incomingVideoRequestId = '';
     this.clearConnectionWatchdog();
     this.stopSignalPolling();
+    this.clearRelayTimer();
+    this.hadDirectConnection = false;
+    this.relayInFlight = false;
+    this.optimizingConnection.set(false);
     this.groupMigrationCallId = null;
     this.groupMigrationPromise = null;
     // Cleanup is synchronous: an old screen-share promise must never detach the

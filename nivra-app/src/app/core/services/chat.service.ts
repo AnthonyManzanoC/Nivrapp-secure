@@ -237,6 +237,7 @@ export class ChatService implements OnDestroy {
   private readonly messageLoadCounts = signal<Record<string, number>>({});
   private historyRecoveryInFlight: Promise<void> | null = null;
   private historyRecoveryScope: ChatSendContext | null = null;
+  readonly historyWake = signal(0);
   private historyRecoveryRevision = 0;
   readonly localHistoryCheckState = signal<'idle' | 'checking' | 'retryable' | 'unavailable'>('idle');
   private lastHistoryRecoveryError: unknown = null;
@@ -426,7 +427,17 @@ export class ChatService implements OnDestroy {
       if (event.type === 'presence.changed') {
         this.applyPresence(event.payload as PresenceResponse);
       }
+      if (event.type === 'account.historyUpdated') {
+        const change = event.payload as { userId?: string; sourceDeviceId?: string; messageIds?: unknown };
+        const session = this.auth.session();
+        if (session && change?.userId === session.user.id && change.sourceDeviceId && change.sourceDeviceId !== session.device.id
+          && Array.isArray(change.messageIds) && change.messageIds.length <= 8) {
+          const ids = new Set(change.messageIds);
+          if (this.selectedMessages().some(row => row.decryptError && ids.has(row.id))) this.historyWake.update(n => n + 1);
+        }
+      }
       if (event.type === 'connected' || event.type === 'reconnected') {
+        this.historyWake.update(n => n + 1);
         void this.handleRealtimeConnected().catch(() => undefined);
       }
       if (event.type === 'device.listChanged') {
@@ -2793,6 +2804,16 @@ export class ChatService implements OnDestroy {
       },
       retryDelay: attempt => this.network.retryDelayMs(attempt, 2500, 10_000),
     });
+  }
+
+  revisitHistory(conversationId: string): void {
+    const session = this.auth.session();
+    if (!session || conversationId !== this.selectedConversationId() || !this.network.onlineHint()
+      || this.privateChats?.appLock?.isContentLocked?.() || this.privateChats?.isLocked?.(conversationId)) return;
+    const ids = this.selectedMessages().filter(row => row.conversationId === conversationId && row.decryptError
+      && !row.deleteAfterRead && !this.isExpiredMessage(row) && !this.removedHistoryMessageIds.has(row.id)).map(row => row.id);
+    if (!ids.length) return;
+    this.accountArchive.revisitConversation(session.user.id, session.device.id, ids);
   }
 
   private wakeHistoryRecovery(reconnected = false): void {

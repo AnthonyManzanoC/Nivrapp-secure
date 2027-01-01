@@ -168,11 +168,14 @@ final class NativeAppUpdateManager {
         if (version == null || hash == null || url == null
             || !version.matches("[0-9]+\\.[0-9]+\\.[0-9]+") || build <= 0 || !hash.matches("[a-f0-9]{64}")
             || size <= 0 || size > 256L * 1024 * 1024) return false;
-        return url.equals(githubApkUrl(version)) || url.equals(webApkUrl(version));
+        return versionedApkUrl(url, version);
     }
 
-    private static String githubApkUrl(String version) { return RELEASES + "download/v" + version + "/Nivra-" + version + "-debug.apk"; }
-    private static String webApkUrl(String version) { return "https://nivrapp-secure.vercel.app/downloads/Nivra-" + version + "-debug.apk"; }
+    private static boolean versionedApkUrl(String url, String version) {
+        String name = "Nivra-" + version + (url.endsWith("-release.apk") ? "-release.apk" : "-debug.apk");
+        return url.equals(RELEASES + "download/v" + version + "/" + name)
+            || url.equals("https://nivrapp-secure.vercel.app/downloads/" + name);
+    }
 
     private void download(String url, String version, int build, String hash, long size) {
         File part = null;
@@ -222,8 +225,7 @@ final class NativeAppUpdateManager {
     static boolean validDownloadUrl(URL next, String version) {
         if (!trustedHttps(next) || version == null || !version.matches("[0-9]+\\.[0-9]+\\.[0-9]+")) return false;
         String host = next.getHost();
-        if (host.equals("nivrapp-secure.vercel.app")) return next.toExternalForm().equals(webApkUrl(version));
-        if (host.equals("github.com")) return next.toExternalForm().equals(githubApkUrl(version));
+        if (versionedApkUrl(next.toExternalForm(), version)) return true;
         // GitHub issues expiring signed URLs on these exact asset hosts. Final
         // bytes still need the declared digest and the installed app's signer.
         return releaseAssetHost(host);

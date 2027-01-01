@@ -19,16 +19,18 @@ const messages: Record<string, AuthErrorMessage> = {
 };
 
 /** Interpret the API contract without exposing transport errors, URLs or server diagnostics. */
-export function authErrorMessage(error: unknown, action: AuthAction): AuthErrorMessage {
+export function authErrorMessage(error: unknown, action: AuthAction, online = globalThis.navigator?.onLine !== false): AuthErrorMessage {
   const value = error && typeof error === 'object' ? error as { status?: unknown; error?: unknown } : null;
+  if (value?.status === 0 || (error instanceof Error && error.name === 'TimeoutError')) {
+    return online
+      ? { key: 'LOGIN.ERROR_NETWORK', fallback: 'No pudimos conectar con el servidor de Nivra. Inténtalo de nuevo en un momento.' }
+      : { key: 'LOGIN.ERROR_OFFLINE', fallback: 'Estás sin conexión. Vuelve a intentarlo cuando tengas internet.' };
+  }
   if (typeof value?.status === 'number') {
     const body = value.error && typeof value.error === 'object' ? value.error as { code?: unknown } : null;
     const code = typeof body?.code === 'string' ? body.code.toLowerCase() : '';
     if (messages[code]) {
       return messages[code];
-    }
-    if (value.status === 0) {
-      return { key: 'LOGIN.ERROR_NETWORK', fallback: 'No pudimos conectar. Revisa tu conexión a internet e inténtalo otra vez.' };
     }
     if (value.status === 429) {
       return { key: 'LOGIN.ERROR_RATE_LIMIT', fallback: 'Has hecho varios intentos seguidos. Espera un momento y vuelve a intentarlo.' };

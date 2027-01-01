@@ -94,6 +94,109 @@ describe('call session isolation', () => {
     }));
   });
 
+  function directRelayFixture(initiator = 'me', upgraded = false): CallSession {
+    return {
+      ...invitation, initiatorUserId: initiator, status: 'Active', mediaEncryption: 'livekit-e2ee-v1',
+      participantSessions: {
+        me: { deviceId: 'shared-device', clientSessionId: (service as any).callSignalSessionId, supportsEncryptedRelay: true, encryptedRelayActive: upgraded },
+        peer: { deviceId: 'phone', clientSessionId: 'other', supportsEncryptedRelay: true, encryptedRelayActive: upgraded },
+      },
+    };
+  }
+
+  function connectPair(initiator = 'me') {
+    spyOn<any>(service, 'pollPersistedSignals').and.resolveTo();
+    (service as any).groupCrypto.supported = () => true;
+    const direct = directRelayFixture(initiator);
+    const activePeer = peer('connecting');
+    service.activeCall.set(direct);
+    (service as any).peers.set('peer', activePeer);
+    (service as any).setConnectingPhase();
+    return activePeer;
+  }
+
+  it('allows only the caller to switch to the same direct encrypted room after 5s and ignores a late P2P poll', fakeAsync(() => {
+    const migration = spyOn<any>(service, 'migrateDirectCallToGroupRoom').and.resolveTo();
+    api.post.and.returnValue(of(directRelayFixture('me', true)));
+    connectPair();
+    (service as any).scheduleDirectRelay();
+    tick(4_999);
+    expect(api.post).not.toHaveBeenCalled();
+    tick(1);
+    expect(api.post).toHaveBeenCalledOnceWith('/calls/incoming/upgrade-to-livekit', {clientSessionId: (service as any).callSignalSessionId});
+    void (service as any).applyActiveCallUpdate(directRelayFixture());
+    void (service as any).applyActiveCallUpdate(directRelayFixture('me', true));
+    flushMicrotasks();
+    expect(migration).toHaveBeenCalledTimes(1);
+    expect(service.isGroupCall(service.activeCall())).toBeFalse();
+    expect((service as any).usesRoomTransport(service.activeCall())).toBeTrue();
+    (service as any).cleanup({ remember: false });
+  }));
+
+  it('keeps the recipient on direct transport until a committed update arrives', fakeAsync(() => {
+    const migration = spyOn<any>(service, 'migrateDirectCallToGroupRoom').and.resolveTo();
+    connectPair('peer');
+    tick(5_100);
+    expect(api.post).not.toHaveBeenCalled();
+    void (service as any).applyActiveCallUpdate(directRelayFixture('peer', true));
+    flushMicrotasks();
+    expect(migration).toHaveBeenCalledTimes(1);
+    (service as any).cleanup({ remember: false });
+  }));
+
+  it('cancels the relay for a healthy peer, gives ICE 5s after path loss and stops on hangup', fakeAsync(() => {
+    const remote = connectPair();
+    tick(4_800);
+    remote.connection.connectionState = 'connected';
+    remote.connection.iceConnectionState = 'connected';
+    (service as any).setConnectedPhase();
+    tick(1_000);
+    expect(api.post).not.toHaveBeenCalled();
+    remote.connection.connectionState = 'failed';
+    remote.connection.iceConnectionState = 'failed';
+    const restart = spyOn<any>(service, 'createAndSendOffer').and.resolveTo();
+    spyOn<any>(service, 'shouldCreateOfferTo').and.returnValue(true);
+    void (service as any).restartIceForPeer('peer');
+    tick(4_900);
+    expect(restart).toHaveBeenCalledWith('peer', true);
+    expect(api.post).not.toHaveBeenCalled();
+    (service as any).cleanup({ remember: false });
+    tick(700);
+    expect(api.post).not.toHaveBeenCalled();
+  }));
+
+  it('moves the initial deadline forward when ICE fails, without switching for an older client', fakeAsync(() => {
+    connectPair();
+    (service as any).scheduleDirectRelay(true);
+    tick(1);
+    expect(api.post).toHaveBeenCalledTimes(1);
+    const legacy = directRelayFixture();
+    legacy.participantSessions!['peer'].supportsEncryptedRelay = false;
+    service.activeCall.set(legacy);
+    (service as any).scheduleDirectRelay(true);
+    tick(5_001);
+    expect(api.post).toHaveBeenCalledTimes(1);
+    (service as any).cleanup({ remember: false });
+  }));
+
+  it('publishes the existing direct microphone and camera without reacquiring either', async () => {
+    const call = directRelayFixture('me', true);
+    call.type = 'Video';
+    service.activeCall.set(call);
+    (service as any).peers.set('peer', peer('connecting'));
+    const audio = {kind: 'audio', readyState:'live', enabled:true, stop: jasmine.createSpy()};
+    const video = {kind: 'video', readyState:'live', enabled:true, stop: jasmine.createSpy()};
+    service.localStream.set({getAudioTracks:()=>[audio],getVideoTracks:()=>[video],getTracks:()=>[audio,video]} as unknown as MediaStream);
+    const publishTrack = jasmine.createSpy().and.resolveTo();
+    const room = {localParticipant:{publishTrack}};
+    (service as any).liveKitRoom = room;
+    await (service as any).publishLiveKitLocalMedia(room, call, true);
+    expect(publishTrack).toHaveBeenCalledWith(audio, {source: 'microphone'});
+    expect(publishTrack).toHaveBeenCalledWith(video, {source: 'camera', simulcast:false});
+    expect(video.stop).not.toHaveBeenCalled();
+    (service as any).liveKitRoom = null;
+  });
+
   function ownedGroup(): CallSession {
     return {
       ...invitation, status: 'Active', type: 'Video', isGroupRoom: true, mediaEncryption: 'livekit-e2ee-v1',

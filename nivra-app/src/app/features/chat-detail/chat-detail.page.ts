@@ -1,5 +1,6 @@
 import { TransientNoticeDirective } from '../../shared/transient-notice.directive';
 import { CommonModule } from '@angular/common';
+import { historyRepairWindow } from '../../core/utils/history-repair-window';
 import { AfterViewInit, ChangeDetectorRef, Component, ElementRef, HostListener, Injector, OnDestroy, OnInit, ViewChild, computed, effect, inject, signal, untracked, viewChildren } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { PrivateChatLockService } from '../../core/services/private-chat-lock.service';
@@ -479,8 +480,17 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   readonly checkingCopies = computed(() => this.hasPendingMessages() && !this.historyOffline()
     && (this.chat.selectedMessagesLoading() || this.chat.localHistoryCheckState() === 'checking'));
   readonly historyOffline = computed(() => this.performanceMode.offline());
-  readonly showThreadHistoryNotice = computed(() => !!this.auth.deviceIdentityError() || this.auth.deviceIdentityNeedsRelink()
-    || this.threadHistory().deferred || (this.hasPendingMessages() && this.chat.localHistoryCheckState() === 'idle'));
+  readonly showThreadHistoryNotice = computed(() => !!this.auth.deviceIdentityError() || this.auth.deviceIdentityNeedsRelink());
+  private readonly historyViewActive = signal(true);
+  private readonly historyPageVisible = signal(document.visibilityState !== 'hidden');
+  readonly historyRescue = signal(false);
+  readonly missingHistory = computed(() => this.threadHistory().deferred || this.hasPendingMessages());
+  private readonly historyRepairScope = computed(() => {
+    if (!this.historyViewActive() || !this.historyPageVisible() || this.privateChatLocked() || this.historyOffline() || !this.missingHistory()) return '';
+    const id = this.conversation()?.id;
+    const session = this.auth.session();
+    return session && id ? JSON.stringify([session.user.id, session.device.id, this.auth.sessionGeneration?.(), id, this.chat.historyWake?.()]) : '';
+  });
   private voiceRecorder: MediaRecorder | null = null;
   private voiceStream: MediaStream | null = null;
   private voiceChunks: Blob[] = [];
@@ -514,6 +524,18 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   private viewerExpiryTimer: number | null = null;
 
   constructor() {
+    effect(onCleanup => {
+      const scope = this.historyRepairScope();
+      this.historyRescue.set(false);
+      if (!scope) return;
+      untracked(() => {
+        const id = this.conversation()!.id;
+        const refresh = () => this.chat.revisitHistory?.(id);
+        const current = () => scope === this.historyRepairScope() && document.visibilityState !== 'hidden';
+        if (current()) refresh();
+        onCleanup(historyRepairWindow(current, refresh, () => this.historyRescue.set(true)));
+      });
+    });
     effect(() => {
       const locked = this.privateChatLocked();
       untracked(() => {
@@ -704,6 +726,7 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
   }
 
   ionViewDidEnter(): void {
+    this.historyViewActive?.set(true);
     this.threadViewActive = true;
     void this.reviewContactTrust();
     this.captureViewActive.set(true);
@@ -744,11 +767,13 @@ export class ChatDetailPage implements OnInit, AfterViewInit, OnDestroy {
 
   @HostListener('document:visibilitychange')
   cancelHiddenVoiceCapture(): void {
+    this.historyPageVisible?.set(document.visibilityState !== 'hidden');
     if (document.visibilityState === 'hidden') this.cancelVoiceOnBlur();
     else { this.scheduleVisibleRead(); void this.reviewContactTrust(); }
   }
 
   ionViewWillLeave(): void {
+    this.historyViewActive?.set(false);
     this.threadViewActive = false;
     this.unreadReminderCheckedFor = null;
     this.lastContactTrustReview = undefined;

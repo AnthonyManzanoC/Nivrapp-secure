@@ -12,6 +12,19 @@ using Nivra.Api.Services;
 // services, register Firebase or create an account during a disabled-route probe.
 int checks = 0, resolutions = 0;
 void Check(bool value, string label) { if (!value) throw new InvalidOperationException(label); checks++; Console.WriteLine("PASS " + label); }
+var hasher = new PasswordHasher();
+const string password = "prueba-contraseña-21", salt = "AAAAAAAAAAAAAAAAAAAAAA==";
+var authKey = LoginCredential.DeriveForLegacyClient(password, salt);
+Check(authKey == "CxKcSk9VW2XNopyCcHYc5EWm1JiypFg60yCa895ZLig=", "browser and server derive identical login credentials");
+var old = hasher.Hash(password);
+var current = LoginCredential.Store(hasher, null, authKey, salt);
+Check(LoginCredential.Verify(hasher, current, "", authKey, salt), "split authentication succeeds");
+Check(LoginCredential.Verify(hasher, current, password, null, null), "older clients can still sign in");
+Check(!LoginCredential.Verify(hasher,current, "", current.Hash, salt), "stored verifier is not a credential");
+Check(!LoginCredential.Verify(hasher,current, password, authKey, salt), "mixed credential types are rejected");
+Check(!LoginCredential.Verify(hasher,old, "", old.Hash, salt), "legacy hash is not a credential");
+Check(!LoginCredential.Verify(hasher,current, "", authKey, "AQAAAAAAAAAAAAAAAAAAAA=="), "credential from a different salt rejected");
+Check(!LoginCredential.Valid("", "", null) && !LoginCredential.Valid("", authKey, "broken"), "invalid client credentials rejected");
 foreach (var environment in new[] { "Production", "Staging", "Testing", "Development" })
 {
     var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = environment });

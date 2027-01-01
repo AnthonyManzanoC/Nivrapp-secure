@@ -1,7 +1,7 @@
-const DEFAULT_API_ORIGIN = 'https://nivra-webapp-secure.onrender.com';
+const DEFAULT_API_ORIGIN = 'https://nivrapp-secure.onrender.com';
 const PINNED_API_ORIGINS = Object.freeze([
-  'https://nivrapp-secure.onrender.com',
   DEFAULT_API_ORIGIN,
+  'https://nivra-webapp-secure.onrender.com',
   'https://nivrapp-secure-eaqi.onrender.com'
 ]);
 

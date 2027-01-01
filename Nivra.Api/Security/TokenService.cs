@@ -55,6 +55,15 @@ public sealed class TokenService
         }
     }
 
+    // Return a stable, domain-separated decoy to avoid a plain exists flag
+    // or a different salt for every attempt against an unknown identifier.
+    public string? CredentialDecoy(string alias)
+    {
+        var bytes = HMACSHA256.HashData(_signingKey,
+            Encoding.UTF8.GetBytes("nivra-auth-decoy-v1\0" + alias.Trim().ToLowerInvariant()));
+        return (bytes[16] & 1) == 0 ? null : Convert.ToBase64String(bytes, 0, 16);
+    }
+
     public async Task<TokenPair> CreateSessionAsync(INivraStore store, UserAccount user, DeviceRecord device, string? ipAddress, string? userAgent, CancellationToken cancellationToken = default)
     {
         var now = _timeProvider.GetUtcNow();

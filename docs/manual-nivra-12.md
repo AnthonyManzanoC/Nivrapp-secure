@@ -1,6 +1,6 @@
 # Manual de Nivra 12
 
-**Versión 12.0.7 · Android 87 · Windows x64 · Web** · [Estado y pruebas](#estado-y-pruebas) · [Descargas](https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/tag/v12.0.7)
+**Versión 12.0.8 · Android 88 · Windows x64 · Web** · [Estado y pruebas](#estado-y-pruebas) · [Descargas](https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/tag/v12.0.8)
 
 Esta guía cubre la [web de Nivra](https://nivrapp-secure.vercel.app/), Android y Windows. Los nombres pueden variar con el idioma. En el teléfono, toca la barra inferior o desliza la pantalla entre pestañas. El indicador sigue la sección activa. En una pantalla grande, usa la barra lateral y el panel de conversaciones.
 
@@ -13,8 +13,8 @@ Esta guía cubre la [web de Nivra](https://nivrapp-secure.vercel.app/), Android 
 ### Instalar o actualizar
 
 - **Web.** Abre el sitio en un navegador actualizado. Usa un perfil normal en tu equipo de confianza. Las ventanas privadas y la limpieza de datos del sitio pueden eliminar la sesión y copias locales.
-- **Android.** Descarga el APK desde [las publicaciones oficiales](https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/latest). Si Android lo solicita, permite instalar desde esa fuente solo durante la instalación. El APK firmado de la serie 12 puede conservar el sufijo histórico `-debug.apk`. Comprueba la versión y la suma SHA-256. Si el sistema rechaza una actualización por firma incompatible, conserva la instalación anterior y consulta al operador.
-- **Windows x64.** Usa el archivo terminado en `-Setup.exe` o el ZIP de la misma publicación. El instalador de la versión 12.0.7 carece de firma Authenticode. Si Windows muestra una advertencia, comprueba el origen y la suma antes de continuar. Con PowerShell, ejecuta `Get-FileHash -Algorithm SHA256 -LiteralPath "C:\ruta\al\instalador.exe"` y compara el resultado completo con el archivo de sumas de la publicación.
+- **Android.** Descarga el APK desde [las publicaciones oficiales](https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/latest). Si Android lo solicita, permite instalar desde esa fuente solo durante la instalación. Elige `Nivra-12.0.8-release.apk`. Si el actualizador integrado anterior rechaza la firma, abre el APK oficial desde Descargas e instálalo encima, conservando los datos. El nombre anterior `-debug.apk` enlaza al mismo archivo de producción para clientes antiguos. Comprueba la versión y la suma SHA-256. Si el sistema rechaza una actualización por firma incompatible, conserva la instalación anterior y consulta al operador.
+- **Windows x64.** Usa el archivo terminado en `-Setup.exe` o el ZIP de la misma publicación. El instalador de la versión 12.0.8 carece de firma Authenticode. Si Windows muestra una advertencia, comprueba el origen y la suma antes de continuar. Con PowerShell, ejecuta `Get-FileHash -Algorithm SHA256 -LiteralPath "C:\ruta\al\instalador.exe"` y compara el resultado completo con el archivo de sumas de la publicación.
 - **Actualizaciones.** Revisa **Cuenta** para ver las opciones de tu plataforma. Antes de cambiar de equipo, comprueba tu recuperación, los envíos pendientes y las notas locales. Este proyecto no incluye instalador nativo para iOS.
 
 ### Crear una cuenta o volver a entrar
@@ -128,7 +128,7 @@ Guardar una lista de difusión no envía mensajes. Cada destinatario recibe el t
 3. Durante la llamada, revisa el micrófono, cámara y salida de audio. Si el navegador pide **Activar audio**, pulsa ese control. En grupo, abre **Participantes** o **Fijar video**. Cuando esté disponible, **Compartir pantalla** requiere permiso del sistema. Oculta datos privados antes de empezar y pulsa **Dejar de compartir** al acabar.
 4. Puedes minimizar y volver desde la barra de llamada o **Llamadas**. **Colgar** finaliza tu participación. Si la red falla, espera la reconexión. Con poca cobertura, prueba **Seguir solo con audio**.
 
-**Si hay señal de llamada pero no hay audio o video**, comprueba permisos, salida Bluetooth, volumen y si otra aplicación usa la cámara. Prueba una red diferente en uno de los extremos. Las llamadas directas usan WebRTC. Sin TURN, algunas redes móviles, empresariales o Wi-Fi bloquean la conexión entre participantes, aunque el chat y el timbre funcionen. Una conexión directa también puede exponer la dirección IP a la otra parte. Las llamadas de grupo dependen de LiveKit y de la conectividad de cada participante con ese servicio.
+**Si hay señal de llamada pero no hay audio o video**, comprueba permisos, salida Bluetooth, volumen y si otra aplicación usa la cámara. Prueba una red diferente en uno de los extremos. Las llamadas directas empiezan por WebRTC. La API 12.0.8 permite al equipo que llama solicitar una sala LiveKit cifrada para dos cuando la conexión inicial falla o continúa sin conectar tras unos cinco segundos. Ambos equipos deben admitir el cambio y el servicio debe tener cuota. Si cambia la red, Nivra intenta recuperar primero la conexión directa. Sin TURN, algunas redes móviles, empresariales o Wi-Fi bloquean la conexión entre participantes, aunque el chat y el timbre funcionen. Una conexión directa también puede exponer la dirección IP a la otra parte. Las llamadas de grupo dependen de LiveKit y de la conectividad de cada participante con ese servicio.
 
 ### Jugar en una llamada
 
@@ -160,6 +160,8 @@ Anota la plataforma, versión, hora con zona horaria, red, si la pantalla estaba
 ## Para quien administra las API
 
 El cliente web, los instaladores y los servicios de la API se distribuyen por separado. Actualizar el cliente no actualiza los dos servicios. El despliegue manual corresponde al operador.
+
+**Versión 12.0.8.** Prepara una copia recuperable antes de servir tráfico y evita mezclar API anteriores con cuentas ya migradas. Revisa las [instrucciones para la actualización](release-12.0.8.md). Comprueba que los nodos comparten la firma de sesiones, la base de datos y la configuración de llamadas. El paso de contraseña antigua a credencial derivada se confirma cuando se valida el acceso. Verifica la entrada con ID, alias y arroba y la recuperación desde un segundo equipo. Para comprobarlo en una API local con datos desechables y avisos externos desactivados, ejecuta `node checks/check-credential-migration.mjs PUERTO --disposable-db`. Esta prueba crea dos cuentas temporales en esa base.
 
 **Versión 12.0.7.** Respalda PostgreSQL y despliega el mismo commit en las dos API. La migración automática `20261230010000_DirectFirstContact` agrega `awaiting_first_contact` en `conversation_participants`. Los chats anteriores siguen visibles. Hasta actualizar ambas API, una réplica antigua podría seguir mostrando los nuevos chats vacíos al destinatario. Verifica con dos cuentas de prueba que buscar y abrir sea privado, que una llamada o mensaje confirmado muestre el chat y que una apertura simultánea reutilice la conversación.
 
@@ -195,6 +197,10 @@ Comprueba que ambos servicios ejecutan el mismo commit de `main`. Si un servicio
 Los mensajes privados usan cifrado de extremo a extremo con Double Ratchet y un intercambio híbrido X25519 y ML-KEM-768. La integración es propia de Nivra y queda pendiente una auditoría independiente. Los servicios necesitan datos operativos para enrutar entregas, avisos y llamadas. No presupongas anonimato ni ausencia de metadatos. Revisa [identidad y recuperación](account-identity-recovery-9.1.0.md) y [preparación de seguridad](../nivra-app/docs/security-production-readiness.md) antes de cambiar la configuración.
 
 ## Estado y pruebas
+
+La [versión 12.0.8](release-12.0.8.md) pasó 2.170 pruebas en Chrome, 114 unitarias de Android y 28 en el emulador de Android 16. La actualización sobre 12.0.7 conservó la fecha de instalación y la aplicación abrió. Se comprobaron el historial antiguo con operaciones pendientes en SQLite, las llamadas y los avisos nativos en una instalación de laboratorio separada. También pasaron 335 controles de la API sobre autenticación, llamadas, historial, notificaciones y seguridad, 100 pruebas de integración y escritorio, 24 del canal de actualizaciones y 21 de los paquetes.
+
+Con una API y PostgreSQL locales, dos cuentas de prueba (antigua y nueva) accedieron desde otra sesión por ID, alias y @alias. La carga se midió por separado para respetar el límite de 20 solicitudes de autenticación por minuto. Entre 1.200 mensajes sintéticos se realizaron 160 lecturas de 100 mensajes, con 16 solicitudes simultáneas. En la última ejecución la mediana fue de 1.006 ms y el percentil 95 fue de 1.287 ms. Estas cifras miden la consulta de mensajes pendientes en el laboratorio. La recepción física, la cobertura móvil y la capacidad del servidor de producción requieren mediciones propias.
 
 La [versión 12.0.7](release-12.0.7.md) identifica Nivra con una N dentro de una burbuja. Puedes elegir el acabado en **Cuenta → Apariencia**. Pasaron las 145 comprobaciones de los iconos, incluida la compilación de recursos de Android. Se repitió la prueba de cuatro sesiones en el laboratorio. Cada sesión recibió los 32 mensajes con conexión y los 38 del escenario con cortes, sin duplicados. La tabla de resultados de versiones anteriores detalla ambos escenarios.
 

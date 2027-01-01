@@ -74,7 +74,8 @@ function validateManifest(value) {
   const android = value.android;
   if (!exactKeys(android, ['version', 'versionCode', 'url', 'sha256', 'size']) || android.version !== value.version
     || !Number.isSafeInteger(android.versionCode) || android.versionCode < 1
-    || android.url !== `${UPDATE_ORIGIN}/downloads/Nivra-${value.version}-debug.apk`
+    || (android.url !== `${UPDATE_ORIGIN}/downloads/Nivra-${value.version}-debug.apk`
+        && android.url !== `${UPDATE_ORIGIN}/downloads/Nivra-${value.version}-release.apk`)
     || typeof android.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(android.sha256)
     || !Number.isSafeInteger(android.size) || android.size < 2 || android.size > MAX_INSTALLER_BYTES) {
     throw fail('UPDATE_INVALID_MANIFEST');

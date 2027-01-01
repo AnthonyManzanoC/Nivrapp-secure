@@ -3,9 +3,10 @@ export const environment = {
   // Keep the current application license. The AGPL prototype is test-only.
   ratchetLaboratory: false,
   ratchetEnabled: true,
-  apiBaseUrl: 'https://nivra-webapp-secure.onrender.com',
-  // The standby is eligible only after it verifies the same pinned cluster.
+  apiBaseUrl: 'https://nivrapp-secure.onrender.com',
+  // Standbys are eligible only after verifying the pinned cluster.
   apiEndpoints: [
+    'https://nivrapp-secure.onrender.com',
     'https://nivra-webapp-secure.onrender.com',
     'https://nivrapp-secure-eaqi.onrender.com',
   ],

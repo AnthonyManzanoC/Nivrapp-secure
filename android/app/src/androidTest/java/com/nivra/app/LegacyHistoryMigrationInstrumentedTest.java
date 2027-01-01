@@ -171,7 +171,11 @@ public class LegacyHistoryMigrationInstrumentedTest {
         File live = new File(directory, "wal-fixture.db");
         try (SQLiteDatabase writer = SQLiteDatabase.openOrCreateDatabase(live, "", null, null)) {
             writer.enableWriteAheadLogging();
-            writer.execSQL("PRAGMA wal_autocheckpoint=0");
+            // This pragma returns the effective setting, so SQLCipher requires a query.
+            try (Cursor result = writer.rawQuery("PRAGMA wal_autocheckpoint=0", null)) {
+                assertTrue(result.moveToFirst());
+                assertEquals(0, result.getInt(0));
+            }
             fixture(writer);
             // Snapshot only committed, idle files to reproduce a process exit
             // with uncheckpointed WAL. Both databases remain inside this test.

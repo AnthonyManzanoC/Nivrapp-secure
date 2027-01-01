@@ -58,6 +58,11 @@ test('stable semver compares numeric components and rejects ambiguous or unsafe 
 
 test('the feed pins versioned first-party installers and strictly validates metadata', () => {
   assert.deepEqual(validateManifest(feed()), feed().windows);
+  const modern = feed();
+  modern.android.url = modern.android.url.replace('-debug.apk', '-release.apk');
+  assert.deepEqual(validateManifest(modern), modern.windows);
+  modern.android.url += '?redirect=other';
+  assert.throws(() => validateManifest(modern), errorIs('UPDATE_INVALID_MANIFEST'));
   const mutations = [
     item => item.schemaVersion = 2,
     item => item.windows.version = '4.2.0',

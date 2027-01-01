@@ -34,7 +34,7 @@ describe('bounded network policy', () => {
     expect(network.readTimeoutMs()).toBe(120000);
   });
   it('allows a bounded cold start only for non-replayable authentication writes', () => {
-    for (const path of ['/auth/register', '/auth/register-private', '/auth/login', '/auth/refresh']) {
+    for (const path of ['/auth/register', '/auth/register-private', '/auth/login', '/auth/refresh', '/auth/credential']) {
       expect(network.requestTimeoutMs('POST', path)).toBe(75000);
       expect(network.requestTimeoutMs('GET', path)).toBe(30000);
     }

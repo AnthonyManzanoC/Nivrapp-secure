@@ -14,13 +14,13 @@ public class NivraNativePushOriginTest {
         assertFalse(NivraNativePushRegistration.isAllowedApiOrigin("http://nivra-webapp-secure.onrender.com"));
     }
 
-    @Test public void legacySessionMigratesToTheShippedOriginsWithoutContactingTheRetiredHost() {
-        String legacy = "https://nivrapp-secure.onrender.com";
-        String primary = "https://nivra-webapp-secure.onrender.com";
+    @Test public void previousRegistrationsCanReachTheOnlyLiveServer() {
+        String legacy = "https://nivra-webapp-secure.onrender.com";
+        String primary = "https://nivrapp-secure.onrender.com";
         String backup = "https://nivrapp-secure-eaqi.onrender.com";
-        assertArrayEquals(new String[] { primary, backup }, NivraApiFailover.recoveryOrigins(legacy));
-        assertArrayEquals(new String[] { primary, backup }, NivraApiFailover.recoveryOrigins(primary));
-        assertArrayEquals(new String[] { backup, primary }, NivraApiFailover.recoveryOrigins(backup));
+        assertArrayEquals(new String[] { primary, backup, legacy }, NivraApiFailover.recoveryOrigins(legacy));
+        assertArrayEquals(new String[] { primary, backup, legacy }, NivraApiFailover.recoveryOrigins(primary));
+        assertArrayEquals(new String[] { backup, primary, legacy }, NivraApiFailover.recoveryOrigins(backup));
         assertEquals(0, NivraApiFailover.recoveryOrigins("https://untrusted.test").length);
         String[] copy = NivraApiFailover.recoveryOrigins(legacy); copy[0] = "https://attacker.test";
         assertEquals(primary, NivraApiFailover.recoveryOrigins(legacy)[0]);

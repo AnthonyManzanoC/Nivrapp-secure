@@ -66,12 +66,33 @@ bool LiveKitConfigured(string url) => new LiveKitTokenService(Options.Create(new
 Check(LiveKitConfigured("wss://calls.example.test") && LiveKitConfigured("http://127.0.0.1:57980"), "LiveKit accepts secure hosting and loopback testing");
 Check(!LiveKitConfigured("ws://calls.example.test") && !LiveKitConfigured("https://user:fake@calls.example.test"), "LiveKit refuses insecure remote signaling and credentials embedded in URLs");
 
-CallSession NewCall() => new()
+CallSession NewCall(string? encryption = null) => new()
 {
+    MediaEncryption = encryption,
     Id = "cal-test", InitiatorUserId = "alice", InitiatorDeviceId = "phone-a", InitiatorSessionId = "tab-a",
     Type = CallType.Voice, Status = CallStatus.Ringing, ParticipantUserIds = ["alice", "bob", "carol"],
     StartedAt = DateTimeOffset.UtcNow
 };
+
+var relayCall = NewCall("livekit-e2ee-v1");
+relayCall.ParticipantUserIds.Remove("carol");
+CallCoordination.TryClaim(relayCall, "alice", "phone-a", "tab-a");
+CallCoordination.TryClaim(relayCall, "bob", "phone-b", "tab-b");
+relayCall.ParticipantSessions["alice"] = relayCall.ParticipantSessions["alice"] with { SupportsEncryptedRelay = true };
+Check(!CallCoordination.TryUpgradeDirect(relayCall, "alice", "phone-a", "tab-a"), "no relay for unanswered calls");
+relayCall.Status = CallStatus.Active;
+Check(!CallCoordination.TryUpgradeDirect(relayCall, "alice", "phone-a", "tab-a"), "legacy peer stays on WebRTC");
+relayCall.ParticipantSessions["bob"] = relayCall.ParticipantSessions["bob"] with { SupportsEncryptedRelay = true };
+Check(!CallCoordination.UsesLiveKit(relayCall, null), "no direct room token before upgrade");
+Check(!CallCoordination.TryUpgradeDirect(relayCall, "bob", "phone-b", "tab-b"), "callee cannot request upgrade");
+Check(!CallCoordination.TryUpgradeDirect(relayCall, "alice", "phone-a", "other"), "another tab cannot switch transports");
+Check(CallCoordination.TryUpgradeDirect(relayCall, "alice", "phone-a", "tab-a") && CallCoordination.UsesLiveKit(relayCall, null),
+    "initiating owner authorizes one encrypted relay");
+Check(CallCoordination.TryUpgradeDirect(relayCall, "alice", "phone-a", "tab-a") && relayCall.ParticipantSessions.Count == 2,
+    "duplicate request keeps both original sessions");
+Check(CallCoordination.TryLeave(relayCall, "bob", "phone-b", "tab-b", false, DateTimeOffset.UtcNow) &&
+    !CallCoordination.UsesLiveKit(relayCall, null) && !CallCoordination.TryUpgradeDirect(relayCall, "alice", "phone-a", "tab-a"),
+    "hanging up an upgraded direct call invalidates both owners");
 
 var call = NewCall();
 Check(CallCoordination.TryClaim(call, "alice", "phone-a", "tab-a"), "caller owns initiating tab");

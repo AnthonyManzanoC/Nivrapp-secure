@@ -22,5 +22,6 @@ public static class AndroidReleaseService
         && System.Text.RegularExpressions.Regex.IsMatch(release.Version, @"^\d+\.\d+\.\d+$")
         && release.VersionCode > 0 && release.Size > 0 && release.Size <= 256L * 1024 * 1024
         && System.Text.RegularExpressions.Regex.IsMatch(release.Sha256, "^[a-f0-9]{64}$")
-        && release.Url == $"https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/download/v{release.Version}/Nivra-{release.Version}-debug.apk";
+        && (release.Url == $"https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/download/v{release.Version}/Nivra-{release.Version}-release.apk"
+            || release.Url == $"https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/download/v{release.Version}/Nivra-{release.Version}-debug.apk");
 }

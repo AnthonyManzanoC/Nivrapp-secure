@@ -456,7 +456,12 @@ public sealed class CallSession
     public DateTimeOffset? EndedAt { get; set; }
 }
 
-public sealed record CallParticipantSession(string DeviceId, string? ClientSessionId);
+public sealed record CallParticipantSession(string DeviceId, string? ClientSessionId)
+{
+    // Stored with the claimed installation in the existing JSON roster. Old clients never opt in.
+    public bool SupportsEncryptedRelay { get; init; }
+    public bool EncryptedRelayActive { get; init; }
+}
 
 public sealed class CallSignalRecord
 {

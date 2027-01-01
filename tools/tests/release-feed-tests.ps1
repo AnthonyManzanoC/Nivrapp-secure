@@ -14,7 +14,8 @@ $fixturePublisher = Join-Path $fixtureTools 'publish-android-release.ps1'
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\publish-android-release.ps1') -Destination $fixturePublisher
 $testVersion = '4.1.0'
 $testCommit = '1234567890123456789012345678901234567890'
-$testApk = Join-Path $fixtureArtifacts 'Nivra-4.1.0-debug.apk'
+$testApk = Join-Path $fixtureArtifacts 'Nivra-4.1.0-release.apk'
+$testLegacyApk = Join-Path $fixtureArtifacts 'Nivra-4.1.0-debug.apk'
 $testSetup = Join-Path $fixtureArtifacts 'Nivra-4.1.0-Setup.exe'
 $testZip = Join-Path $fixtureArtifacts 'Nivra-4.1.0-win32-x64.zip'
 $testManifestPath = Join-Path $fixtureArtifacts 'Nivra-4.1.0-update-manifest.json'
@@ -34,11 +35,12 @@ function Write-TestJson {
 
 function Reset-Fixture {
   [IO.File]::WriteAllBytes($testApk, [byte[]](80, 75, 3, 4, 10, 20, 30))
+  [IO.File]::Copy($testApk, $testLegacyApk, $true)
   [IO.File]::WriteAllBytes($testSetup, [byte[]](77, 90, 40, 50, 60, 70, 80, 90))
   [IO.File]::WriteAllBytes($testZip, [byte[]](80, 75, 3, 4, 100))
   $androidHash = (Get-FileHash -LiteralPath $testApk -Algorithm SHA256).Hash.ToLowerInvariant()
   $setupHash = (Get-FileHash -LiteralPath $testSetup -Algorithm SHA256).Hash.ToLowerInvariant()
-  $metadata = [ordered]@{ version=$testVersion; versionCode=28; url='https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/download/v4.1.0/Nivra-4.1.0-debug.apk'; sha256=$androidHash; size=(Get-Item -LiteralPath $testApk).Length }
+  $metadata = [ordered]@{ version=$testVersion; versionCode=28; url='https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/download/v4.1.0/Nivra-4.1.0-release.apk'; sha256=$androidHash; size=(Get-Item -LiteralPath $testApk).Length }
   Write-TestJson -Path (Join-Path $fixtureApi 'android-release.json') -Value $metadata
   $manifest = [ordered]@{
     schemaVersion=1; version=$testVersion; publishedAt='2026-10-21T00:00:00.0000000Z'
@@ -46,7 +48,7 @@ function Reset-Fixture {
     windows=[ordered]@{ version=$testVersion; url='https://nivrapp-secure.vercel.app/downloads/Nivra-4.1.0-Setup.exe'; sha256=$setupHash; size=(Get-Item -LiteralPath $testSetup).Length }
   }
   Write-TestJson -Path $testManifestPath -Value $manifest
-  $lines = foreach ($binary in @($testApk, $testSetup, $testZip)) { (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + [IO.Path]::GetFileName($binary) }
+  $lines = foreach ($binary in @($testApk, $testSetup, $testZip, $testLegacyApk)) { (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + [IO.Path]::GetFileName($binary) }
   [IO.File]::WriteAllText((Join-Path $fixtureArtifacts 'Nivra-4.1.0-SHA256.txt'), ($lines -join "`n"), $utf8)
   [IO.File]::WriteAllText((Join-Path $fixtureArtifacts 'Nivra-4.1.0-release-notes.md'), $testNotes, $utf8)
   $testState.credentialCalls = 0; $testState.networkCalls = 0; $testState.published = $false; $testState.wrongFeedDigest = $false; $testState.uploads = @()
@@ -101,6 +103,8 @@ try {
   & $fixturePublisher -Version $testVersion -Commit $testCommit -ValidateOnly | Out-Null
   if ($testState.credentialCalls -ne 0 -or $testState.networkCalls -ne 0) { throw 'Validation-only mode accessed credentials or network.' }
   $testState.checks++
+  Assert-Rejected 'modified compatibility APK' { param($m) [IO.File]::AppendAllText($testLegacyApk, 'changed') }
+  Assert-Rejected 'older updaters require legacy URL' { param($m) $m.android.url=$m.android.url.Replace('-debug.apk','-release.apk') }
   Assert-Rejected 'missing feed' { param($m) Remove-Item -LiteralPath $testManifestPath }
   Assert-Rejected 'unsupported schema' { param($m) $m.schemaVersion=2 }
   Assert-Rejected 'schema string' { param($m) $m.schemaVersion='1' }
@@ -125,6 +129,9 @@ try {
     throw "The offline feed upload failed: $($publisherOutput -join ' | '); requests=$($testState.networkCalls); uploads=$($testState.uploads -join ','); fixture error=$($Error[0].Exception.Message)"
   }
   $publication = Get-Content -LiteralPath (Join-Path $fixtureArtifacts 'release-4.1.0-publication.json') -Raw | ConvertFrom-Json
+  $apkAssets = @($publication.assets | Where-Object { $_.name -in @('Nivra-4.1.0-debug.apk', 'Nivra-4.1.0-release.apk') })
+  if ($apkAssets.Count -ne 2 -or $apkAssets[0].digest -cne $apkAssets[1].digest) { throw 'Both APK download paths must have identical bytes.' }
+  $testState.checks++
   $feedAsset = $publication.assets | Where-Object { $_.name -eq 'latest.json' }
   if (-not $feedAsset -or $feedAsset.digest -ne ('sha256:' + (Get-FileHash -LiteralPath $testManifestPath -Algorithm SHA256).Hash.ToLowerInvariant())) { throw 'The publication record does not pin the feed digest.' }
   $testState.checks++

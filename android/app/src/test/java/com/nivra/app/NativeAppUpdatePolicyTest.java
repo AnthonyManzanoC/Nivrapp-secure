@@ -19,6 +19,17 @@ public class NativeAppUpdatePolicyTest {
         assertFalse(NativeAppUpdateManager.validDescriptor("../4.1.0", 28, hash, 80000000, url));
         assertFalse(NativeAppUpdateManager.validDescriptor(null, 28, hash, 80000000, url));
     }
+    @Test public void acceptsOnlyExactProductionNamesForTheDeclaredVersion() throws Exception {
+        for (String source : new String[] {
+                githubBase + "download/v12.0.8/Nivra-12.0.8-release.apk",
+                "https://nivrapp-secure.vercel.app/downloads/Nivra-12.0.8-release.apk" }) {
+            assertTrue(NativeAppUpdateManager.validDescriptor("12.0.8", 88, hash, 80000000, source));
+            assertTrue(NativeAppUpdateManager.validDownloadUrl(new URL(source), "12.0.8"));
+            assertFalse(NativeAppUpdateManager.validDownloadUrl(new URL(source), "12.0.7"));
+            assertFalse(NativeAppUpdateManager.validDownloadUrl(new URL(source + "?redirect=bad"), "12.0.8"));
+            assertFalse(NativeAppUpdateManager.validDownloadUrl(new URL(source.replace("release.apk", "unsigned.apk")), "12.0.8"));
+        }
+    }
     @Test public void formatsTheDigestWithoutSignedByteErrors() {
         assertEquals("00ff807f", NativeAppUpdateManager.hex(new byte[] { 0, (byte)255, (byte)128, 127 }));
     }

@@ -17,6 +17,20 @@ test('rejects mismatched platform versions, untrusted URLs, invalid digests and 
   const input = manifest(); input.android.versionCode = 2147483648;
   assert.throws(() => validatedManifest(input));
 });
+test('accepts exact signed APK paths and publishes both Vercel routes', () => {
+  const config = JSON.parse(require('node:fs').readFileSync(require.resolve('./vercel.json'), 'utf8'));
+  const value = manifest();
+  for (const name of ['debug', 'release']) {
+    value.android.url = `https://nivrapp-secure.vercel.app/downloads/Nivra-${value.version}-${name}.apk`;
+    assert.deepEqual(validatedManifest(value), value);
+    const source = `/downloads/Nivra-:version([0-9]+[.][0-9]+[.][0-9]+)-${name}.apk`;
+    assert.equal(config.rewrites.find(rule => rule.source === source)?.destination,
+      `https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/download/v:version/Nivra-:version-${name}.apk`);
+    assert.ok(config.headers.some(rule => rule.source === source));
+    value.android.url += '?redirect=other';
+    assert.throws(() => validatedManifest(value), /INVALID_PACKAGE/);
+  }
+});
 test('restricts metadata redirects to this repository and the release asset CDN', () => {
   assert.equal(trustedFeedUrl(FEED_URL), true);
   assert.equal(trustedFeedUrl('https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/download/v4.1.0/latest.json'), true);

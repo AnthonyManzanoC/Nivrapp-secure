@@ -29,7 +29,9 @@ export const ANDROID_UPDATE_RUNTIME = new InjectionToken<AndroidUpdateRuntime>('
   },
 });
 
-function githubApkUrl(version: string): string { return `${GITHUB_RELEASES}/v${version}/Nivra-${version}-debug.apk`; }
+function githubApkUrl(version: string, suffix: 'debug' | 'release'): string {
+  return `${GITHUB_RELEASES}/v${version}/Nivra-${version}-${suffix}.apk`;
+}
 
 export function validAndroidRelease(value: unknown, installedBuild: number): value is AndroidRelease {
   if (!value || typeof value !== 'object') return false;
@@ -38,7 +40,9 @@ export function validAndroidRelease(value: unknown, installedBuild: number): val
     && Number.isSafeInteger(item.versionCode) && item.versionCode > installedBuild && item.versionCode <= 2_147_483_647
     && Number.isSafeInteger(item.size) && item.size > 0 && item.size <= 256 * 1024 * 1024
     && typeof item.sha256 === 'string' && /^[a-f0-9]{64}$/.test(item.sha256)
-    && (item.url === `https://nivrapp-secure.vercel.app/downloads/Nivra-${item.version}-debug.apk` || item.url === githubApkUrl(item.version));
+    && (['debug', 'release'] as const).some(suffix =>
+      item.url === `https://nivrapp-secure.vercel.app/downloads/Nivra-${item.version}-${suffix}.apk`
+      || item.url === githubApkUrl(item.version, suffix));
 }
 
 export function androidReleaseFromFeed(value: unknown): AndroidRelease | null {
@@ -52,7 +56,10 @@ export function androidReleaseFromFeed(value: unknown): AndroidRelease | null {
   if (!validAndroidRelease(android, 0) || android.version !== feed['version']) return null;
   // The public manifest keeps its legacy URL so older clients can continue to
   // read it. Native clients build the exact versioned GitHub download URL.
-  return { version: android.version, versionCode: android.versionCode, url: githubApkUrl(android.version), sha256: android.sha256, size: android.size };
+  const [major, minor, patch] = android.version.split('.').map(Number);
+  const releaseName = major > 12 || (major === 12 && (minor > 0 || patch >= 8)) || android.url.endsWith('-release.apk');
+  return { version: android.version, versionCode: android.versionCode,
+    url: githubApkUrl(android.version, releaseName ? 'release' : 'debug'), sha256: android.sha256, size: android.size };
 }
 
 @Injectable({ providedIn: 'root' })

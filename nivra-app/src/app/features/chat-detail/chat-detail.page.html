@@ -68,6 +68,23 @@
     </section>
   }
   <app-history-sync-notice [showApprovals]="false" [compact]="true" [deferredTimeline]="threadHistory().deferred" [showWaiting]="showThreadHistoryNotice()" [identityError]="!!auth.deviceIdentityError()" [needsRelink]="auth.deviceIdentityNeedsRelink()" (relinkRequested)="auth.relinkDevice()" (linkRequested)="openHistoryLink()" />
+  @if (missingHistory() && !showThreadHistoryNotice()) {
+    <div class="history-progress" role="status" aria-live="polite">
+      @if (historyOffline()) {
+        <ion-icon name="time-outline" aria-hidden="true" />
+        <span>{{ 'HISTORY_LOCAL.OFFLINE_ROW' | translate:'Sin conexión. Se comprobará al volver.' }}</span>
+      } @else if (!historyRescue()) {
+        <ion-icon name="lock-closed-outline" aria-hidden="true" />
+        <span>{{ 'HISTORY_LOCAL.AUTO_SYNC' | translate:'Sincronizando mensajes antiguos…' }}</span>
+      } @else {
+        <button type="button" (click)="openHistoryLink()">
+          <ion-icon name="lock-closed-outline" aria-hidden="true" />
+          {{ 'HISTORY_LOCAL.RECOVER' | translate:'Recuperar historial anterior' }}
+          <ion-icon name="chevron-forward-outline" aria-hidden="true" />
+        </button>
+      }
+    </div>
+  }
   @if (searchOpen) {
     <section class="thread-search" role="search" (keydown.escape)="closeSearch()" [attr.aria-label]="'CHAT.SEARCH_CHAT' | translate:'Buscar en este chat'">
       <div class="thread-search-input">
@@ -169,13 +186,10 @@
           </div>
         } @else if (message.decryptError) {
           @if (!messages()[messageIndex - 1]?.decryptError || showMessageDay(messageIndex)) {
-            <button type="button" class="history-repair" [attr.id]="messageElementId(message.id)"
-              [disabled]="historyOffline() || checkingCopies()" [attr.aria-busy]="checkingCopies()"
-              (click)="chat.checkLocalHistory(message.id)">
-              <ion-icon [name]="historyOffline() ? 'time-outline' : 'lock-closed-outline'" aria-hidden="true" />
-              <span>{{ (historyOffline() ? 'HISTORY_LOCAL.OFFLINE_ROW' : 'HISTORY_LOCAL.PENDING_ROW') | translate:(historyOffline() ? 'Sin conexión. Se comprobará al volver.' : 'Mensaje pendiente de descifrar') }}</span>
-              @if (!historyOffline() && !checkingCopies()) { <strong>{{ 'COMMON.RETRY' | translate:'Reintentar' }}</strong> }
-            </button>
+            <span class="history-repair" [attr.id]="messageElementId(message.id)" role="img"
+              [attr.aria-label]="'HISTORY_LOCAL.PENDING_ROW' | translate:'Mensaje pendiente de descifrar'">
+              <ion-icon name="lock-closed-outline" aria-hidden="true" />
+            </span>
           }
         } @else if (message.payload.type === 'system') {
           <div class="system-message" [attr.id]="messageElementId(message.id)" [attr.data-message-id]="message.id">

@@ -89,6 +89,15 @@ async function main() {
   }
   console.log(`Verified public update feed: ${version}, Android build ${expected.android.versionCode}.`);
   const binaries = [];
+  const [major, minor, patch] = version.split('.').map(Number);
+  const hasReleaseName = major > 12 || (major === 12 && (minor > 0 || patch >= 8));
+  if (hasReleaseName) {
+    const filename = `Nivra-${version}-release.apk`;
+    const asset = release.assets.find(candidate => candidate.name === filename);
+    assert.equal(asset?.size, expected.android.size, 'Missing or incomplete production APK');
+    assert.equal(asset.digest, `sha256:${expected.android.sha256}`);
+    binaries.push(await verifyDownload({ ...expected.android, url: `${origin}/downloads/${filename}` }, filename));
+  }
   for (const [platform, filename] of [['android', `Nivra-${version}-debug.apk`], ['windows', `Nivra-${version}-Setup.exe`]]) {
     const item = expected[platform];
     const asset = release.assets.find(candidate => candidate.name === filename);

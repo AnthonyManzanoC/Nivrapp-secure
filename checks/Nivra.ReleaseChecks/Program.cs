@@ -7,6 +7,8 @@ var release = new AndroidRelease("2.0.0", 21,
 var assertions = 0;
 void Check(bool condition) { assertions++; if (!condition) throw new Exception($"Release check {assertions} failed"); }
 Check(AndroidReleaseService.IsValid(release));
+Check(AndroidReleaseService.IsValid(release with { Url = release.Url.Replace("-debug.apk", "-release.apk") }));
+Check(!AndroidReleaseService.IsValid(release with { Url = release.Url.Replace("-debug.apk", "-unsigned.apk") }));
 Check(!AndroidReleaseService.IsValid(null));
 Check(!AndroidReleaseService.IsValid(release with { Version = null! }));
 Check(!AndroidReleaseService.IsValid(release with { Sha256 = null! }));

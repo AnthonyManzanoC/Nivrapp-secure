@@ -4,6 +4,7 @@ import type { PluginListenerHandle } from '@capacitor/core';
 import { TranslatePipe } from '../core/pipes/translate.pipe';
 import { FormsModule } from '@angular/forms';
 import { firstValueFrom } from 'rxjs';
+import { loginProof } from '../core/utils/login-credential';
 import { NivraApiService } from '../core/services/nivra-api.service';
 
 export interface RecoveryEmailState {
@@ -87,7 +88,10 @@ export class RecoveryEmailComponent implements OnInit, OnDestroy {
     if (this.busy) return;
     this.busy = true; this.error = ''; this.notice = '';
     try {
-      const response = await firstValueFrom(this.api.post<{ message: string }>('/auth/recovery/email/request', { email: this.email.trim(), password: this.password }));
+      const email = this.email.trim();
+      const proof = await loginProof(this.api, this.password, 'current');
+      if (this.destroyed || !this.editing && this.verifiedEmail) return;
+      const response = await firstValueFrom(this.api.post<{ message: string }>('/auth/recovery/email/request', { email, ...proof }));
       this.notice = response.message; this.password = '';
     } catch (error: any) { this.error = error?.error?.message || 'No se pudo enviar la verificación. Inténtalo otra vez.'; }
     finally { this.busy = false; }

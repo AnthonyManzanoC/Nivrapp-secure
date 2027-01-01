@@ -48,6 +48,16 @@ describe('AndroidUpdateService', () => {
     expect(androidReleaseFromFeed({ ...feed, version: future.version, android: future })).toEqual({ ...future,
       url: 'https://github.com/AnthonyManzanoC/Nivrapp-secure/releases/download/v9.0.0/Nivra-9.0.0-debug.apk' });
   });
+  it('uses the release APK from 12.0.8 while accepting the shared legacy feed', () => {
+    for (const version of ['12.0.7', '12.0.8', '12.0.10', '12.1.0', '13.0.0']) {
+      const android = { ...release, version, url: release.url.replace('4.1.0', version) };
+      const expected = directRelease.url.replace(/4\.1\.0/g, version)
+        .replace('-debug.apk', version === '12.0.7' ? '-debug.apk' : '-release.apk');
+      expect(androidReleaseFromFeed({ ...feed, version, android })?.url).toBe(expected);
+      expect(validAndroidRelease({ ...android, url: expected }, 0)).toBeTrue();
+      expect(validAndroidRelease({ ...android, url: expected + '?redirect=bad' }, 0)).toBeFalse();
+    }
+  });
   it('rejects changed GitHub repository, tag, query or an opaque CDN URL in publisher metadata', () => {
     for (const url of [directRelease.url.replace('AnthonyManzanoC', 'someone-else'), directRelease.url.replace('v4.1.0', 'v4.2.0'),
       directRelease.url + '?redirect=x', directRelease.url.replace('https://github.com', 'https://github.com.evil.test'),

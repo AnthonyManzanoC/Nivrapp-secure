@@ -252,7 +252,7 @@ describe('two saved authenticated accounts', () => {
     const test = harness(['alice']);
     await test.service.beginAddAccount();
     const login = new Subject<unknown>();
-    test.service.api.post = jasmine.createSpy('post').and.returnValues(of({ alias: 'bob', userId: 'bob' }), login);
+    test.service.api.post = jasmine.createSpy('post').and.returnValues(of({protocol:'nivra-auth-v1',salt:null}), of({ alias: 'bob', userId: 'bob', authSalt:'AAAAAAAAAAAAAAAAAAAAAA==' }), login);
     test.service.deviceProfile = async () => ({ name: 'Fixture', hardwareId: 'fixture' });
     test.service.crypto = { prepareDeviceKeys: async () => ({ keyBundle: {} }), saveDeviceKeys: jasmine.createSpy('save') };
     const pending = test.service.loginWithAlias('bob', 'synthetic-password', 'login');

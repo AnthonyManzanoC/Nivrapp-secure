@@ -6,13 +6,20 @@ import java.net.URL;
 
 /** Public readiness probes never include refresh/session credentials or follow redirects. */
 final class NivraApiFailover {
-    static final String PRIMARY = "https://nivra-webapp-secure.onrender.com";
+    static final String PRIMARY = "https://nivrapp-secure.onrender.com";
+    static final String STANDBY = "https://nivra-webapp-secure.onrender.com";
     static final String BACKUP = "https://nivrapp-secure-eaqi.onrender.com";
     static String[] recoveryOrigins(String savedOrigin) {
-        // Accept an older registry for migration, but only the two origins in
-        // the shipped client can be contacted, both after a fresh pin check.
+        // A registration from an older build may point to a suspended host.
+        // All three are compiled origins and must pass fresh readiness checks.
         if (!NivraNativePushRegistration.isAllowedApiOrigin(savedOrigin)) return new String[0];
-        return BACKUP.equalsIgnoreCase(savedOrigin) ? new String[] { BACKUP, PRIMARY } : new String[] { PRIMARY, BACKUP };
+        return BACKUP.equalsIgnoreCase(savedOrigin)
+            ? new String[] { BACKUP, PRIMARY, STANDBY }
+            : new String[] { PRIMARY, BACKUP, STANDBY };
+    }
+
+    static boolean shipped(String origin) {
+        return PRIMARY.equals(origin) || BACKUP.equals(origin) || STANDBY.equals(origin);
     }
     static final String CLUSTER_FINGERPRINT = "c761492c31e3e9346640c94da63c476eea907d2aad8a26b6d830c60cd5d7fc64";
     private NivraApiFailover() { }
@@ -62,7 +69,7 @@ final class NivraApiFailover {
     }
 
     static boolean probe(String origin, String fingerprint, int readTimeoutMs) {
-        if (!PRIMARY.equals(origin) && !BACKUP.equals(origin)) return false;
+        if (!shipped(origin)) return false;
         HttpURLConnection connection = null;
         try {
             canonicalFingerprint(fingerprint);

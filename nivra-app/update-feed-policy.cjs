@@ -22,7 +22,8 @@ function validatedManifest(value) {
       || item.url !== `https://nivrapp-secure.vercel.app/downloads/Nivra-${value.version}-${suffix}`) throw new Error('INVALID_PACKAGE');
     return { version: item.version, url: item.url, sha256: item.sha256, size: item.size };
   };
-  const android = packageInfo('android', 'debug.apk', 256 * 1024 * 1024);
+  const releaseName = value.android?.url === `https://nivrapp-secure.vercel.app/downloads/Nivra-${value.version}-release.apk`;
+  const android = packageInfo('android', releaseName ? 'release.apk' : 'debug.apk', 256 * 1024 * 1024);
   if (!Number.isSafeInteger(value.android.versionCode) || value.android.versionCode <= 0 || value.android.versionCode > 2147483647) throw new Error('INVALID_ANDROID_BUILD');
   android.versionCode = value.android.versionCode;
   return { schemaVersion: 1, version: value.version, publishedAt: value.publishedAt, android,

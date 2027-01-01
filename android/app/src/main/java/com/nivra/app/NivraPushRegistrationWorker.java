@@ -44,7 +44,7 @@ public final class NivraPushRegistrationWorker extends Worker {
     static boolean needsRetry(String savedOrigin, int runAttemptCount, BiFunction<String, Integer, Renewal> attempt) {
         String[] origins = NivraApiFailover.recoveryOrigins(savedOrigin);
         for (int i = 0; i < origins.length; i++) {
-            // Give a healthy standby an early chance. If both nodes were cold,
+            // Give a healthy standby an early chance. If all nodes were cold,
             // the next WorkManager pass allows either one its full wake-up time.
             boolean firstChoice = i == 0 && origins.length > 1 && runAttemptCount == 0;
             Renewal result = attempt.apply(origins[i], firstChoice ? 8_000 : 45_000);
@@ -57,7 +57,7 @@ public final class NivraPushRegistrationWorker extends Worker {
     }
 
     private Renewal renew(Context context, JSONObject session, String token, String origin) {
-        if (!NivraApiFailover.PRIMARY.equals(origin) && !NivraApiFailover.BACKUP.equals(origin)) return Renewal.COMPLETE;
+        if (!NivraApiFailover.shipped(origin)) return Renewal.COMPLETE;
         HttpURLConnection connection = null;
         try {
             JSONObject body = new JSONObject();

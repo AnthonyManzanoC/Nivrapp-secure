@@ -5,7 +5,8 @@
       "namespace": "android_app",
       "package_name": "com.nivra.app",
       "sha256_cert_fingerprints": [
-        "E4:55:85:01:44:D6:6B:C3:F9:6B:02:4A:D1:5B:6E:D7:2B:AA:B3:25:94:24:DE:BF:42:86:51:49:2F:B7:8E:60"
+        "E4:55:85:01:44:D6:6B:C3:F9:6B:02:4A:D1:5B:6E:D7:2B:AA:B3:25:94:24:DE:BF:42:86:51:49:2F:B7:8E:60",
+        "C5:D0:43:BC:9D:38:87:B6:4F:63:6A:44:27:E5:77:21:06:4E:FE:C8:A2:02:F3:8D:5D:E0:20:E8:74:C2:89:C9"
       ]
     }
   }

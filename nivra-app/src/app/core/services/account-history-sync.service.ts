@@ -201,6 +201,23 @@ export class AccountHistorySyncService implements OnDestroy {
     this.scheduleRemoteRestore();
   }
 
+  /** Bounded, explicit priority window. Avoid downloading every chat when just one has gaps. */
+  revisitConversation(userId: string, deviceId: string, ids: string[]): void {
+    const session = this.auth.session();
+    if (this.destroyed || !session || session.user.id !== userId || session.device.id !== deviceId
+      || this.lock.isContentLocked() || document.visibilityState === 'hidden' || navigator.onLine === false) return;
+    this.syncScope();
+    const pending = [...new Set(ids)].filter(id => messageIdPattern.test(id) && !this.queued.has(id)).slice(-50);
+    if (!pending.length) return;
+    for (const id of pending) this.prioritizeCopy(id);
+    this.remoteRestoreRequested = true;
+    this.nextRestoreAt = 0;
+    // Preserve throttling and the owner's exclusive lock. A newer request
+    // arriving mid-page remains queued for the next pass.
+    this.cancelRemoteRestoreTimer();
+    void this.pump().finally(() => this.scheduleRemoteRestore()).catch(() => undefined);
+  }
+
   private prioritizeCopy(id: string): void {
     this.retriedRemoteIds.delete(id);
     this.recentRemoteIds.add(id);

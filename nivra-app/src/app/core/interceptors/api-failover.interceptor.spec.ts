@@ -14,6 +14,19 @@ import { NETWORK_POLICY_RUNTIME } from '../services/network-policy.service';
 describe('transport failover request semantics', () => {
   const primary = 'https://primary.test', backup = 'https://backup.test';
   let selected: string, session: any, generation: number, recover: jasmine.Spy;
+  it('replays only the read-only login step after a suspended node, never session creation', async () => {
+    const attempts: string[] = [];
+    const handler: HttpHandlerFn = req => {
+      attempts.push(req.url);
+      return req.url.startsWith(primary) ? throwError(() => new HttpErrorResponse({status: 503})) : of(new HttpResponse({status: 200}));
+    };
+    await run(new HttpRequest('POST', primary + '/auth/login', {resolveOnly:true}), handler);
+    expect(attempts).toEqual([primary + '/auth/login', backup + '/auth/login']);
+    selected = primary;
+    await expectAsync(run(new HttpRequest('POST', primary + '/auth/login', {resolveOnly:false}), handler)).toBeRejected();
+    expect(attempts.length).toBe(3);
+  });
+
   const request = (method = 'GET', path = '/messages') => new HttpRequest(method, primary + path, null);
   const run = (req: HttpRequest<unknown>, handler: HttpHandlerFn) => TestBed.runInInjectionContext(() => firstValueFrom(apiFailoverInterceptor(req, handler)));
   beforeEach(() => {

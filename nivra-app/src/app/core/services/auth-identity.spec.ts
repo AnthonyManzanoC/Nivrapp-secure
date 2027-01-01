@@ -13,11 +13,28 @@ describe('hybrid login preserves device key identity', () => {
     post = jasmine.createSpy('post');
     prepareKeys = jasmine.createSpy('prepareKeys').and.resolveTo(keys);
     service = Object.assign(Object.create(AuthService.prototype), {
-      api: { post }, busy: signal(false), session: signal(null),
+      api: {
+        post: (path: string, ...args: unknown[]) => path === '/auth/credential'
+          ? throwError(() => ({status:404})) : post(path, ...args),
+        get: () => of({version:'12.0.7', minimumCallProtocol:2}),
+      }, busy: signal(false), session: signal(null),
       crypto: { prepareDeviceKeys: prepareKeys, createDeviceKeys: jasmine.createSpy().and.resolveTo(keys) },
       deviceProfile: () => Promise.resolve({ hardwareId: 'test-device', name: 'Test browser' }),
       completeAuth: jasmine.createSpy('completeAuth').and.resolveTo(),
     });
+  });
+
+  it('sends only authKey in both steps on a current server and passes the same alias identity', async () => {
+    const authSalt = 'AAAAAAAAAAAAAAAAAAAAAA==';
+    (service as any).api = { post };
+    post.and.returnValues(of({protocol:'nivra-auth-v1',salt:authSalt}), of({alias:'old.alias', userId:'account', authSalt}), of(session));
+    await service.loginWithAlias('old.alias', 'synthetic-test-password', 'login');
+    expect(post.calls.first().args[1]).toEqual({ purpose:'login', alias:'@old.alias' });
+    expect(JSON.stringify(post.calls.allArgs())).not.toContain('synthetic-test-password');
+    const proof = post.calls.argsFor(1)[1];
+    expect(proof.password).toBe('');
+    expect(proof.authKey.length).toBe(44);
+    expect(post.calls.argsFor(2)[1].authKey).toBe(proof.authKey);
   });
 
   it('resolves an ID with credentials before loading the existing alias keys', async () => {

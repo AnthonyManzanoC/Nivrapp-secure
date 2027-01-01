@@ -47,7 +47,7 @@ export class NetworkPolicyService {
     }
     // A cold host may take longer than the normal read deadline. These
     // mutations can rotate credentials and must never be replayed blindly.
-    return method.toUpperCase() === 'POST' && /^\/auth\/(login|refresh|register|register-private)$/.test(path)
+    return method.toUpperCase() === 'POST' && /^\/auth\/(credential|login|refresh|register|register-private)$/.test(path)
       ? Math.max(75_000, deadline) : deadline;
   }
   preparationBudgetMs(): number { return this.readTimeoutMs() > 30_000 ? 1500 : 1000; }

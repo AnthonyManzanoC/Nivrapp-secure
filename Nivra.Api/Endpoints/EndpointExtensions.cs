@@ -94,15 +94,41 @@ public static partial class EndpointExtensions
     {
         var group = app.MapGroup("/auth").RequireRateLimiting("auth");
 
+        group.MapPost("/credential", async Task<IResult> (CredentialParametersRequest request, INivraStore store,
+            TokenService tokens, HttpContext http, CancellationToken cancellationToken) =>
+        {
+            http.Response.Headers.CacheControl = "no-store";
+            string? salt = null;
+            if (request.Purpose == "login")
+            {
+                var alias = request.Alias?.Trim();
+                if (string.IsNullOrEmpty(alias) || alias.Length > 40) return Results.BadRequest();
+                var user = await store.FindUserByAliasAsync(alias, cancellationToken);
+                salt = user is null || user.DisabledAt is not null
+                    ? tokens.CredentialDecoy(NivraNumbers.Normalize(alias) ?? "@" + NivraNumbers.NormalizeAlias(alias))
+                    : LoginCredential.Salt(user.PasswordHash);
+            }
+            else if (request.Purpose == "current")
+            {
+                var current = http.GetCurrentUser();
+                if (current is null) return Results.Unauthorized();
+                var user = await store.GetUserAsync(current.UserId, cancellationToken);
+                if (user is null || user.DisabledAt is not null) return Results.Unauthorized();
+                salt = LoginCredential.Salt(user.PasswordHash);
+            }
+            else if (request.Purpose != "new") return Results.BadRequest();
+            return Results.Ok(new { protocol = LoginCredential.Protocol, salt });
+        });
+
         group.MapPost("/register-private", async Task<IResult> (PrivateRegisterRequest request, INivraStore store, NivraDbContext db, PasswordHasher hasher, TokenService tokenService, TimeProvider timeProvider, HttpContext http, CancellationToken cancellationToken) =>
         {
             var internalAlias = PrivateAccountAliases.Generate();
-            var validation = ValidateRegister(new RegisterRequest(internalAlias, request.Password, request.DeviceName, request.KeyBundle, null, null, null, request.HardwareId));
+            var validation = ValidateRegister(new RegisterRequest(internalAlias, request.Password, request.DeviceName, request.KeyBundle, null, null, null, request.HardwareId, request.AuthKey, request.AuthSalt));
             if (validation is not null) return validation;
             var now = timeProvider.GetUtcNow();
             var user = new UserAccount
             {
-                Id = NivraIds.NewId("usr"), Alias = internalAlias, PasswordHash = hasher.Hash(request.Password),
+                Id = NivraIds.NewId("usr"), Alias = internalAlias, PasswordHash = LoginCredential.Store(hasher, request.Password, request.AuthKey, request.AuthSalt),
                 IsDiscoverable = false, IsPrivateAccount = true, CreatedAt = now, UpdatedAt = now
             };
             var created = false;
@@ -155,7 +181,7 @@ public static partial class EndpointExtensions
                 Email = NormalizeOptional(request.Email),
                 Phone = phone,
                 PhoneHash = phone is null ? null : PrivacyHashes.PhoneContactHash(phone),
-                PasswordHash = hasher.Hash(request.Password),
+                PasswordHash = LoginCredential.Store(hasher, request.Password, request.AuthKey, request.AuthSalt),
                 CreatedAt = now,
                 UpdatedAt = now
             };
@@ -176,13 +202,13 @@ public static partial class EndpointExtensions
         group.MapPost("/login", async Task<IResult> (LoginRequest request, INivraStore store, NivraDbContext db, PasswordHasher hasher, TokenService tokenService, TimeProvider timeProvider, HttpContext http, CancellationToken cancellationToken) =>
         {
             var alias = request.Alias?.Trim() ?? string.Empty;
-            if (string.IsNullOrWhiteSpace(alias) || string.IsNullOrWhiteSpace(request.Password))
+            if (string.IsNullOrWhiteSpace(alias) || (string.IsNullOrWhiteSpace(request.Password) && request.AuthKey is null))
             {
                 return Error("invalid_login", "Alias y password son obligatorios.");
             }
 
             var user = await store.FindUserByAliasAsync(alias, cancellationToken);
-            if (user is null || user.DisabledAt is not null || !hasher.Verify(request.Password, user.PasswordHash))
+            if (user is null || user.DisabledAt is not null || !LoginCredential.Verify(hasher, user.PasswordHash, request.Password, request.AuthKey, request.AuthSalt))
             {
                 await store.AddAuditAsync(null, "auth.login_failed", ClientIp(http), $"Alias={alias}", timeProvider.GetUtcNow(), cancellationToken);
                 return Error("invalid_login", "Credenciales invalidas.", StatusCodes.Status401Unauthorized);
@@ -190,12 +216,30 @@ public static partial class EndpointExtensions
 
             if (request.ResolveOnly)
             {
+                // Upgrade only after the old secret was checked. The compare-and-swap
+                // prevents a delayed login from overwriting a concurrent password reset.
+                var authSalt = LoginCredential.Salt(user.PasswordHash);
+                if (request.UpgradeCredential && authSalt is null)
+                {
+                    authSalt = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16));
+                    var upgraded = LoginCredential.Store(hasher, null,
+                        LoginCredential.DeriveForLegacyClient(request.Password, authSalt), authSalt);
+                    var prior = user.PasswordHash;
+                    var changed = await db.Database.ExecuteSqlInterpolatedAsync($"""
+                        UPDATE users SET password_algorithm = {upgraded.Algorithm}, password_hash = {upgraded.Hash},
+                            password_iterations = {upgraded.Iterations}, password_salt = {upgraded.Salt}
+                        WHERE "Id" = {user.Id} AND "DisabledAt" IS NULL AND password_hash = {prior.Hash}
+                            AND password_algorithm = {prior.Algorithm} AND password_salt = {prior.Salt}
+                        """, cancellationToken);
+                    if (changed != 1)
+                        return Error("credential_changed", "La cuenta cambió en otro equipo. Entra de nuevo.", StatusCodes.Status409Conflict);
+                }
                 // Resolve only after password verification so an ID login can reuse
                 // device keys stored under the account's canonical alias.
                 var hardwareId = NormalizeHardwareId(request.HardwareId);
                 var existingDevice = hardwareId is null ? null : await db.Devices.AsNoTracking().FirstOrDefaultAsync(candidate => candidate.UserId == user.Id && candidate.HardwareId == hardwareId && candidate.RevokedAt == null && candidate.IsTrusted, cancellationToken);
                 var ratchetRegistered=existingDevice is not null&&await db.Set<RatchetPilotDevice>().AnyAsync(row=>row.DeviceId==existingDevice.Id&&row.UserId==user.Id&&row.AddressMode==2,cancellationToken);
-                return Results.Ok(new LoginIdentityResponse(user.Alias, user.Id, existingDevice?.Id, existingDevice?.KeyBundle.IdentityKey,ratchetRegistered));
+                return Results.Ok(new LoginIdentityResponse(user.Alias, user.Id, existingDevice?.Id, existingDevice?.KeyBundle.IdentityKey,ratchetRegistered,authSalt));
             }
 
             var now = timeProvider.GetUtcNow();
@@ -3855,6 +3899,8 @@ public static partial class EndpointExtensions
                 StartedAt = timeProvider.GetUtcNow()
             };
             CallCoordination.TryClaim(call, current.UserId, current.DeviceId, request.ClientSessionId);
+            if (!isGroupConversation && participants.Count == 2 && request.SupportsEncryptedRelay && liveKit.IsConfigured)
+                call.ParticipantSessions[current.UserId] = call.ParticipantSessions[current.UserId] with { SupportsEncryptedRelay = true };
 
             CallPushOutbox.Enqueue(db, call);
             var firstContact = RevealDirect(conversation);
@@ -3896,10 +3942,17 @@ public static partial class EndpointExtensions
                 CallPushOutbox.ShouldExpire(call, timeProvider.GetUtcNow(), CallCoordination.UsesLiveKit(call, claimConversation)))
                 return Error("call_ended", "La llamada ya finalizó.", StatusCodes.Status409Conflict);
             var resume = http.Request.Path.Value?.EndsWith("/resume", StringComparison.Ordinal) == true;
+            var usingRelay = CallCoordination.DirectRelayActive(call);
+            if (usingRelay && resume && !request.SupportsEncryptedRelay)
+                return Error("encrypted_relay_required", "Este equipo no admite la conexión cifrada de esta llamada.", StatusCodes.Status409Conflict);
             var claimed = resume
                 ? CallCoordination.TryResume(call, current.UserId, current.DeviceId, request.ClientSessionId)
                 : CallCoordination.TryClaim(call, current.UserId, current.DeviceId, request.ClientSessionId);
             if (!claimed) return CallOwnedElsewhere();
+            if (request.SupportsEncryptedRelay && claimConversation?.Type != ConversationType.Group && call.ParticipantUserIds.Count == 2)
+                call.ParticipantSessions[current.UserId] = call.ParticipantSessions[current.UserId] with {
+                    SupportsEncryptedRelay = true, EncryptedRelayActive = usingRelay
+                };
             if (current.UserId != call.InitiatorUserId || call.ParticipantSessions.Count > 1) call.Status = CallStatus.Active;
             await store.SaveChangesAsync(cancellationToken);
             await CallPushOutbox.AcknowledgeAsync(db, call.Id, current.UserId, current.DeviceId, timeProvider.GetUtcNow(), cancellationToken);
@@ -3918,6 +3971,36 @@ public static partial class EndpointExtensions
         });
         group.MapPost("/{callId}/claim", ClaimOrResume);
         group.MapPost("/{callId}/resume", ClaimOrResume);
+
+        group.MapPost("/{callId}/upgrade-to-livekit", async Task<IResult> (string callId, CallSessionRequest request,
+            HttpContext http, INivraStore store, NivraDbContext db, IHubContext<NivraHub> hub,
+            CallNotificationDispatch notifications, LiveKitTokenService liveKit, CancellationToken cancellationToken) =>
+            await CallCoordination.RunAsync<IResult>(db, async () =>
+        {
+            var current = http.GetCurrentUser();
+            if (current is null) return Results.Unauthorized();
+            await using var transaction = await CallCoordination.LockAsync(db, $"call:{callId}", cancellationToken);
+            var call = await store.GetCallAsync(callId, cancellationToken);
+            if (call is null || current.UserId != call.InitiatorUserId || call.ParticipantUserIds.Count != 2 ||
+                !call.ParticipantUserIds.Contains(current.UserId) ||
+                await db.Conversations.AnyAsync(c => c.Id == call.ConversationId && c.Type == ConversationType.Group, cancellationToken))
+                return Results.NotFound();
+            if (!CallCoordination.IsOwner(call, current.UserId, current.DeviceId, request.ClientSessionId)) return CallOwnedElsewhere();
+            if (!liveKit.IsConfigured)
+                return Error("livekit_not_configured", "La ruta alternativa no está disponible.", StatusCodes.Status503ServiceUnavailable);
+            var pair = call.ParticipantUserIds.ToArray();
+            await ContactBlockPolicy.LockWithinTransactionAsync(db, pair[0], pair[1], cancellationToken);
+            if (await ContactBlockPolicy.BetweenAsync(db, pair[0], pair[1], cancellationToken))
+                return Error("communication_unavailable", "Esta llamada ya no está disponible.", StatusCodes.Status403Forbidden);
+            var active = CallCoordination.DirectRelayActive(call);
+            if (!CallCoordination.TryUpgradeDirect(call, current.UserId, current.DeviceId, request.ClientSessionId))
+                return Error("relay_unavailable", "La llamada no admite el cambio de conexión.", StatusCodes.Status409Conflict);
+            if (!active) await store.SaveChangesAsync(cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            var response = ToCallResponse(call);
+            if (!active) await notifications.SendToUsersAsync(hub.Clients, call.ParticipantUserIds, callId, "call.updated", response, cancellationToken);
+            return Results.Ok(response);
+        }));
 
         group.MapGet("/active/{conversationId}", async Task<IResult> (string conversationId, HttpContext http, INivraStore store, NivraDbContext db, CancellationToken cancellationToken) =>
         {
@@ -4841,7 +4924,7 @@ public static partial class EndpointExtensions
             return Error("invalid_alias", "El alias debe tener 3 a 32 caracteres: letras, numeros, guion, punto o guion bajo.");
         }
 
-        if (string.IsNullOrWhiteSpace(request.Password) || request.Password.Length < 10)
+        if (!LoginCredential.Valid(request.Password, request.AuthKey, request.AuthSalt))
         {
             return Error("weak_password", "La password debe tener al menos 10 caracteres.");
         }

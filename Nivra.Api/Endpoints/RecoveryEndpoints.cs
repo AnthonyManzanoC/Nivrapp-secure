@@ -9,9 +9,9 @@ using Nivra.Api.Services;
 
 namespace Nivra.Api.Endpoints;
 
-public sealed record RecoveryEmailRequest(string Email, string Password);
+public sealed record RecoveryEmailRequest(string Email, string Password, string? AuthKey = null, string? AuthSalt = null);
 public sealed record RecoveryRequest(string Identifier);
-public sealed record RecoveryCompleteRequest(string Token, string? NewPassword);
+public sealed record RecoveryCompleteRequest(string Token, string? NewPassword, string? AuthKey = null, string? AuthSalt = null);
 
 public static class RecoveryEndpoints
 {
@@ -29,9 +29,9 @@ public static class RecoveryEndpoints
             var current = http.GetCurrentUser(); if (current is null) return Results.Unauthorized();
             if (!mail.IsConfigured) return Unavailable();
             var email = NormalizeEmail(request.Email);
-            if (email is null || string.IsNullOrEmpty(request.Password) || request.Password.Length > 1024) return Results.BadRequest(new { message = "Revisa el correo y tu contraseña actual." });
+            if (email is null || request.Password?.Length > 1024) return Results.BadRequest(new { message = "Revisa el correo y tu contraseña actual." });
             var user = await db.Users.FindAsync([current.UserId], ct);
-            if (user is null || !hasher.Verify(request.Password, user.PasswordHash)) return Results.BadRequest(new { message = "La contraseña actual no coincide." });
+            if (user is null || !LoginCredential.Verify(hasher, user.PasswordHash, request.Password, request.AuthKey, request.AuthSalt)) return Results.BadRequest(new { message = "La contraseña actual no coincide." });
             var token = await IssueAsync(db, user.Id, email, "verify-email", ct);
             if (token is null) return Results.Json(new { message = "Espera un minuto antes de solicitar otro correo." }, statusCode: 429);
             try { await mail.SendChallengeAsync(email, "verify-email", token, ct); }
@@ -102,9 +102,9 @@ public static class RecoveryEndpoints
                 else if (item.Purpose == "reset-password")
                 {
                     if (user.RecoveryEmail != item.Email || user.RecoveryEmailVerifiedAt is null) return InvalidToken();
-                    if (string.IsNullOrEmpty(request.NewPassword) || request.NewPassword.Length is < 10 or > 1024)
+                    if (!LoginCredential.Valid(request.NewPassword, request.AuthKey, request.AuthSalt) || request.NewPassword?.Length > 1024)
                         return Results.BadRequest(new { message = "Usa una contraseña de 10 a 1024 caracteres." });
-                    user.PasswordHash = hasher.Hash(request.NewPassword);
+                    user.PasswordHash = LoginCredential.Store(hasher, request.NewPassword, request.AuthKey, request.AuthSalt);
                     await db.Sessions.Where(session => session.UserId == user.Id && session.RevokedAt == null).ExecuteUpdateAsync(setters => setters.SetProperty(session => session.RevokedAt, now), ct);
                     changedEmail = item.Email;
                 }

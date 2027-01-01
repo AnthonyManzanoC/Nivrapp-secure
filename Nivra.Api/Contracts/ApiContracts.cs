@@ -13,7 +13,10 @@ public sealed record RegisterRequest(
     string? DisplayName,
     string? Email,
     string? Phone,
-    string? HardwareId);
+    string? HardwareId,
+    string? AuthKey = null, string? AuthSalt = null);
+
+public sealed record CredentialParametersRequest(string Purpose, string? Alias = null);
 
 public sealed record LoginRequest(
     string Alias,
@@ -22,10 +25,12 @@ public sealed record LoginRequest(
     KeyBundleRequest? KeyBundle,
     string? HardwareId,
     bool ResolveOnly = false,
-    string? RecoverRatchetDeviceId = null);
+    string? RecoverRatchetDeviceId = null,
+    string? AuthKey = null, string? AuthSalt = null, bool UpgradeCredential = false);
 
-public sealed record PrivateRegisterRequest(string Password, string DeviceName, KeyBundleRequest KeyBundle, string? HardwareId);
-public sealed record LoginIdentityResponse(string Alias, string UserId, string? DeviceId, string? IdentityKey, bool RatchetRegistered=false);
+public sealed record PrivateRegisterRequest(string Password, string DeviceName, KeyBundleRequest KeyBundle, string? HardwareId,
+    string? AuthKey = null, string? AuthSalt = null);
+public sealed record LoginIdentityResponse(string Alias, string UserId, string? DeviceId, string? IdentityKey, bool RatchetRegistered=false, string? AuthSalt=null);
 
 public sealed record RefreshTokenRequest(string RefreshToken);
 
@@ -458,11 +463,11 @@ public sealed record VaultInviteLinkResponse(
 
 public sealed record AcceptVaultInviteRequest(string? Pin);
 
-public sealed record StartCallRequest(CallType Type, string? ConversationId, List<string>? ParticipantUserIds, string? ClientSessionId = null, string? MediaEncryption = null, int ClientProtocol = 0);
+public sealed record StartCallRequest(CallType Type, string? ConversationId, List<string>? ParticipantUserIds, string? ClientSessionId = null, string? MediaEncryption = null, int ClientProtocol = 0, bool SupportsEncryptedRelay = false);
 
 public sealed record CallSignalRequest(string TargetUserId, string SignalType, string PayloadCiphertext, string? ClientSessionId = null);
 
-public sealed record CallSessionRequest(string? ClientSessionId = null, string? Reason = null);
+public sealed record CallSessionRequest(string? ClientSessionId = null, string? Reason = null, bool SupportsEncryptedRelay = false);
 
 public sealed record CallSignalResponse(
     string Id,

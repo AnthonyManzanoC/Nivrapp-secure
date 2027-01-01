@@ -155,7 +155,7 @@ function Assert-AndroidApkIdentity {
       $pins += $fingerprint.Replace(':', '').ToLowerInvariant()
     }
   }
-  $certificates = [regex]::Matches($SignerOutput, '(?im)^Signer #[0-9]+ certificate SHA-256 digest:\s*([a-f0-9:]+)\s*$')
+  $certificates = [regex]::Matches($SignerOutput, '(?im)^Signer (?:#[0-9]+|\(minSdkVersion=\d+, maxSdkVersion=\d+\)) certificate SHA-256 digest:\s*([a-f0-9:]+)\s*$')
   if ($certificates.Count -eq 0) { throw 'apksigner did not report the APK signer certificate SHA256 digest.' }
   $verifiedCertificates = @()
   foreach ($certificate in $certificates) {
@@ -178,7 +178,8 @@ $artifactPath = Resolve-RequiredDirectory -Path $ArtifactDirectory -Label 'Artif
 $desktopPath = Resolve-RequiredDirectory -Path $DesktopDirectory -Label 'Desktop'
 $webPath = Resolve-RequiredDirectory -Path (Join-Path $workspacePath 'nivra-app\dist\nivra-app\browser') -Label 'Built web'
 $desktopWebPath = Resolve-RequiredDirectory -Path (Join-Path $desktopPath 'resources\browser') -Label 'Desktop web'
-$apkName = "Nivra-$Version-debug.apk"
+$apkName = "Nivra-$Version-release.apk"
+$legacyApkName = "Nivra-$Version-debug.apk"
 $setupName = "Nivra-$Version-Setup.exe"
 $zipName = "Nivra-$Version-win32-x64.zip"
 $apkPath = Resolve-RequiredFile -Path (Join-Path $artifactPath $apkName)
@@ -289,6 +290,16 @@ $packageHashes = [ordered]@{}
 foreach ($packagePath in @($apkPath, $setupPath, $zipPath)) {
   $packageHashes[[System.IO.Path]::GetFileName($packagePath)] = (Get-FileHash -LiteralPath $packagePath -Algorithm SHA256).Hash.ToLowerInvariant()
 }
+# Clients up to 12.0.7 reconstruct a GitHub URL ending in -debug.apk.
+# Publish an identical alias, never a second build or a debug-signed binary.
+$legacyApkPath = Join-Path $artifactPath $legacyApkName
+if (-not (Test-Path -LiteralPath $legacyApkPath)) {
+  [IO.File]::Copy($apkPath, $legacyApkPath, $false)
+}
+$packageHashes[$legacyApkName] = (Get-FileHash -LiteralPath $legacyApkPath -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($packageHashes[$legacyApkName] -cne $packageHashes[$apkName]) {
+  throw 'The compatibility APK differs from the signed release. Use a clean artifact directory.'
+}
 $hashLines = foreach ($packageName in $packageHashes.Keys) { "$($packageHashes[$packageName])  $packageName" }
 $checksumPath = Join-Path $artifactPath "Nivra-$Version-SHA256.txt"
 $metadataPath = Join-Path $workspacePath 'Nivra.Api\android-release.json'
@@ -307,7 +318,8 @@ $updateManifest = [ordered]@{
   android = [ordered]@{
     version = $Version
     versionCode = [int]$versionCode
-    url = "https://nivrapp-secure.vercel.app/downloads/$apkName"
+    # Older Windows and Android updaters require this exact schema and filename.
+    url = "https://nivrapp-secure.vercel.app/downloads/$legacyApkName"
     sha256 = $packageHashes[$apkName]
     size = (Get-Item -LiteralPath $apkPath).Length
   }

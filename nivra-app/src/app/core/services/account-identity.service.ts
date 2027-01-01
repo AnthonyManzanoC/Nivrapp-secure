@@ -1,5 +1,6 @@
 import { Injectable, computed, effect, inject, signal, untracked } from '@angular/core';
 import { firstValueFrom, timeout } from 'rxjs';
+import { loginProof } from '../utils/login-credential';
 import { AuthService } from './auth.service';
 import { AppLockService } from './app-lock.service';
 import { LocalHistoryService } from './local-history.service';
@@ -97,7 +98,17 @@ export class AccountIdentityService {
       owner.check();await this.save({v:1,secret,backup});owner.check();await this.certify(context);
     }catch(error){if(owner.scope===this.scope())this.status.set({scope:owner.scope,state:'recovery',error:'No se pudo recuperar la identidad. Usa tu frase de respaldo o un dispositivo que conserve las llaves.'});throw error;}
   }
-  async verifyPassword(password:string):Promise<void>{const owner=this.owner();const resolved=await firstValueFrom(this.api.post<{userId:string}>('/auth/login',{alias:'@'+owner.alias,password,deviceName:'Identity recovery',keyBundle:null,resolveOnly:true},{skipAuth:true}).pipe(timeout(20000)));owner.check();if(resolved.userId!==owner.userId)throw Error('La contraseña no corresponde a esta cuenta.');}
+  async verifyPassword(password: string): Promise<void> {
+    const owner = this.owner();
+    const alias = '@' + owner.alias;
+    const proof = await loginProof(this.api, password, 'login', alias);
+    owner.check();
+    const resolved = await firstValueFrom(this.api.post<{userId:string}>('/auth/login',
+      {alias, ...proof, deviceName:'Identity recovery', keyBundle:null, resolveOnly:true},
+      {skipAuth:true}).pipe(timeout(20000)));
+    owner.check();
+    if (resolved.userId !== owner.userId) throw Error('La contraseña no corresponde a esta cuenta.');
+  }
   async certify(context:AccountIdentityContext):Promise<void>{
     const owner=this.owner(),local=await this.local();owner.check();if(!local)return;
     const mark=JSON.stringify([owner.scope,local.secret.rootKey,context.hybridIdentity,context.legacyIdentity]);if(this.certified===mark)return;
